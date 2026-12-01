@@ -42,6 +42,8 @@ class ModelConfig:
 
     # Kill-Shot toggles
     qat_enabled: bool = True
+    act_quant: bool = False
+    learnable_scale: bool = False
     entropy_reg: bool = False
     entropy_routing: bool = False
     entropy_threshold_bits: float = 1.25  # bytes below this exit early after fast_layers
@@ -61,19 +63,41 @@ class RMSNorm(nn.Module):
         return x * norm * self.weight
 
 
+_ROPE_CACHE: dict[tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+_CAUSAL_CACHE: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+
+
 def apply_rope(x: torch.Tensor) -> torch.Tensor:
-    """Apply rotary position embeddings to (B, H, T, D)."""
+    """Apply rotary position embeddings to (B, H, T, D) with cached cos/sin tables."""
     _, _, t, d = x.shape
+    key = (t, d, x.device, x.dtype)
+    cached = _ROPE_CACHE.get(key)
+    if cached is None:
+        half = d // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(0, half, device=x.device, dtype=torch.float32) / half
+        )
+        pos = torch.arange(t, device=x.device, dtype=torch.float32)
+        angles = torch.outer(pos, freqs)  # (T, half)
+        cos = angles.cos().to(x.dtype).view(1, 1, t, half)
+        sin = angles.sin().to(x.dtype).view(1, 1, t, half)
+        _ROPE_CACHE[key] = (cos, sin)
+    else:
+        cos, sin = cached
     half = d // 2
-    freqs = torch.exp(
-        -math.log(10000.0) * torch.arange(0, half, device=x.device, dtype=x.dtype) / half
-    )
-    pos = torch.arange(t, device=x.device, dtype=x.dtype)
-    angles = torch.outer(pos, freqs)  # (T, half)
-    cos = angles.cos().view(1, 1, t, half)
-    sin = angles.sin().view(1, 1, t, half)
     x1, x2 = x[..., :half], x[..., half:]
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+
+def _get_causal_mask(t: int, window_size: int, device: torch.device) -> torch.Tensor:
+    key = (t, window_size, device)
+    mask = _CAUSAL_CACHE.get(key)
+    if mask is None:
+        idx = torch.arange(t, device=device)
+        diff = idx.unsqueeze(1) - idx.unsqueeze(0)
+        mask = (diff >= 0) & (diff < window_size)
+        _CAUSAL_CACHE[key] = mask
+    return mask
 
 
 class SlidingWindowAttention(nn.Module):
@@ -85,11 +109,13 @@ class SlidingWindowAttention(nn.Module):
         self.window_size = cfg.window_size
         self.qkv = QuantizedLinear(
             cfg.d_model, 3 * cfg.d_model, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.out = QuantizedLinear(
             cfg.d_model, cfg.d_model, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
@@ -102,10 +128,8 @@ class SlidingWindowAttention(nn.Module):
         k = apply_rope(self.k_norm(k).transpose(1, 2))
         v = v.transpose(1, 2)
 
-        # Sliding-window causal mask
-        idx = torch.arange(t, device=x.device)
-        diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # i - j
-        mask = (diff >= 0) & (diff < self.window_size)
+        # Sliding-window causal mask (cached)
+        mask = _get_causal_mask(t, self.window_size, x.device)
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.out(attn_out.transpose(1, 2).contiguous().view(b, t, c))
 
@@ -119,15 +143,18 @@ class GatedLinearDeltaAttention(nn.Module):
         self.head_dim = cfg.d_model // cfg.n_heads
         self.qkvg = QuantizedLinear(
             cfg.d_model, 4 * cfg.d_model, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.decay = QuantizedLinear(
             cfg.d_model, cfg.n_heads, bias=True,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.out = QuantizedLinear(
             cfg.d_model, cfg.d_model, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
@@ -146,7 +173,7 @@ class GatedLinearDeltaAttention(nn.Module):
         cum_log = torch.cumsum(log_alpha, dim=-1)  # (B, H, T)
         # Parallel causal decay matrix for training on GPU (O(T^2) per chunk, O(T) recurrent at CPU inference)
         diff_log = cum_log.unsqueeze(-1) - cum_log.unsqueeze(-2)  # (B, H, T, T)
-        causal = torch.tril(torch.ones(t, t, device=x.device, dtype=torch.bool))
+        causal = _get_causal_mask(t, t, x.device)
         decay_mat = torch.where(causal, diff_log.clamp(min=-30.0, max=0.0).exp(), torch.zeros_like(diff_log))
 
         scores = torch.matmul(q, k.transpose(-1, -2)) * (self.head_dim ** -0.5)
@@ -161,11 +188,13 @@ class ReLU2MLP(nn.Module):
         super().__init__()
         self.up = QuantizedLinear(
             cfg.d_model, cfg.d_mlp, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.down = QuantizedLinear(
             cfg.d_mlp, cfg.d_model, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -228,7 +257,8 @@ class HutterByteLM(nn.Module):
         if cfg.use_prior_input:
             self.prior_proj = QuantizedLinear(
                 cfg.vocab_size, cfg.d_model, bias=False,
-                qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+                qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+                learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
             )
         else:
             self.prior_proj = None
@@ -244,7 +274,8 @@ class HutterByteLM(nn.Module):
         self.final_norm = RMSNorm(cfg.d_model)
         self.lm_head = QuantizedLinear(
             cfg.d_model, cfg.vocab_size, bias=False,
-            qat_enabled=cfg.qat_enabled, entropy_reg=cfg.entropy_reg,
+            qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
+            learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
         )
         self.last_active_flops_ratio: float = 1.0
 
@@ -308,7 +339,7 @@ class HutterByteLM(nn.Module):
 class ContinuousNeuralCache:
     """Kill-Shot 2: 0-byte-overhead RAM-resident neural cache (kNN-LM) for single-pass decoding."""
 
-    def __init__(self, d_model: int, capacity: int = 8192, temperature: float = 0.5, weight: float = 0.15) -> None:
+    def __init__(self, d_model: int, capacity: int = 8192, temperature: float = 0.1, weight: float = 0.08) -> None:
         self.d_model = d_model
         self.capacity = capacity
         self.temperature = temperature
@@ -352,3 +383,94 @@ class ContinuousNeuralCache:
         self.ptr = (self.ptr + 1) % self.capacity
         self.filled = min(self.filled + 1, self.capacity)
         return mixed.clamp(min=1e-9)
+
+
+class OnlineHeadAdapter:
+    """Kill-Shot 3: 0-byte-overhead online SGD on a zero-initialized residual output head.
+
+    Because delta_w and delta_b start at exact zeros, 0 bytes are stored in the
+    compressor/decompressor binaries. Both compressor and decompressor run the
+    identical strictly-causal update after observing each true byte.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        vocab_size: int,
+        lr: float = 0.02,
+        weight_decay: float = 1e-3,
+        device: torch.device | None = None,
+    ) -> None:
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.delta_w = torch.zeros(vocab_size, d_model, device=device)
+        self.delta_b = torch.zeros(vocab_size, device=device)
+
+    @torch.no_grad()
+    def predict_and_update(
+        self,
+        hidden: torch.Tensor,
+        base_logits: torch.Tensor,
+        target: int,
+    ) -> torch.Tensor:
+        """Predict next-byte probabilities with residual head, then apply causal SGD."""
+        h = F.normalize(hidden.detach().float(), dim=-1)
+        if self.delta_w.device != h.device:
+            self.delta_w = self.delta_w.to(h.device)
+            self.delta_b = self.delta_b.to(h.device)
+
+        adj_logits = base_logits.float() + torch.matmul(self.delta_w, h) + self.delta_b
+        probs = F.softmax(adj_logits, dim=-1).clamp(min=1e-9)
+
+        # Cross-entropy gradient w.r.t. adj_logits: (probs - one_hot(target))
+        grad = probs.clone()
+        grad[target] -= 1.0
+
+        # Online SGD with L2 decay back toward the frozen pretrained head (||h|| == 1 -> stable!)
+        decay = 1.0 - self.lr * self.weight_decay
+        self.delta_w.mul_(decay).sub_(self.lr * torch.outer(grad, h))
+        self.delta_b.mul_(decay).sub_(self.lr * grad)
+        return probs
+
+
+def compute_causal_order1_prior(
+    tokens: torch.Tensor,
+    vocab_size: int = 256,
+    smoothing: float = 0.5,
+) -> torch.Tensor:
+    """Fast strictly-causal order-1 byte bigram prior for Kill-Shot 1 ablations.
+
+    For each position t in a sequence, computes the empirical P(next_byte | tokens[t])
+    using ONLY transitions observed strictly BEFORE position t within the sequence.
+    Acts as a fast, zero-disk-footprint proxy for PPMd prior probabilities on enwik8.
+
+    Args:
+        tokens: Long tensor of shape (B, T) with values in [0, vocab_size).
+    Returns:
+        prior_probs: Float tensor of shape (B, T, vocab_size).
+    """
+    b, t = tokens.shape
+    device = tokens.device
+    prior = torch.full((b, t, vocab_size), 1.0 / vocab_size, device=device, dtype=torch.float32)
+    if t <= 1:
+        return prior
+
+    # Vectorized causal bigram counts per batch element:
+    # Transition i -> i+1 is observed at step i+1, so it is available for predicting from step >= i+1.
+    prev_tok = tokens[:, :-1]  # (B, T-1)
+    next_tok = tokens[:, 1:]   # (B, T-1)
+
+    counts = torch.full((b, vocab_size, vocab_size), smoothing, device=device, dtype=torch.float32)
+    totals = torch.full((b, vocab_size), smoothing * vocab_size, device=device, dtype=torch.float32)
+    batch_idx = torch.arange(b, device=device)
+
+    for step in range(t):
+        if step > 0:
+            p = prev_tok[:, step - 1]
+            n = next_tok[:, step - 1]
+            counts[batch_idx, p, n] += 1.0
+            totals[batch_idx, p] += 1.0
+        ctx = tokens[:, step]  # (B,)
+        prior[:, step, :] = counts[batch_idx, ctx, :] / totals[batch_idx, ctx].unsqueeze(-1)
+
+    return prior

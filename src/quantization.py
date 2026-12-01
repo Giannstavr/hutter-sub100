@@ -28,18 +28,25 @@ Q_MAX = 7
 NUM_LEVELS = Q_MAX - Q_MIN + 1  # 15 levels: -7..7
 
 
-def quantize_per_in_channel(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_per_in_channel(
+    weight: torch.Tensor,
+    scale_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Symmetric per-input-channel quantization to {-7, ..., 7} with STE.
 
     Args:
         weight: Tensor of shape (out_features, in_features).
+        scale_override: Optional learnable scale of shape (1, in_features).
     Returns:
         (w_dequant_ste, q_int) where w_dequant_ste has straight-through gradients
         and q_int holds integer values in [-7, 7].
     """
-    # Per-input-channel scale: shape (1, in_features)
-    max_abs = weight.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6)
-    scale = max_abs / float(Q_MAX)
+    if scale_override is not None:
+        scale = scale_override.abs().clamp(min=1e-6)
+    else:
+        # Per-input-channel scale: shape (1, in_features)
+        max_abs = weight.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6)
+        scale = max_abs / float(Q_MAX)
     q_scaled = weight / scale
     q_rounded = q_scaled.clamp(Q_MIN, Q_MAX).round()
     # Straight-through estimator
@@ -48,23 +55,42 @@ def quantize_per_in_channel(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return w_dequant, q_rounded.detach().to(torch.int8)
 
 
-def soft_weight_entropy_loss(weight: torch.Tensor, temperature: float = 0.25) -> torch.Tensor:
-    """Differentiable proxy for empirical Shannon entropy (bits/param) over -7..7."""
-    max_abs = weight.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6)
-    scale = max_abs / float(Q_MAX)
-    q_scaled = (weight / scale).clamp(Q_MIN, Q_MAX)
+def quantize_activations_int8(x: torch.Tensor) -> torch.Tensor:
+    """Symmetric per-token INT8 (-127..127) activation fake quantization (AVX2 VPMADDUBSW proxy)."""
+    max_abs = x.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+    scale = max_abs / 127.0
+    q_scaled = x / scale
+    q_rounded = q_scaled.clamp(-127.0, 127.0).round()
+    q_ste = q_scaled + (q_rounded - q_scaled).detach()
+    return q_ste * scale
 
-    centers = torch.arange(Q_MIN, Q_MAX + 1, device=weight.device, dtype=weight.dtype)
-    # Soft assignment to the 15 discrete quantization bins
-    # Shape: (num_weights, 15)
-    dists = -((q_scaled.reshape(-1, 1) - centers.view(1, -1)) ** 2) / (2.0 * (temperature ** 2))
-    probs = F.softmax(dists, dim=-1).mean(dim=0).clamp(min=1e-9)
-    entropy_bits = -(probs * torch.log2(probs)).sum()
-    return entropy_bits
+
+def soft_weight_entropy_loss(
+    weight: torch.Tensor,
+    temperature: float = 0.25,
+    scale_override: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fast, outlier-preserving Rate-Distortion code-length surrogate over -7..7.
+
+    Uses log2(1 + |w / scale|), which:
+    - Strongly pulls redundant small weights toward bin 0 (high grad near 0).
+    - Preserves critical outlier weights in {-7..7} (grad decays as 1 / (1 + |q|)).
+    - Sums over weights (normalized by 1e4) so per-weight gradient does NOT vanish
+      as 1 / N_layer in large linear matrices.
+    """
+    del temperature  # kept for backward-compatible signature
+    if scale_override is not None:
+        scale = scale_override.detach().abs().clamp(min=1e-6)
+    else:
+        max_abs = weight.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6)
+        scale = max_abs / float(Q_MAX)
+    q_scaled = (weight / scale).clamp(Q_MIN, Q_MAX)
+    # Outlier-preserving log code-length in bits, scaled to match CE grad magnitude
+    return torch.log2(1.0 + q_scaled.abs()).sum() / 10_000.0
 
 
 class QuantizedLinear(nn.Linear):
-    """Drop-in nn.Linear with symmetric INT4 (-7..7) QAT and optional entropy penalty."""
+    """Drop-in nn.Linear with symmetric INT4 (-7..7) QAT, optional INT8 activations, and entropy penalty."""
 
     def __init__(
         self,
@@ -72,20 +98,34 @@ class QuantizedLinear(nn.Linear):
         out_features: int,
         bias: bool = False,
         qat_enabled: bool = True,
+        act_quant: bool = False,
+        learnable_scale: bool = False,
         entropy_reg: bool = False,
         entropy_temp: float = 0.25,
     ) -> None:
         super().__init__(in_features, out_features, bias=bias)
         self.qat_enabled = qat_enabled
+        self.act_quant = act_quant
+        self.learnable_scale = learnable_scale
         self.entropy_reg = entropy_reg
         self.entropy_temp = entropy_temp
         self.last_entropy_bits: torch.Tensor | None = None
+        if learnable_scale:
+            with torch.no_grad():
+                init_scale = self.weight.abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
+            self.weight_scale = nn.Parameter(init_scale)
+        else:
+            self.register_parameter("weight_scale", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.qat_enabled:
-            w_q, _ = quantize_per_in_channel(self.weight)
+            if self.act_quant:
+                x = quantize_activations_int8(x)
+            w_q, _ = quantize_per_in_channel(self.weight, self.weight_scale)
             if self.entropy_reg and self.training:
-                self.last_entropy_bits = soft_weight_entropy_loss(self.weight, self.entropy_temp)
+                self.last_entropy_bits = soft_weight_entropy_loss(
+                    self.weight, self.entropy_temp, self.weight_scale
+                )
             else:
                 self.last_entropy_bits = None
             return F.linear(x, w_q, self.bias)
@@ -95,21 +135,45 @@ class QuantizedLinear(nn.Linear):
     @torch.no_grad()
     def empirical_weight_bits(self) -> tuple[int, float]:
         """Return (num_params, exact_empirical_shannon_bits_per_param)."""
-        _, q_int = quantize_per_in_channel(self.weight)
+        _, q_int = quantize_per_in_channel(self.weight, self.weight_scale)
         shifted = (q_int.to(torch.int64) - Q_MIN).reshape(-1)
         counts = torch.bincount(shifted, minlength=NUM_LEVELS).tolist()
         return int(self.weight.numel()), shannon_entropy_bits(counts)
 
 
 def collect_weight_entropy_loss(model: nn.Module) -> torch.Tensor:
-    """Average differentiable weight entropy (bits/param) across all QuantizedLinear layers."""
+    """Sum of Rate-Distortion code-length penalties across all QuantizedLinear layers."""
     losses = []
     for m in model.modules():
         if isinstance(m, QuantizedLinear) and m.last_entropy_bits is not None:
             losses.append(m.last_entropy_bits)
     if not losses:
         return torch.tensor(0.0, device=next(model.parameters()).device)
-    return torch.stack(losses).mean()
+    return torch.stack(losses).sum()
+
+
+@torch.no_grad()
+def apply_rate_distortion_shrinkage(model: nn.Module, strength: float) -> None:
+    """Decoupled outlier-preserving proximal shrinkage (Muon-compatible Rate-Distortion QAT).
+
+    Applies: w <- sign(w) * max(0, |w| - strength * scale / (1 + |w / scale|))
+    - Pulls redundant small weights straight into integer bin 0 (crushing Shannon bits/weight).
+    - Barely touches critical outlier weights in {-7..7} (preserving accuracy).
+    - Runs decoupled after optimizer.step(), so Muon's Newton-Schulz orthogonalization
+      cannot wash it out.
+    """
+    if strength <= 0.0:
+        return
+    for m in model.modules():
+        if isinstance(m, QuantizedLinear) and m.qat_enabled and m.entropy_reg:
+            w = m.weight
+            if m.weight_scale is not None:
+                scale = m.weight_scale.detach().abs().clamp(min=1e-6)
+            else:
+                scale = w.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
+            q_abs = (w.abs() / scale).clamp(max=float(Q_MAX))
+            delta = (strength * scale) / (1.0 + q_abs)
+            w.copy_(w.sign() * (w.abs() - delta).clamp(min=0.0))
 
 
 @torch.no_grad()
