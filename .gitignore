@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Data, datasets, archives, and checkpoints
+data/
+checkpoints/
+runs/
+outputs/
+external/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+enwik8
+enwik8.zip
+enwik9
+enwik9.zip
+archive9
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
