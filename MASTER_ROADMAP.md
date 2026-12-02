@@ -1,6 +1,16 @@
 # `hutter-sub100` — Master Research Roadmap & Live Status
 
-**Goal:** Shatter `100,424,672` bytes (`fx2-cmix-transformer-v1`) on `enwik9` (`1,000,000,000` bytes), targeting **`< 90 MB`** (≥ €50,000+ Hutter Prize payout) under official rules (1 CPU core, ≤ ~50h, ≤ 10 GB RAM, bit-exact Intel/AMD, GPLv3).
+**Goal:** Beat BOTH the official Hutter Prize record (`100,424,672` B, `fx2-cmix-T`) **AND** the entire pending verification queue (`cmix-neif 2.0` @ **`93,388,956` B**, submitted Oct 30, 2026) by ≥ 1% → **Must beat `≤ 92,455,066` B (`92.45 MB`)**, targeting **`86–89 MB`** (€20,000–€37,000+ Hutter Prize payout) under strict official rules (1 CPU core, ≤ ~50h, ≤ 10 GB RAM, bit-exact Intel/AMD, GPLv3).
+
+### Real Competitive Frontier (Verified Dec 2026)
+- **Official Paid Record:** `fx2-cmix-T` (Jul 24, 2026) = `100,424,672` B (€37,300)
+- **Pending Verification Queue (5 claims, €35,898 total):**
+  1. `zmix 1.0` (Sep 14, 2026): `99,312,424` B
+  2. `cmix-lex-transformer lexth11c` (Sep 27, 2026): `99,313,750` B *(€0 — blocked by zmix)*
+  3. `cmix-neif 1.0` (Oct 5, 2026): `95,914,051` B
+  4. `cmix-neif-beehive` (Oct 23, 2026): `94,705,591` B
+  5. **`cmix-neif 2.0` (Oct 30, 2026): `93,388,956` B** ← **REAL TARGET TO BEAT (`≤ 92.45 MB`)!**
+- **Unrestricted LTCB (non-Hutter, 24.3 GiB RAM / 95h):** `Ex-Girlfriend 2.0` = `88,983,124` B
 
 ---
 
@@ -21,7 +31,7 @@
 | # | Innovation | Layer | Status & Exact Next Action | Est. `enwik9` Impact |
 |---|---|---|---|---|
 | **N4** | **End-to-End `V14d` + `Exp B` (`4.44M` `4×3 d=288`) + Stacked 0-Byte TTT (`DynamicEval lr=1.5e-4` + `AdaptiveNeuralCache`)** | Layer 1 + 2 + Online | **DONE (`2026-12-02`)!** `V14d` (`20 MB → 8.40 MB`, `42%`) + `Exp B` (`4.44M`, `13.6 min`) + **Stacked 0-Byte TTT (`-0.08224 nats/B` = `-3.74%` FREE!)** achieved `1.4678 bpb` end-to-end (`7.199 MB` MDL = `-20.4%` vs `B0` `9.048 MB`). | **Calibrated `1 GB` projection: `~91.0 – 94.8 MB` (conservative) / `~87.5 – 91.5 MB` (with `16M` speculative CPU model)!** |
-| **C1** | **Phase C — Port Proven Winners into Real Champion `external/fx2-cmix-transformer-v1/`** | Full Stack (PyTorch + C++ AVX2) | **NEXT MAJOR MILESTONE after `N4`.** Port: (1) Layer 1 `V14d` preprocessor, (2) `RD-QAT` into `pysrc/quantization.py` (works with existing `FX2TFWC2`), (3) Looped-Wide `Exp B` + `AdaptiveNeuralCache` + `OnlineHead` + tuned `DynamicEval`, (4) Speculative `B=8` AVX2 inference in `cpp_infer/`. Verify real end-to-end `cmix + Transformer` on `enwik8` before paid `enwik9` run! | **Target: `< 93 MB` (conservative) / `< 90 MB` (full stack)** on `enwik9` |
+| **C1** | **Phase C — Base on `cmix-neif 2.0` (`93.39 MB`, GPLv3) + Port Our 4 Unique Weapons** | Full Stack (PyTorch + C++ AVX2) | **ACTIVE NOW.** Real `./cmix` `V14d` benchmark running on Kaggle Linux x86-64; `phase_c/fx2_rd_qat_patch.py` verified **`-1.84 to -2.47 MB`** pure `2×` weight savings on real `6m-q4-fp32.tfwc2`. Next: clone `cmix-neif 2.0` (`93.39 MB`) and port our 4 unique weapons that `cmix-neif 2.0` lacks: (1) `Layer 1 V14d`, (2) `Decoupled RD-QAT`, (3) `Looped-Wide Exp B`, (4) `Speculative Batched CPU B=8` (`2.3–2.8×` faster → unlocks larger brain + wider INT8 `SEMCACHE` inside `10 GB / 50h`). | **Target: `86 – 89 MB` inside `≤ 10 GB / ≤ 50h`** (`-4.5%` to `-7.5%` below `cmix-neif 2.0` = €22k–€37k!) |
 
 ---
 
