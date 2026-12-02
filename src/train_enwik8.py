@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import lzma
 import math
 import os
 import time
@@ -28,6 +29,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
+from .layer1_v5 import Layer1V5Config, encode_layer1_v5
+from .layer1_v13 import encode_layer1_v13
+from .layer1_v14 import encode_layer1_v14
 from .model import (
     ContinuousNeuralCache,
     HutterByteLM,
@@ -35,6 +39,7 @@ from .model import (
     OnlineHeadAdapter,
     compute_causal_order1_prior,
 )
+from .online_ttt import evaluate_dynamic_eval_ttt
 from .quantization import (
     apply_rate_distortion_shrinkage,
     collect_weight_entropy_loss,
@@ -108,7 +113,15 @@ def build_optimizers(model: nn.Module, opt_name: str, lr: float) -> list[torch.o
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if p.ndim == 2 and "tok_emb" not in name and "lm_head" not in name:
+            if (
+                p.ndim == 2
+                and "tok_emb" not in name
+                and "lm_head" not in name
+                and "local_" not in name
+                and "patch_" not in name
+                and "global_to_local" not in name
+                and "loop_adapters" not in name
+            ):
                 muon_params.append(p)
             else:
                 adam_params.append(p)
@@ -187,10 +200,11 @@ def evaluate_online_adaptation_slice(
     """Compare frozen vs 0-byte-cost online adaptation (Neural Cache + Online Head SGD)."""
     model.eval()
     n = min(len(eval_bytes) - 1, max_eval_bytes)
-    cache = ContinuousNeuralCache(d_model=model.cfg.d_model, capacity=cache_capacity) if use_cache else None
+    h_dim = model.cfg.d_local if model.cfg.patch_size > 1 else model.cfg.d_model
+    cache = ContinuousNeuralCache(d_model=h_dim, capacity=cache_capacity) if use_cache else None
     head = (
         OnlineHeadAdapter(
-            d_model=model.cfg.d_model,
+            d_model=h_dim,
             vocab_size=model.cfg.vocab_size,
             lr=online_head_lr,
             device=device,
@@ -271,12 +285,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--entropy-reg", action="store_true", default=False)
     p.add_argument("--entropy-lambda", type=float, default=0.01)
     p.add_argument("--use-prior-input", action="store_true", default=False)
+    p.add_argument("--residual-prior-logits", action="store_true", default=False)
+    p.add_argument("--n-unique-layers", type=int, default=0)
+    p.add_argument("--loop-lora-rank", type=int, default=8)
+    p.add_argument("--patch-size", type=int, default=1)
+    p.add_argument("--local-layers", type=int, default=2)
+    p.add_argument("--d-local", type=int, default=128)
     p.add_argument("--entropy-routing", action="store_true", default=False)
     p.add_argument("--entropy-threshold-bits", type=float, default=2.5)
     p.add_argument("--fast-layers", type=int, default=3)
     p.add_argument("--moe-aux-weight", type=float, default=0.01)
     p.add_argument("--eval-online-cache", action="store_true", default=False)
     p.add_argument("--eval-online-head", action="store_true", default=False)
+    p.add_argument("--eval-ttt", action="store_true", default=False)
+    p.add_argument("--use-layer1-v11", action="store_true", default=False)
+    p.add_argument("--use-layer1-v13", action="store_true", default=False)
+    p.add_argument("--use-layer1-v14", action="store_true", default=False)
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -312,6 +336,35 @@ def main() -> None:
         raise FileNotFoundError(f"Dataset not found at {data_path}. Run scripts/download_enwik8.py first.")
 
     raw = np.fromfile(data_path, dtype=np.uint8)[: args.max_bytes]
+    orig_raw_bytes = len(raw)
+    layer1_side_compressed_bytes = 0
+    if args.use_layer1_v11 or args.use_layer1_v13 or args.use_layer1_v14:
+        tag = "v14" if args.use_layer1_v14 else ("v13" if args.use_layer1_v13 else "v11")
+        l1_cache_path = Path("/tmp") / f"l1_{tag}_{orig_raw_bytes}.bodies"
+        l1_side_path = Path("/tmp") / f"l1_{tag}_{orig_raw_bytes}.side.json"
+        if is_main:
+            t_l1 = time.time()
+            if args.use_layer1_v14:
+                streams = encode_layer1_v14(raw.tobytes(), space_absorbed=True, max_3byte=40_000, min_3byte_gain=10, verbose=True)
+            elif args.use_layer1_v13:
+                streams = encode_layer1_v13(raw.tobytes(), n_2byte=12192, sort_dict2_alpha=True, verbose=True)
+            else:
+                l1_cfg = Layer1V5Config(False, False, True, True, True, True)
+                streams = encode_layer1_v5(raw.tobytes(), l1_cfg, verbose=True)
+            side_c = sum(len(lzma.compress(v, preset=6)) for k, v in streams.items() if k != "bodies" and v)
+            l1_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            l1_cache_path.write_bytes(streams["bodies"])
+            l1_side_path.write_text(json.dumps({"side_compressed_bytes": side_c}), encoding="utf-8")
+            print(
+                f"[Layer 1 {tag.upper()}] {orig_raw_bytes/1e6:.2f} MB -> bodies={len(streams['bodies'])/1e6:.2f} MB "
+                f"({len(streams['bodies'])/orig_raw_bytes:.1%}) | side_lzma={side_c:,} B [{time.time()-t_l1:.1f}s]",
+                flush=True,
+            )
+        if is_ddp:
+            dist.barrier()
+        raw = np.fromfile(l1_cache_path, dtype=np.uint8)
+        layer1_side_compressed_bytes = int(json.loads(l1_side_path.read_text(encoding="utf-8"))["side_compressed_bytes"])
+
     if args.mode == "mdl":
         train_data = raw
         eval_data = raw
@@ -347,7 +400,7 @@ def main() -> None:
         persistent_workers=(num_workers > 0),
     )
 
-    need_prior = args.use_prior_input or args.entropy_routing
+    need_prior = args.use_prior_input or args.entropy_routing or args.residual_prior_logits
     cfg = ModelConfig(
         vocab_size=256,
         d_model=args.d_model,
@@ -365,6 +418,12 @@ def main() -> None:
         fast_layers=args.fast_layers,
         num_experts=args.num_experts,
         use_prior_input=args.use_prior_input,
+        residual_prior_logits=args.residual_prior_logits,
+        n_unique_layers=args.n_unique_layers,
+        loop_lora_rank=args.loop_lora_rank,
+        patch_size=args.patch_size,
+        local_layers=args.local_layers,
+        d_local=args.d_local,
     )
     raw_model = HutterByteLM(cfg).to(device)
     if is_ddp:
@@ -446,20 +505,31 @@ def main() -> None:
                 flush=True,
             )
 
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
+
     if is_main:
         out: dict[str, object] = {
             "exp_name": args.exp_name,
             "mode": args.mode,
             "optimizer": args.optimizer,
             "world_size": world_size,
+            "orig_raw_bytes": orig_raw_bytes,
+            "use_layer1_v11": args.use_layer1_v11,
+            "use_layer1_v13": args.use_layer1_v13,
+            "use_layer1_v14": args.use_layer1_v14,
+            "layer1_side_compressed_bytes": layer1_side_compressed_bytes,
             "eval_stream_bytes": len(eval_data),
             "val_nats_per_byte": eval_nats,
             "val_bpb": report.val_bpb,
             "stream_compressed_bytes": report.stream_compressed_bytes,
+            "end_to_end_stream_bytes": report.stream_compressed_bytes + layer1_side_compressed_bytes,
+            "end_to_end_bpb_on_orig": ((report.stream_compressed_bytes + layer1_side_compressed_bytes) * 8.0) / orig_raw_bytes,
             "num_params": num_params,
             "bits_per_param": bpp_weights,
             "double_weight_penalty_bytes": report.double_weight_penalty_bytes,
-            "total_effective_bytes": report.total_effective_bytes,
+            "total_effective_bytes": report.total_effective_bytes + layer1_side_compressed_bytes,
             "active_flops_ratio": active_flops,
         }
 
@@ -476,13 +546,21 @@ def main() -> None:
             out["online_adaptation"] = online_res
             print("[Online Adaptation]", json.dumps(online_res, indent=2), flush=True)
 
+        if args.eval_ttt:
+            ttt_res = evaluate_dynamic_eval_ttt(
+                raw_model,
+                eval_data,
+                device,
+                seq_len=args.seq_len,
+                use_prior=need_prior,
+            )
+            out["super_online_ttt"] = ttt_res
+            print("[Super-Online TTT (E02 v2)]", json.dumps(ttt_res, indent=2), flush=True)
+
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         with open(out_dir / f"{args.exp_name}.json", "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2)
-
-    if is_ddp:
-        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

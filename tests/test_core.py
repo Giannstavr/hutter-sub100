@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from src.layer1_transform import Layer1Config, decode_layer1, encode_layer1
+from src.online_ttt import evaluate_dynamic_eval_ttt
 from src.model import (
     ContinuousNeuralCache,
     HutterByteLM,
@@ -178,6 +179,65 @@ class TestHutterCore(unittest.TestCase):
         self.assertEqual(restored, sample)
         # Verify Rambot's second occurrence used cached ID (contrib_flags == [0, 1])
         self.assertEqual(list(streams["contrib_flags"]), [0, 1])
+
+    def test_exp_a_b_c_forward_backward_and_strict_causality(self) -> None:
+        # Exp A: Residual prior logits
+        cfg_a = ModelConfig(
+            vocab_size=64, d_model=32, n_layers=2, n_heads=2, d_mlp=64,
+            window_size=16, residual_prior_logits=True,
+        )
+        m_a = HutterByteLM(cfg_a)
+        x = torch.randint(0, 64, (2, 16))
+        prior = compute_causal_order1_prior(x, vocab_size=64)
+        logits_a = m_a(x, prior_probs=prior)
+        self.assertEqual(logits_a.shape, (2, 16, 64))
+        logits_a.sum().backward()
+
+        # Exp B: Looped recurrent depth (2 unique layers x 3 loops = 6 virtual layers + rank-4 LoRA)
+        cfg_b = ModelConfig(
+            vocab_size=64, d_model=32, n_layers=6, n_unique_layers=2, loop_lora_rank=4,
+            n_heads=2, d_mlp=64, window_size=16,
+        )
+        m_b = HutterByteLM(cfg_b)
+        self.assertEqual(len(m_b.blocks), 2)
+        self.assertEqual(len(m_b.loop_adapters), 6)
+        logits_b = m_b(x)
+        self.assertEqual(logits_b.shape, (2, 16, 64))
+        logits_b.sum().backward()
+
+        # Exp C: Hierarchical Byte-Patch (patch_size=4) + STRICT CAUSALITY PROOF
+        cfg_c = ModelConfig(
+            vocab_size=64, d_model=32, n_layers=2, n_heads=2, d_mlp=64,
+            window_size=16, patch_size=4, local_layers=2, d_local=16,
+        )
+        m_c = HutterByteLM(cfg_c)
+        m_c.eval()
+        x1 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]])
+        x2 = torch.tensor([[1, 2, 3, 4, 5, 6, 99 % 64, 88 % 64, 77 % 64, 66 % 64, 55 % 64, 44 % 64]])
+        with torch.no_grad():
+            out1 = m_c(x1)
+            out2 = m_c(x2)
+        # Tokens 0..5 are identical -> predictions at positions 0..5 MUST be bit-identical!
+        self.assertTrue(torch.allclose(out1[:, :6, :], out2[:, :6, :], atol=1e-5))
+        # Also verify backward works cleanly
+        m_c.train()
+        m_c(x1).sum().backward()
+
+    def test_super_online_ttt_reduces_loss(self) -> None:
+        import numpy as np
+        cfg = ModelConfig(
+            vocab_size=32, d_model=32, n_layers=4, n_unique_layers=2,
+            n_heads=2, d_mlp=64, window_size=32, qat_enabled=False,
+        )
+        m = HutterByteLM(cfg)
+        # Repeating pattern so causal dynamic evaluation MUST improve over frozen weights
+        pattern = np.tile(np.arange(8, dtype=np.uint8), 32)  # 256 bytes
+        res = evaluate_dynamic_eval_ttt(
+            m, pattern, device=torch.device("cpu"), seq_len=32,
+            max_eval_bytes=200, chunk_size=16, lr=1e-2, decay_to_base=0.01, cache_capacity=256,
+        )
+        self.assertGreater(res["dynamic_eval_ttt_gain_nats"], 0.05)
+        self.assertGreater(res["ttt_plus_cache_gain_nats"], 0.05)
 
 
 if __name__ == "__main__":
