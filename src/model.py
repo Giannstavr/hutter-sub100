@@ -61,6 +61,11 @@ class ModelConfig:
     ternary_qat: bool = False            # 1.58-bit {-1, 0, +1} absmean ternary on 2D body weights
     subln: bool = False                  # BitNet b1.58 SubLN before attn.out and mlp.down
     tie_embeddings: bool = False         # Tie tok_emb.weight = lm_head.weight (saves 2x MDL on V=4096)
+    # SOTA 2025-2026 Looped Transformer (Huginn Prelude-Core-Coda + Input Injection)
+    sandwich_loop: bool = False          # 1 Prelude + Core*core_loops + 1 Coda instead of uniform loop
+    prelude_layers: int = 1              # Unique entry layers (run once)
+    coda_layers: int = 1                 # Unique exit layers (run once)
+    core_loops: int = 5                  # Recurrent passes through middle core blocks
 
 
 class RMSNorm(nn.Module):
@@ -322,8 +327,16 @@ class HutterByteLM(nn.Module):
         self.cfg = cfg
         self.patch_size = max(1, cfg.patch_size)
         self.n_unique = cfg.n_unique_layers if cfg.n_unique_layers > 0 else cfg.n_layers
-        assert cfg.n_layers % self.n_unique == 0, "n_layers must be divisible by n_unique_layers"
-        self.n_loops = cfg.n_layers // self.n_unique
+        if cfg.sandwich_loop:
+            self.n_core = self.n_unique - cfg.prelude_layers - cfg.coda_layers
+            assert self.n_core >= 1, "sandwich_loop requires n_unique > prelude_layers + coda_layers"
+            self.n_loops = cfg.core_loops
+            self.eff_layers = cfg.prelude_layers + self.n_core * cfg.core_loops + cfg.coda_layers
+        else:
+            assert cfg.n_layers % self.n_unique == 0, "n_layers must be divisible by n_unique_layers"
+            self.n_core = self.n_unique
+            self.n_loops = cfg.n_layers // self.n_unique
+            self.eff_layers = cfg.n_layers
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.emb_norm = RMSNorm(cfg.d_model)
@@ -352,13 +365,24 @@ class HutterByteLM(nn.Module):
             [TransformerBlock(cfg, use_linear=(i not in attn_positions)) for i in range(self.n_unique)]
         )
 
-        # Exp B: Per-loop LoRA adapters when looping unique blocks
-        if self.n_loops > 1:
+        # Exp B / Huginn Sandwich: Per-loop LoRA adapters + Input Injection + Step Embeddings
+        if cfg.sandwich_loop:
+            self.loop_adapters = nn.ModuleList(
+                [LoopAdapter(cfg.d_model, rank=cfg.loop_lora_rank) for _ in range(self.n_core * cfg.core_loops)]
+            )
+            # Huginn persistent input injection gates (init 0.1 so loop starts smoothly) + loop step embeddings
+            self.loop_inj_gate = nn.Parameter(torch.full((cfg.core_loops, 1, 1, cfg.d_model), 0.1))
+            self.loop_step_emb = nn.Parameter(torch.zeros(cfg.core_loops, 1, 1, cfg.d_model))
+        elif self.n_loops > 1:
             self.loop_adapters = nn.ModuleList(
                 [LoopAdapter(cfg.d_model, rank=cfg.loop_lora_rank) for _ in range(cfg.n_layers)]
             )
+            self.register_parameter("loop_inj_gate", None)
+            self.register_parameter("loop_step_emb", None)
         else:
             self.loop_adapters = None
+            self.register_parameter("loop_inj_gate", None)
+            self.register_parameter("loop_step_emb", None)
 
         self.final_norm = RMSNorm(cfg.d_model)
 
@@ -401,7 +425,31 @@ class HutterByteLM(nn.Module):
         return logits
 
     def _run_backbone(self, x: torch.Tensor) -> torch.Tensor:
-        """Run unique blocks (looped n_loops times with per-loop LoRA if Exp B enabled)."""
+        """Run unique blocks (uniform Exp B loop or Huginn Prelude-Core-Coda sandwich)."""
+        if self.cfg.sandwich_loop:
+            p_end = self.cfg.prelude_layers
+            c_end = self.n_unique - self.cfg.coda_layers
+            # 1. Prelude (dedicated input extractor, runs once)
+            for blk in self.blocks[:p_end]:
+                x = blk(x)
+            x_prelude = x
+            # 2. Core (looped core_loops times with Huginn persistent input injection + step emb + LoRA)
+            step_idx = 0
+            assert self.loop_adapters is not None
+            assert self.loop_inj_gate is not None and self.loop_step_emb is not None
+            for r in range(self.cfg.core_loops):
+                if r > 0:
+                    x = x + self.loop_inj_gate[r] * x_prelude + self.loop_step_emb[r]
+                else:
+                    x = x + self.loop_step_emb[0]
+                for blk in self.blocks[p_end:c_end]:
+                    x = blk(x)
+                    x = self.loop_adapters[step_idx](x)
+                    step_idx += 1
+            # 3. Coda (dedicated logit decoder, runs once)
+            for blk in self.blocks[c_end:]:
+                x = blk(x)
+            return x
         if self.n_loops == 1:
             for blk in self.blocks:
                 x = blk(x)

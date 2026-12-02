@@ -312,6 +312,45 @@ class TestHutterCore(unittest.TestCase):
         _, bpp_after = measure_model_weight_bits(m)
         self.assertLess(bpp_after, bpp_before)
 
+    def test_shift2_huginn_sandwich_and_sparse_kl(self) -> None:
+        import numpy as np
+        from src.distill import project_teacher_topk_to_trie, sparse_forward_kl_loss
+        from src.subword_trie import PrefixClosedTrieVocab
+
+        # 1. Huginn Prelude-Core-Coda Sandwich + Persistent Input Injection (1 + 2*5 + 1 = 12 eff)
+        cfg = ModelConfig(
+            vocab_size=512, d_model=64, n_layers=12, n_unique_layers=4,
+            n_heads=4, d_mlp=128, window_size=32,
+            qat_enabled=True, ternary_qat=True, subln=True, tie_embeddings=True,
+            sandwich_loop=True, prelude_layers=1, coda_layers=1, core_loops=5,
+        )
+        m = HutterByteLM(cfg)
+        self.assertEqual(len(m.blocks), 4)
+        self.assertEqual(m.eff_layers, 12)
+        self.assertEqual(len(m.loop_adapters), 10)  # 2 core blocks * 5 loops
+        x = torch.randint(0, 512, (2, 16))
+        y = torch.randint(0, 512, (2, 16))
+        logits = m(x)
+        self.assertEqual(logits.shape, (2, 16, 512))
+
+        # 2. Cross-tokenizer projection + Sparse Forward-KL loss
+        sample = b"The quick brown fox jumps over the lazy dog. " * 20
+        vocab = PrefixClosedTrieVocab.train(sample, vocab_size=300, max_token_len=8, batch_add=32)
+        ids_u16, probs_u8 = project_teacher_topk_to_trie(
+            vocab, [b" quick", b" qu", b" brown"], np.array([0.6, 0.2, 0.2]), out_k=4
+        )
+        self.assertEqual(ids_u16.shape, (4,))
+        self.assertGreater(int(probs_u8.sum()), 250)
+
+        t_ids = torch.randint(0, 512, (2, 16, 4))
+        t_probs = torch.zeros(2, 16, 4, dtype=torch.uint8)
+        t_probs[:, ::2, 0] = 200
+        t_probs[:, ::2, 1] = 55
+        total_loss, hard_ce, soft_kl = sparse_forward_kl_loss(logits, y, t_ids, t_probs, alpha=0.5)
+        total_loss.backward()
+        self.assertGreater(float(soft_kl.item()), 0.0)
+        self.assertGreater(float(hard_ce.item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
