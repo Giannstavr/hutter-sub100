@@ -257,7 +257,7 @@ def main():
         num_params=total_params,
         bits_per_param=avg_bpp,
     )
-    total_with_vocab_mb = (rep.total_score_bytes + 2 * vocab_bytes) / 1e6
+    total_with_vocab_mb = (rep.total_effective_bytes + 2 * vocab_bytes) / 1e6
 
     # Also verify Zero-Speculation Online TrieByteMarginalizer on first 40 KB of val!
     # Using a simple online adaptive order-0/order-1 byte prior for internal boundaries
