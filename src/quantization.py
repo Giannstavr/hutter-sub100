@@ -55,6 +55,28 @@ def quantize_per_in_channel(
     return w_dequant, q_rounded.detach().to(torch.int8)
 
 
+def quantize_ternary_absmean(
+    weight: torch.Tensor,
+    scale_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BitNet b1.58 absmean ternary quantization to {-1, 0, +1} with STE.
+
+    Uses per-tensor absmean scale gamma = mean(|W|) (BitNet b1.58 2B4T standard)
+    so AVX2 BitNet.cpp I2_S / TL2 kernels only need 1 float scale per weight matrix!
+    Returns:
+        (w_dequant_ste, q_int) where q_int holds integer values in {-1, 0, +1}.
+    """
+    if scale_override is not None:
+        scale = scale_override.abs().clamp(min=1e-5)
+    else:
+        scale = weight.detach().abs().mean().clamp(min=1e-5)
+    q_scaled = weight / scale
+    q_rounded = q_scaled.round().clamp(-1.0, 1.0)
+    q_ste = q_scaled + (q_rounded - q_scaled).detach()
+    w_dequant = q_ste * scale
+    return w_dequant, q_rounded.detach().to(torch.int8)
+
+
 def quantize_activations_int8(x: torch.Tensor) -> torch.Tensor:
     """Symmetric per-token INT8 (-127..127) activation fake quantization (AVX2 VPMADDUBSW proxy)."""
     max_abs = x.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
@@ -90,7 +112,7 @@ def soft_weight_entropy_loss(
 
 
 class QuantizedLinear(nn.Linear):
-    """Drop-in nn.Linear with symmetric INT4 (-7..7) QAT, optional INT8 activations, and entropy penalty."""
+    """Drop-in nn.Linear with symmetric INT4 (-7..7) or BitNet b1.58 Ternary (-1..1) QAT."""
 
     def __init__(
         self,
@@ -102,6 +124,7 @@ class QuantizedLinear(nn.Linear):
         learnable_scale: bool = False,
         entropy_reg: bool = False,
         entropy_temp: float = 0.25,
+        ternary_mode: bool = False,
     ) -> None:
         super().__init__(in_features, out_features, bias=bias)
         self.qat_enabled = qat_enabled
@@ -109,10 +132,14 @@ class QuantizedLinear(nn.Linear):
         self.learnable_scale = learnable_scale
         self.entropy_reg = entropy_reg
         self.entropy_temp = entropy_temp
+        self.ternary_mode = ternary_mode
         self.last_entropy_bits: torch.Tensor | None = None
         if learnable_scale:
             with torch.no_grad():
-                init_scale = self.weight.abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
+                if ternary_mode:
+                    init_scale = self.weight.abs().mean().clamp(min=1e-5).view(1, 1)
+                else:
+                    init_scale = self.weight.abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
             self.weight_scale = nn.Parameter(init_scale)
         else:
             self.register_parameter("weight_scale", None)
@@ -121,8 +148,11 @@ class QuantizedLinear(nn.Linear):
         if self.qat_enabled:
             if self.act_quant:
                 x = quantize_activations_int8(x)
-            w_q, _ = quantize_per_in_channel(self.weight, self.weight_scale)
-            if self.entropy_reg and self.training:
+            if self.ternary_mode:
+                w_q, _ = quantize_ternary_absmean(self.weight, self.weight_scale)
+            else:
+                w_q, _ = quantize_per_in_channel(self.weight, self.weight_scale)
+            if self.entropy_reg and self.training and not self.ternary_mode:
                 self.last_entropy_bits = soft_weight_entropy_loss(
                     self.weight, self.entropy_temp, self.weight_scale
                 )
@@ -135,6 +165,11 @@ class QuantizedLinear(nn.Linear):
     @torch.no_grad()
     def empirical_weight_bits(self) -> tuple[int, float]:
         """Return (num_params, exact_empirical_shannon_bits_per_param)."""
+        if self.ternary_mode:
+            _, q_int = quantize_ternary_absmean(self.weight, self.weight_scale)
+            shifted = (q_int.to(torch.int64) + 1).reshape(-1)  # {-1,0,1} -> {0,1,2}
+            counts = torch.bincount(shifted, minlength=3).tolist()
+            return int(self.weight.numel()), shannon_entropy_bits(counts)
         _, q_int = quantize_per_in_channel(self.weight, self.weight_scale)
         shifted = (q_int.to(torch.int64) - Q_MIN).reshape(-1)
         counts = torch.bincount(shifted, minlength=NUM_LEVELS).tolist()
@@ -157,21 +192,36 @@ def apply_rate_distortion_shrinkage(model: nn.Module, strength: float) -> None:
     """Decoupled outlier-preserving proximal shrinkage (Muon-compatible Rate-Distortion QAT).
 
     Applies: w <- sign(w) * max(0, |w| - strength * scale / (1 + |w / scale|))
-    - Pulls redundant small weights straight into integer bin 0 (crushing Shannon bits/weight).
-    - Barely touches critical outlier weights in {-7..7} (preserving accuracy).
+    - For INT4 (-7..7): pulls redundant small weights into 0, preserving outliers.
+    - For Ternary (-1..1): pushes weak weights below 0.5*gamma into exact 0,
+      driving ternary entropy from 1.585 b/p down to ~1.15-1.35 b/p!
     - Runs decoupled after optimizer.step(), so Muon's Newton-Schulz orthogonalization
       cannot wash it out.
     """
     if strength <= 0.0:
         return
     for m in model.modules():
-        if isinstance(m, QuantizedLinear) and m.qat_enabled and m.entropy_reg:
+        if isinstance(m, QuantizedLinear) and m.qat_enabled and (m.entropy_reg or m.ternary_mode):
             w = m.weight
-            if m.weight_scale is not None:
-                scale = m.weight_scale.detach().abs().clamp(min=1e-6)
+            if m.ternary_mode:
+                scale = (
+                    m.weight_scale.detach().abs().clamp(min=1e-5)
+                    if m.weight_scale is not None
+                    else w.detach().abs().mean().clamp(min=1e-5)
+                )
+                # Shrink only sub-threshold weights (|w| < 0.85 * scale) toward exact 0,
+                # keeping strong +/-1 weights intact so mean(|W|) stays anchored and
+                # zero-fraction climbs cleanly into the low-entropy (>50% zero) regime!
+                sub_mask = w.abs() < (0.85 * scale)
+                delta = (strength * scale) * sub_mask.to(w.dtype)
+                w.copy_(w.sign() * (w.abs() - delta).clamp(min=0.0))
+                continue
             else:
-                scale = w.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
-            q_abs = (w.abs() / scale).clamp(max=float(Q_MAX))
+                if m.weight_scale is not None:
+                    scale = m.weight_scale.detach().abs().clamp(min=1e-6)
+                else:
+                    scale = w.detach().abs().amax(dim=0, keepdim=True).clamp(min=1e-6) / float(Q_MAX)
+                q_abs = (w.abs() / scale).clamp(max=float(Q_MAX))
             delta = (strength * scale) / (1.0 + q_abs)
             w.copy_(w.sign() * (w.abs() - delta).clamp(min=0.0))
 

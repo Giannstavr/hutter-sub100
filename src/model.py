@@ -57,6 +57,10 @@ class ModelConfig:
     patch_size: int = 1                  # Exp C: >1 enables Hierarchical Byte-Patch (MegaByte/BLT)
     local_layers: int = 2                # Exp C: tiny local byte decoder depth
     d_local: int = 128                   # Exp C: tiny local byte decoder width
+    # Paradigm Shift 1 toggles (BitNet b1.58 2B4T + Subword V=4096)
+    ternary_qat: bool = False            # 1.58-bit {-1, 0, +1} absmean ternary on 2D body weights
+    subln: bool = False                  # BitNet b1.58 SubLN before attn.out and mlp.down
+    tie_embeddings: bool = False         # Tie tok_emb.weight = lm_head.weight (saves 2x MDL on V=4096)
 
 
 class RMSNorm(nn.Module):
@@ -118,11 +122,14 @@ class SlidingWindowAttention(nn.Module):
             cfg.d_model, 3 * cfg.d_model, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
+        self.subln = RMSNorm(cfg.d_model) if cfg.subln else nn.Identity()
         self.out = QuantizedLinear(
             cfg.d_model, cfg.d_model, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
@@ -138,7 +145,7 @@ class SlidingWindowAttention(nn.Module):
         # Sliding-window causal mask (cached)
         mask = _get_causal_mask(t, self.window_size, x.device)
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.out(attn_out.transpose(1, 2).contiguous().view(b, t, c))
+        return self.out(self.subln(attn_out.transpose(1, 2).contiguous().view(b, t, c)))
 
 
 class GatedLinearDeltaAttention(nn.Module):
@@ -152,16 +159,20 @@ class GatedLinearDeltaAttention(nn.Module):
             cfg.d_model, 4 * cfg.d_model, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
         self.decay = QuantizedLinear(
             cfg.d_model, cfg.n_heads, bias=True,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=False,  # tiny (n_heads x d) decay gate stays INT4
         )
+        self.subln = RMSNorm(cfg.d_model) if cfg.subln else nn.Identity()
         self.out = QuantizedLinear(
             cfg.d_model, cfg.d_model, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
@@ -187,7 +198,7 @@ class GatedLinearDeltaAttention(nn.Module):
         scores = scores * decay_mat
         denom = scores.abs().sum(dim=-1, keepdim=True).clamp(min=1.0)
         y = torch.matmul(scores / denom, v) * g
-        return self.out(y.transpose(1, 2).contiguous().view(b, t, c))
+        return self.out(self.subln(y.transpose(1, 2).contiguous().view(b, t, c)))
 
 
 class ReLU2MLP(nn.Module):
@@ -197,17 +208,20 @@ class ReLU2MLP(nn.Module):
             cfg.d_model, cfg.d_mlp, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
+        self.subln = RMSNorm(cfg.d_mlp) if cfg.subln else nn.Identity()
         self.down = QuantizedLinear(
             cfg.d_mlp, cfg.d_model, bias=False,
             qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
             learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+            ternary_mode=cfg.ternary_qat,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Clamp before squaring to prevent FP16 overflow (max FP16 = 65504 -> sqrt ~= 255)
         h = F.relu(self.up(x)).clamp(max=200.0)
-        return self.down(h * h)
+        return self.down(self.subln(h * h))
 
 
 class Top1SparseMoEMLP(nn.Module):
@@ -375,7 +389,10 @@ class HutterByteLM(nn.Module):
                 cfg.d_model, cfg.vocab_size, bias=False,
                 qat_enabled=cfg.qat_enabled, act_quant=cfg.act_quant,
                 learnable_scale=cfg.learnable_scale, entropy_reg=cfg.entropy_reg,
+                ternary_mode=False,  # Keep tied emb/head at INT4 RD-QAT per BitNet Reloaded + ParetoQ
             )
+            if cfg.tie_embeddings:
+                self.tok_emb.weight = self.lm_head.weight
         self.last_active_flops_ratio: float = 1.0
 
     def _softcap(self, logits: torch.Tensor) -> torch.Tensor:

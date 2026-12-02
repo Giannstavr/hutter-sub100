@@ -239,6 +239,79 @@ class TestHutterCore(unittest.TestCase):
         self.assertGreater(res["dynamic_eval_ttt_gain_nats"], 0.05)
         self.assertGreater(res["ttt_plus_cache_gain_nats"], 0.05)
 
+    def test_shift1_prefix_closed_trie_and_marginalizer(self) -> None:
+        import numpy as np
+        from src.subword_trie import PrefixClosedTrieVocab, TrieByteMarginalizer
+
+        sample = (
+            b"<page><title>Wikipedia</title><text>The quick brown fox jumps over the lazy dog. "
+            b"The quick brown fox jumps again in Wikipedia articles!</text></page>\n"
+        ) * 20
+        vocab = PrefixClosedTrieVocab.train(sample, vocab_size=320, max_token_len=8, batch_add=32)
+        self.assertTrue(vocab.verify_prefix_closed())
+        self.assertEqual(vocab.vocab_size, 320)
+
+        # Round-trip encode/decode + binary serialize/deserialize must be 100% bit-exact
+        toks = vocab.encode(sample)
+        self.assertEqual(vocab.decode(toks), sample)
+        self.assertGreater(len(sample) / len(toks), 1.5)
+        blob = vocab.serialize()
+        vocab2 = PrefixClosedTrieVocab.deserialize(blob)
+        self.assertEqual(vocab2.encode(sample), toks)
+
+        # Zero-speculation TrieByteMarginalizer: exact sum=1.0 and exact token count match!
+        marg = TrieByteMarginalizer(vocab)
+        rng = np.random.default_rng(42)
+        fake_probs = rng.dirichlet(np.ones(vocab.vocab_size))
+        marg.set_token_probs(fake_probs)
+        emitted_online: list[int] = []
+        for b in sample[:200]:
+            p_byte = marg.predict_next_byte()
+            self.assertEqual(p_byte.shape, (256,))
+            self.assertAlmostEqual(float(p_byte.sum()), 1.0, places=6)
+            self.assertGreater(float(p_byte[b]), 0.0)
+            emitted = marg.advance_byte(b)
+            for tid in emitted:
+                emitted_online.append(tid)
+                marg.set_token_probs(fake_probs)
+        if marg.cur_node != -1:
+            emitted_online.append(marg.cur_node)
+        self.assertEqual(emitted_online, vocab.encode(sample[:200]))
+
+    def test_shift1_ternary_bitnet_looped_model(self) -> None:
+        from src.quantization import (
+            apply_rate_distortion_shrinkage,
+            quantize_ternary_absmean,
+        )
+
+        w = torch.randn(32, 64, requires_grad=True)
+        w_q, q_int = quantize_ternary_absmean(w)
+        self.assertTrue(set(q_int.unique().tolist()).issubset({-1, 0, 1}))
+        w_q.pow(2).sum().backward()
+        self.assertIsNotNone(w.grad)
+
+        cfg = ModelConfig(
+            vocab_size=512, d_model=64, n_layers=6, n_unique_layers=2,
+            n_heads=4, d_mlp=128, window_size=32,
+            qat_enabled=True, act_quant=True, entropy_reg=True,
+            ternary_qat=True, subln=True, tie_embeddings=True,
+        )
+        m = HutterByteLM(cfg)
+        self.assertIs(m.tok_emb.weight, m.lm_head.weight)
+        x = torch.randint(0, 512, (2, 16))
+        y = torch.randint(0, 512, (2, 16))
+        logits = m(x)
+        self.assertEqual(logits.shape, (2, 16, 512))
+        F.cross_entropy(logits.reshape(-1, 512), y.reshape(-1)).backward()
+
+        _, bpp_before = measure_model_weight_bits(m)
+        # Ternary body + INT4 tied head should be well below 4 b/p even before shrinkage
+        self.assertLess(bpp_before, 4.0)
+        for _ in range(25):
+            apply_rate_distortion_shrinkage(m, strength=0.08)
+        _, bpp_after = measure_model_weight_bits(m)
+        self.assertLess(bpp_after, bpp_before)
+
 
 if __name__ == "__main__":
     unittest.main()
