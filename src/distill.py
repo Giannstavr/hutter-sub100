@@ -112,3 +112,50 @@ def sparse_forward_kl_loss(
     total_loss = mixed.mean()
     soft_kl_mean = soft_ce_tok[aligned].mean()
     return total_loss, hard_ce, soft_kl_mean
+
+
+def tail_safe_forward_kl_loss(
+    student_logits: torch.Tensor,
+    hard_targets: torch.Tensor,
+    teacher_ids: torch.Tensor,
+    teacher_probs_u8: torch.Tensor,
+    alpha: float = 0.25,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tail-safe, confidence-weighted Forward-KL loss for lossless compression.
+
+    Fixes Top-K renormalization bias:
+    1. Only applies teacher KL on positions where the true target is INSIDE teacher Top-K
+       (never penalizes the student on tail events where teacher missed!).
+    2. Scales per-position KL weight by teacher Top-1 confidence `p_max` (when teacher
+       is flat/uncertain, tail mass outside Top-K is large, so weight drops smoothly).
+    """
+    v = student_logits.size(-1)
+    logits_f = student_logits.float()
+    hard_ce_tok = F.cross_entropy(logits_f.reshape(-1, v), hard_targets.reshape(-1), reduction="none")
+    hard_ce = hard_ce_tok.mean()
+
+    if alpha <= 0.0:
+        return hard_ce, hard_ce, torch.zeros_like(hard_ce)
+
+    t_probs = teacher_probs_u8.float()
+    t_sum = t_probs.sum(dim=-1, keepdim=True)
+    aligned = t_sum.squeeze(-1) > 0.5
+    t_ids_long = teacher_ids.long()
+    in_topk = (t_ids_long == hard_targets.unsqueeze(-1)).any(dim=-1)
+    valid = aligned & in_topk
+    if not valid.any():
+        return hard_ce, hard_ce, torch.zeros_like(hard_ce)
+
+    t_probs_norm = t_probs / t_sum.clamp(min=1.0)
+    # Confidence weight: p_max in [0, 1] (top-1 mass of teacher's top-K)
+    p_max = t_probs_norm[..., 0].clamp(0.0, 1.0)
+    w_kd = torch.where(valid, alpha * p_max, torch.zeros_like(p_max))
+
+    log_p_s = F.log_softmax(logits_f / temperature, dim=-1)
+    gathered_log_p = log_p_s.gather(dim=-1, index=t_ids_long)
+    soft_ce_tok = -(t_probs_norm * gathered_log_p).sum(dim=-1) * (temperature * temperature)
+
+    hard_ce_2d = hard_ce_tok.view_as(valid)
+    mixed = (1.0 - w_kd) * hard_ce_2d + w_kd * soft_ce_tok
+    return mixed.mean(), hard_ce, soft_ce_tok[valid].mean()

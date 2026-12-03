@@ -351,6 +351,15 @@ class TestHutterCore(unittest.TestCase):
         self.assertGreater(float(soft_kl.item()), 0.0)
         self.assertGreater(float(hard_ce.item()), 0.0)
 
+        # Tail-safe KD: must skip positions where hard_target is outside teacher Top-K
+        from src.distill import tail_safe_forward_kl_loss
+        t_ids_hit = t_ids.clone()
+        t_ids_hit[:, 0, 0] = y[:, 0]  # guarantee at least 1 in-Top-K hit
+        logits2 = m(x)
+        ts_loss, _, ts_soft = tail_safe_forward_kl_loss(logits2, y, t_ids_hit, t_probs, alpha=0.35)
+        ts_loss.backward()
+        self.assertGreater(float(ts_soft.item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
