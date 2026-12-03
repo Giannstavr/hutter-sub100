@@ -78,3 +78,20 @@ All variants verified **100% bit-exact lossless** on full 100,000,000 bytes of `
 - **Subword `V=4096` + Looped-Wide (`4×3 d=384`) is a verified breakthrough:** At identical `9.2M` stored params and 4-ep `20 MB` `enwik8` budget, **Shift 1 INT4 smashed `Neif2_RD0030` by `-0.0788 bpb` (`-5.1%` lower entropy, `1.4683` vs `1.5471 bpb`)** while running **`1.4×` faster on 1 CPU core** (`33–35h` vs `49.2h`) with `8.5 KB` LZMA vocab and 100% bit-exact lossless round-trip (`2.816 B/tok`).
 - **Rate-distortion crossover (Ternary vs. INT4):** Ternary (`1.848 b/p`, `4.27 MB` `2×`, `25.2h` AVX2) wins at `100 MB` (`23.69 MB`), while INT4 (`1.4683 bpb`, `6.61 MB` `2×`) wins decisively at `1 GB enwik9` (`-8.3 MB` over equal-param Ternary). At *equal* `6.6 MB` `2×` weight budget, Ternary would hold `~14.5M` unique (`~43.5M` eff.) params.
 - **Honest Online Trie-Byte caveat:** With a dumb static order-1 bigram boundary prior, standalone `TrieByteMarginalizer` had a `+0.37–0.39 bpb` gap vs. direct token coding (`1.7988` vs `1.4110 bpb`) on internal boundaries — proving that either `cmix` must supply the non-child boundary prior (where `cmix` is already near-optimal on spaces/punctuation) OR we should also evaluate direct subword-token mixing.
+
+
+---
+
+## Paradigm Shift 2: `Qwen2.5-1.5B` Teacher Cache (`0.7721 bpb` ceiling) + Equal-Footprint (`~6.6 MB 2×`) INT4 vs. 1.58-bit Ternary Battle (`20 MB enwik8`, 4-ep MDL, 2×T4 DDP)
+
+| Run (`~6.6 MB 2×` EQUAL Budget) | Precision / Arch | Unique Params | Bits/Param (`2×` Wt) | Held-Out `val_bpb` (`nats/B`) | `100 MB` MDL | `1 GB enwik9` Stream+`2×`Wt |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `Qwen/Qwen2.5-1.5B` (Teacher ceiling) | FP16 1.5B zero-shot | `1,540M` | — | **`0.7721`** (`0.5352`) | — | — |
+| **`Shift 1 INT4` (baseline)** | **INT4 RD-QAT, `4×3` uniform `d=384`, hard CE** | **`9.18M`** | `2.868 b/p` (`6.61 MB`) | **`1.4683`** (`1.0177`) | `24.96 MB` | **`190.10 MB` (#1!)** |
+| `Shift 2 INT4` (`int4_huginn`) | INT4 RD-QAT, `1+2×5+1` Huginn `d=384`, Qwen Top-8 renorm | `9.17M` | `2.844 b/p` (`6.55 MB`) | `1.4718` (`1.0202`) | `24.95 MB` | `190.52 MB` |
+| `Shift 2 Ternary` (`ternary_huginn_eq`) | 1.58-bit BitNet + SubLN, `1+2×5+1` Huginn `d=512`, Qwen Top-8 renorm | `15.59M` | `1.700 b/p` (`6.65 MB`) | `1.5027` (`1.0416`) | `25.43 MB` | `194.49 MB` |
+
+**Decisive Findings (Verified):**
+- **INT4 RD-QAT decisively beats 1.58-bit Ternary even at EQUAL `~6.6 MB 2×` weight footprint:** Giving Ternary `70%` more params (`15.59M d=512` vs `9.17M d=384`) still lost by `+0.0309 bpb` (`+3.97 MB` on `enwik9`) and trained `1.75×` slower. **Lock in INT4 RD-QAT (`{-7..7}` + decoupled proximal shrinkage)!**
+- **Two exact bugs identified in Shift 2 v1 (`1.4718` vs `1.4683 bpb`):** (1) Renormalizing truncated Top-8 Qwen probs to `1.0` injects tail-truncation bias into compression log-loss; must use unnormalized mass-weighted KD (`(1 - m)` on true target). (2) `1+2×5+1` Huginn at `n_unique=4` under-utilizes `50%` of unique weights (`Prelude` + `Coda` run `1×` instead of `3×`); `4×3` uniform looping maximizes effective params per stored byte.
+- **Reusable Teacher Cache Saved Locally:** `data/shift2_qwen_cache/shift2_qwen15b_v4096_cache.npz` (`71.29 MB` compressed, `3.64M` aligned positions).
