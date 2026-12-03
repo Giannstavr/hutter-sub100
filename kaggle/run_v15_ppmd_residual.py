@@ -823,13 +823,29 @@ def find_enwik8(repo_root: Path) -> Path:
     return Path("/tmp/enwik8")
 
 
-def run_benchmark(n_mb: int = 25, epochs: float = 12.0, order: int = 12, seq_len: int = 1024, batch_size: int = 32) -> dict:
+def run_benchmark(
+    n_mb: int = 25,
+    epochs: float = 12.0,
+    order: int = 12,
+    seq_len: int = 1024,
+    batch_size: int = 32,
+    d_model: int = 128,
+    n_heads: int = 4,
+    d_mlp: int = 384,
+    n_unique: int = 2,
+    n_loops: int = 2,
+    lr: float = 3.0e-3,
+) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
     from src.layer1_v15 import Layer1V15Config, decode_layer1_v15, encode_layer1_v15
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== Imp #3 + Speedups + Best-Ckpt ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size}) ===", flush=True)
+    print(
+        f"=== Imp #4 Scaling ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
+        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L) ===",
+        flush=True,
+    )
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
 
     work_dir = Path("/tmp/v15_ppmd_work")
@@ -864,15 +880,18 @@ def run_benchmark(n_mb: int = 25, epochs: float = 12.0, order: int = 12, seq_len
         flush=True,
     )
 
-    # Train 0.493M RoPE Looped Residual LM with GPU uint8 dequant + fp16 Tensor Cores + Best-Checkpoint!
+    # Train RoPE Looped Residual LM with GPU uint8 dequant + fp16 Tensor Cores + Best-Checkpoint!
     steps = max(200, int(round(epochs * n_tot / (batch_size * seq_len))))
     torch.manual_seed(42)
     rng = np.random.default_rng(42)
-    model = RoPELoopedResidualByteLM(d_model=128, n_heads=4, d_mlp=384, n_unique_layers=2, n_loops=2, max_seq_len=seq_len).to(device)
+    model = RoPELoopedResidualByteLM(
+        d_model=d_model, n_heads=n_heads, d_mlp=d_mlp,
+        n_unique_layers=n_unique, n_loops=n_loops, max_seq_len=seq_len,
+    ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     w_2x_bytes = int((n_params * 2.5 / 8.0) * 2.0)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=3.0e-3, weight_decay=0.01)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
     use_fp16 = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
@@ -886,7 +905,11 @@ def run_benchmark(n_mb: int = 25, epochs: float = 12.0, order: int = 12, seq_len
     ema_bpb = full_ppmd_bpb
     check_every = max(100, steps // 6)
 
-    print(f"[3/5] Training M_Tiny_0.49M ({n_params:,} params, {epochs} ep = {steps:,} steps, B={batch_size}x{seq_len})...", flush=True)
+    print(
+        f"[3/5] Training Looped LM ({n_params/1e6:.2f}M params, 2x RD-QAT={w_2x_bytes/1024:.0f} KB, "
+        f"{epochs} ep = {steps:,} steps, B={batch_size}x{seq_len}, lr={lr})...",
+        flush=True,
+    )
     t_tr = time.time()
     model.train()
     for step in range(1, steps + 1):
@@ -1039,8 +1062,19 @@ def main() -> None:
     ap.add_argument("--order", type=int, default=12)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--d-model", type=int, default=128)
+    ap.add_argument("--n-heads", type=int, default=4)
+    ap.add_argument("--d-mlp", type=int, default=384)
+    ap.add_argument("--n-unique", type=int, default=2)
+    ap.add_argument("--n-loops", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=3.0e-3)
     args = ap.parse_args()
-    run_benchmark(n_mb=args.mb, epochs=args.epochs, order=args.order, seq_len=args.seq_len, batch_size=args.batch_size)
+    run_benchmark(
+        n_mb=args.mb, epochs=args.epochs, order=args.order,
+        seq_len=args.seq_len, batch_size=args.batch_size,
+        d_model=args.d_model, n_heads=args.n_heads, d_mlp=args.d_mlp,
+        n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
+    )
 
 
 if __name__ == "__main__":
