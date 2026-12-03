@@ -254,7 +254,16 @@ def find_enwik8(repo_root: Path) -> Path:
     return dl_out
 
 
-def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: int = 256, batch_size: int = 64) -> dict:
+def run_benchmark(
+    n_mb: int = 10,
+    epochs: float = 5.0,
+    order: int = 12,
+    top_k: int = 32,
+    seq_len: int = 128,
+    batch_size: int = 32,
+    tiny_only: bool = False,
+) -> dict:
+    import lzma
     import torch
     import torch.nn.functional as F
 
@@ -266,7 +275,7 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
     from src.stage_c_online import forward_with_hidden
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== V15 Byte + Real C++ PPMd O{order} + Tiny Looped Residual LM + 0-B Online ({n_mb} MB enwik8) ===", flush=True)
+    print(f"=== V15 Byte + Real C++ PPMd O{order} (top-{top_k}) + Looped Residual LM ({epochs} ep) + 0-B Online ({n_mb} MB enwik8) ===", flush=True)
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
 
     work_dir = Path("/tmp/v15_ppmd_work")
@@ -283,25 +292,33 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
     bodies = np.frombuffer(streams["bodies"], dtype=np.uint8)
     ratio = len(bodies) / len(raw)
     n_tot = len(bodies)
-    n_train = int(n_tot * 0.80)
     print(f"[1/4] V15 Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]", flush=True)
 
-    # 2. Real C++ PPMd O12/O14 Prior
+    # 2. Real C++ PPMd O12/O14 Prior (top-32 eliminates tail truncation leak!)
     t1 = time.time()
     top_syms, top_probs, tail_prob, true_prob, stats = run_cpp_ppmd_prior(
-        so_path, bodies, order=order, mem_mb=256, top_k=16
+        so_path, bodies, order=order, mem_mb=256, top_k=top_k
     )
     t_ppmd = time.time() - t1
     full_ppmd_bpb = float(stats[0] / n_tot)
+
+    # Verify exact top-K reconstruction loss vs exact PPMd O12
+    chk_idx = np.arange(0, min(n_tot - seq_len - 2, 65536), seq_len)
+    lp_chk, _ = reconstruct_log_prior(top_syms, top_probs, tail_prob, chk_idx, seq_len)
+    offs_chk = chk_idx[:, None] + np.arange(1, seq_len + 1)[None, :]
+    y_chk = torch.from_numpy(bodies[offs_chk].astype(np.int64))
+    recon_bpb = float(F.cross_entropy(lp_chk.reshape(-1, 256), y_chk.reshape(-1)).item() / math.log(2))
+    exact_chk_bpb = float(-np.mean(np.log2(np.maximum(true_prob[offs_chk], 1e-7))))
+
     print(
         f"[2/4] Real C++ PPMd O{order}: {n_tot/t_ppmd/1e6:.2f} MB/s ({t_ppmd:.1f}s) | "
         f"Full-Stream={full_ppmd_bpb:.4f} bpb_stream ({full_ppmd_bpb*ratio:.4f} bpb_raw_bodies)\n"
-        f"      Top-1={stats[1]*100:.2f}% | Top-4={stats[2]*100:.2f}% | Speculative B=8 Accept={stats[3]:.2f} B/call\n",
+        f"      Top-1={stats[1]*100:.2f}% | Top-4={stats[2]*100:.2f}% | Speculative B=8 Accept={stats[3]:.2f} B/call\n"
+        f"      Top-{top_k} truncation check: exact={exact_chk_bpb:.4f} vs recon={recon_bpb:.4f} (gap={recon_bpb-exact_chk_bpb:+.4f} bpb)\n",
         flush=True,
     )
 
     # Exact side-stream overhead (dict + nums + V10 metadata, compressed with LZMA-6)
-    import lzma
     side_bytes = sum(len(lzma.compress(v, preset=6)) for k, v in streams.items() if k != "bodies" and v)
     ppmd_total_bytes = int(stats[0] / 8.0) + side_bytes
     print(
@@ -310,24 +327,37 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
         flush=True,
     )
 
+    steps = max(100, int(round(epochs * n_tot / (batch_size * seq_len))))
+    print(f"[3/4] Training schedule: {epochs} epochs -> {steps:,} steps (batch={batch_size}, seq={seq_len})\n", flush=True)
+
     results = {
         "n_mb": n_mb,
+        "epochs": epochs,
+        "steps": steps,
+        "top_k": top_k,
         "v15_bodies_bytes": n_tot,
         "v15_side_bytes": side_bytes,
         "v15_ratio": ratio,
         "ppmd_order": order,
         "ppmd_full_bpb_stream": full_ppmd_bpb,
+        "ppmd_trunc_gap_bpb": recon_bpb - exact_chk_bpb,
         "ppmd_total_bytes": ppmd_total_bytes,
         "ppmd_top1": float(stats[1]),
         "ppmd_spec_b8_accept": float(stats[3]),
         "models": {},
     }
 
-    # 3. Train Tiny & Small Looped Residual Byte-LMs on 100% of the stream (true Hutter MDL!)
+    # 3. Train Tiny (& Small on GPU) Looped Residual Byte-LMs on 100% of the stream (true Hutter MDL!)
     model_specs = [
         ("M_Tiny_0.51M", dict(d_model=128, n_heads=4, d_mlp=384, n_unique_layers=2, n_loops=2)),
-        ("M_Small_1.85M", dict(d_model=192, n_heads=6, d_mlp=576, n_unique_layers=3, n_loops=3)),
     ]
+    if not tiny_only and device.type == "cuda":
+        model_specs.append(
+            ("M_Small_1.85M", dict(d_model=192, n_heads=6, d_mlp=576, n_unique_layers=3, n_loops=3))
+        )
+
+    cache_sz = 32768 if device.type == "cuda" else 8192
+    c_chunk = 64 if device.type == "cuda" else 128
 
     for m_name, m_kw in model_specs:
         torch.manual_seed(42)
@@ -336,13 +366,12 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
         n_params = sum(p.numel() for p in model.parameters())
         w_2x_bytes = int((n_params * 2.5 / 8.0) * 2.0)
         opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=0.01)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=2e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
 
         t_tr = time.time()
         model.train()
         use_amp = device.type == "cuda"
         for step in range(1, steps + 1):
-            # Hutter MDL: train across 100% of the target file (exact same regime as enwik9!)
             idx = rng.integers(0, n_tot - seq_len - 2, size=batch_size)
             offs = idx[:, None] + np.arange(seq_len)[None, :]
             x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
@@ -359,7 +388,7 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
-            if step in (steps // 4, steps // 2, steps):
+            if step in (steps // 4, steps // 2, (3 * steps) // 4, steps):
                 print(
                     f"  [{m_name}] step {step:4d}/{steps} | train={loss.item()/math.log(2):.4f} bpb_stream [{time.time()-t_tr:.1f}s]",
                     flush=True,
@@ -386,7 +415,6 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
         hidden = torch.cat(all_h, dim=0)
         targets = torch.cat(all_y, dim=0)
 
-        # Stage C: GPU-accelerated Confidence-Gated SEMCACHE + Online Fast-Weight Head (strictly causal!)
         m_res = {"params": n_params, "w_2x_bytes": w_2x_bytes, "alpha": float(model.prior_alpha.item()), "stages": {}}
         print(f"\n==> {m_name} ({n_params/1e6:.3f}M params, 2x RD-QAT={w_2x_bytes/1024:.0f} KB, alpha={model.prior_alpha.item():.3f}):", flush=True)
         for st_name, uc, ufw in [
@@ -398,8 +426,8 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
             bpb_s, dt_s = eval_online_gpu(
                 base_logits, hidden, targets,
                 use_cache=uc, use_fast_weights=ufw,
-                cache_size=32768, conf_gate=0.90, max_lambda=0.25,
-                fw_lr=1.5e-3, chunk_size=64,
+                cache_size=cache_sz, conf_gate=0.90, max_lambda=0.25,
+                fw_lr=1.5e-3, chunk_size=c_chunk,
             )
             stream_bytes = int(bpb_s * n_tot / 8.0)
             mdl_total = stream_bytes + side_bytes + w_2x_bytes
@@ -411,10 +439,10 @@ def run_benchmark(n_mb: int = 20, steps: int = 1200, order: int = 12, seq_len: i
                 "mdl_total_bpb": mdl_bpb,
                 "sec": dt_s,
             }
-            d_ppmd = mdl_total - ppmd_total_bytes
+            d_stream_pct = (bpb_s - full_ppmd_bpb) / full_ppmd_bpb * 100.0
             print(
-                f"    {st_name:<26} | {bpb_s:.4f} bpb_stream | Total MDL={mdl_total:>10,} B ({mdl_bpb:.4f} bpb) | "
-                f"vs PPMd O{order}: {d_ppmd:+,} B ({d_ppmd/ppmd_total_bytes*100:+.2f}%) | {dt_s:.1f}s",
+                f"    {st_name:<26} | {bpb_s:.4f} bpb_stream ({d_stream_pct:+.2f}% vs PPMd) | "
+                f"Total MDL={mdl_total:>10,} B ({mdl_bpb:.4f} bpb) | {dt_s:.1f}s",
                 flush=True,
             )
         print("", flush=True)
@@ -534,11 +562,19 @@ def eval_online_gpu(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mb", type=int, default=20, help="MB of enwik8 to benchmark (default: 20)")
-    ap.add_argument("--steps", type=int, default=1200, help="Training steps per model (default: 1200)")
+    ap.add_argument("--mb", type=int, default=10, help="MB of enwik8 to benchmark (default: 10)")
+    ap.add_argument("--epochs", type=float, default=5.0, help="Training epochs (default: 5.0)")
     ap.add_argument("--order", type=int, default=12, help="PPMd order (default: 12)")
+    ap.add_argument("--top-k", type=int, default=32, help="Top-K PPMd prior symbols (default: 32)")
+    ap.add_argument("--tiny-only", action="store_true", help="Only train M_Tiny_0.51M")
     args = ap.parse_args()
-    run_benchmark(n_mb=args.mb, steps=args.steps, order=args.order)
+    run_benchmark(
+        n_mb=args.mb,
+        epochs=args.epochs,
+        order=args.order,
+        top_k=args.top_k,
+        tiny_only=args.tiny_only,
+    )
 
 
 if __name__ == "__main__":
