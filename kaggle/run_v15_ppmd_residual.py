@@ -49,8 +49,7 @@ _PPMD_WRAPPER_CPP = r"""
 
 #include "ppmd.h"
 
-// Provide minimal ByteModel & Model stubs so ppmd.cpp links standalone with zero cmix dependencies!
-Model::Model() {}
+// Provide minimal ByteModel stubs so ppmd.cpp links standalone with zero cmix dependencies!
 ByteModel::ByteModel(const std::vector<bool>& vocab)
     : ex(0), top_(255), mid_(0), bot_(0), vocab_(vocab), probs_(1.0f / 256.0f, 256) {}
 const std::valarray<float>& ByteModel::BytePredict() { return probs_; }
