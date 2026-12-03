@@ -164,20 +164,12 @@ def compile_ppmd_shared_lib(work_dir: Path, repo_root: Path) -> Path:
     if so_path.exists():
         return so_path
 
-    # Locate ppmd.cpp in local external/ or clone fx2-cmix-transformer-v1
-    ppmd_dir = repo_root / "external" / "fx2-cmix-transformer-v1" / "src" / "models"
+    # Locate ppmd.cpp in vendored src/cpp_ppmd/ or local external/
+    ppmd_dir = repo_root / "src" / "cpp_ppmd"
     if not (ppmd_dir / "ppmd.cpp").exists():
-        clone_dir = work_dir / "fx2-cmix-transformer-v1"
-        if not clone_dir.exists():
-            subprocess.run(
-                [
-                    "git", "clone", "--depth", "1",
-                    "https://github.com/vladimir-ivanov-ai/fx2-cmix-transformer-v1.git",
-                    str(clone_dir),
-                ],
-                check=True,
-            )
-        ppmd_dir = clone_dir / "src" / "models"
+        ppmd_dir = repo_root / "external" / "fx2-cmix-transformer-v1" / "src" / "models"
+    if not (ppmd_dir / "ppmd.cpp").exists():
+        raise FileNotFoundError(f"ppmd.cpp not found in {repo_root / 'src' / 'cpp_ppmd'}")
 
     wrapper_cpp = work_dir / "ppmd_wrapper.cpp"
     wrapper_cpp.write_text(_PPMD_WRAPPER_CPP, encoding="utf-8")
