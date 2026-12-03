@@ -95,3 +95,10 @@ All variants verified **100% bit-exact lossless** on full 100,000,000 bytes of `
 - **INT4 RD-QAT decisively beats 1.58-bit Ternary even at EQUAL `~6.6 MB 2×` weight footprint:** Giving Ternary `70%` more params (`15.59M d=512` vs `9.17M d=384`) still lost by `+0.0309 bpb` (`+3.97 MB` on `enwik9`) and trained `1.75×` slower. **Lock in INT4 RD-QAT (`{-7..7}` + decoupled proximal shrinkage)!**
 - **Two exact bugs identified in Shift 2 v1 (`1.4718` vs `1.4683 bpb`):** (1) Renormalizing truncated Top-8 Qwen probs to `1.0` injects tail-truncation bias into compression log-loss; must use unnormalized mass-weighted KD (`(1 - m)` on true target). (2) `1+2×5+1` Huginn at `n_unique=4` under-utilizes `50%` of unique weights (`Prelude` + `Coda` run `1×` instead of `3×`); `4×3` uniform looping maximizes effective params per stored byte.
 - **Reusable Teacher Cache Saved Locally:** `data/shift2_qwen_cache/shift2_qwen15b_v4096_cache.npz` (`71.29 MB` compressed, `3.64M` aligned positions).
+
+### Shift 2 v2 & Shift 3 Verified Follow-Ups (`2026-12-03`)
+- **`Shift 2 v2` (`4×3` uniform INT4 `d=384` + tail-safe annealed `Qwen2.5-1.5B` KD, `α: 0.35 → 0.0`):** **`1.4663 bpb`** (`1.0163 nats/B`, `2.871 b/p`, `6.62 MB` `2×`, **`189.90 MB`** `enwik9` Stream+`2×`Wt) — **NEW #1 MODEL OF ENTIRE PROJECT!** Beat identical hard-CE Shift 1 INT4 (`1.4683 bpb`) by **`-0.0020 bpb` FREE (`0` runtime bytes, `0` extra CPU time)**, confirming our Top-8 tail-truncation + `4×3` diagnosis.
+- **`Shift 3` (Strictly Causal Cross-Article RAG vs. Sequential Prev-Page Carry-Over on `327` held-out `enwik8` pages, `0` extra weight bytes):**
+  - Blank reset (`cmix-neif 2.0` default): `0.8597 bpb`
+  - **Sequential prev-page KV carry-over:** **`0.8449 bpb` (`-0.0148 bpb` / `-1.72%` FREE, `0` extra CPU time!)**
+  - Naive RAG prefill (`A_sim[:224]`): `0.8548 bpb` (loses to prev-page carry-over; threshold-gated `sim ≥ 20` on `0.6%` pages gives `0.8446 bpb`).

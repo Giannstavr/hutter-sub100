@@ -41,7 +41,7 @@
 
 | # | Milestone | Status | Exact Goal / Decision Gate |
 |---|---|---|---|
-| **S2-v2** | **Shift 2 v2: Tail-Safe Annealed `Qwen2.5-1.5B` Forward-KL (`hutter-shift-2-v2-clean-kd`)** | **RUNNING NOW (2×T4)** | Reuses our locally saved `Qwen2.5-1.5B` cache (`data/shift2_qwen_cache/shift2_qwen15b_v4096_cache.npz`, `0.7721 bpb` ceiling) with `in_top8` + `p_max` gating and `α: 0.35 → 0.0` annealing on exact `4×3` INT4. Apples-to-apples vs. **`1.4683 bpb`**. |
+| **S2-v2** | **Shift 2 v2: Tail-Safe Annealed `Qwen2.5-1.5B` Forward-KL (`hutter-shift-2-v2-clean-kd`)** | **DONE (`1.4663 bpb` NEW #1!)** | Beat identical hard-CE `4×3` INT4 (`1.4683 bpb`) by **`-0.0020 bpb` (`189.90 MB` `enwik9` Stream+`2×`Wt)** for **`0` runtime bytes & `0` CPU time** (scales up further on 1-epoch `enwik9`). |
 | **G1** | **DECISIVE Real-`./cmix` Gatekeeper Test (Kaggle CPU, $0)** | **NEXT** | Feed `Shift 1 (V=4096 + TrieByteMarginalizer using p_cmix at internal boundaries)` vs. `Byte-level Looped-Wide` into **REAL `./cmix`** on `enwik8`. **Settles Direction B (`80–85 MB` Subword + `cmix`) vs. Direction A (`87–90 MB` Byte-level drop-in into `cmix-neif 2.0`) with 100% certainty!** |
 | **S4** | **Mixture-of-Recursions (MoR) Adaptive Early-Exit Router** | Planned | Exit easy tokens after 2 of 3 loops → `~1.3–1.6×` faster 1-core CPU inference (unlocks wider `d=448–512` INT4 inside `≤ 50h`). |
 | **P1** | **Final `enwik9` Production Train & Real `./cmix` Submission Build** | After G1 passes | Only spend cloud GPU budget *after* G1 + S2-v2 prove the winning end-to-end architecture on `enwik8`! |
