@@ -47,9 +47,9 @@ def main() -> None:
     work = Path("/tmp/neif2_dev")
     work.mkdir(parents=True, exist_ok=True)
 
-    # 1. Install clang-18 + lld-18 + GNU time
-    if not shutil.which("clang++-18") or not shutil.which("lld-18") or not Path("/usr/bin/time").exists():
-        run("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang-18 lld-18 time")
+    # 1. Install clang-18 + lld-18 + llvm-18 + gawk + GNU time
+    if not shutil.which("clang++-18") or not shutil.which("lld-18") or not shutil.which("gawk") or not Path("/usr/bin/time").exists():
+        run("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang-18 lld-18 llvm-18 gawk time")
     run("clang++-18 --version | head -n 1; lld-18 --version | head -n 1")
 
     # 2. Fresh clone of untouched upstream marwoelk/cmix-neif-2.0
@@ -57,8 +57,10 @@ def main() -> None:
     if not neif_dir.exists():
         run("git clone --depth 1 https://github.com/marwoelk/cmix-neif-2.0.git cmix-neif-2.0", cwd=work)
 
-    # 3. Fast dev build: `make cmix_aux`? No, plain `make cmix -j4` gives `-e`/`-d` without PGO/packing!
-    run("make CC=clang++-18 cmix -j4", cwd=neif_dir)
+    # 3. Official build.sh -> produces exact self-contained `comp9` binary (~2-3 min using shipped PGO!)
+    comp9 = neif_dir / "comp9"
+    if not comp9.exists():
+        run("bash build.sh", cwd=neif_dir)
 
     # 4. Prepare sub-1GB enwik8 slice
     enwik8_full = Path("/tmp/enwik8")
@@ -73,43 +75,35 @@ def main() -> None:
     slice_path = run_dir / f"enwik8_{args.mb}m"
     raw = enwik8_full.read_bytes()[: args.mb * 1_000_000]
     slice_path.write_bytes(raw)
-
-    # Link required runtime assets (dictionary, article order, weights container)
-    shutil.copy2(neif_dir / "cmix", run_dir / "cmix")
-    shutil.copy2(neif_dir / "dictionary" / "english.dic", run_dir / ".dict")
-    shutil.copy2(neif_dir / "src" / "readalike_prepr" / "data" / "new_article_order", run_dir / ".new_article_order")
-    shutil.copy2(
-        neif_dir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5",
-        run_dir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5",
-    )
+    shutil.copy2(comp9, run_dir / "comp9")
 
     # 5. Compress & measure exact size, time, Peak RSS
-    arch_path = run_dir / "out.archive"
-    p_enc, dt_enc = run(f"/usr/bin/time -v ./cmix -e {slice_path.name} {arch_path.name}", cwd=run_dir)
+    arch_path = run_dir / "archive9"
+    p_enc, dt_enc = run(f"/usr/bin/time -v ./comp9 -e {slice_path.name} {arch_path.name}", cwd=run_dir)
     arch_bytes = arch_path.stat().st_size
+    comp9_bytes = comp9.stat().st_size
     rss_enc = parse_rss_mb(p_enc.stderr)
 
-    # 6. Fresh Decompress & verify 100% bit-exact (`cmp`)
+    # 6. Fresh Self-Extracting Decompress (`./archive9` in an empty directory!) & verify 100% bit-exact
     dec_dir = work / "dec_slice"
     if dec_dir.exists():
         shutil.rmtree(dec_dir)
     dec_dir.mkdir(parents=True)
-    shutil.copy2(neif_dir / "cmix", dec_dir / "cmix")
-    shutil.copy2(arch_path, dec_dir / "out.archive")
-    shutil.copy2(
-        neif_dir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5",
-        dec_dir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5",
-    )
+    shutil.copy2(arch_path, dec_dir / "archive9")
+    (dec_dir / "archive9").chmod(0o755)
 
-    p_dec, dt_dec = run("/usr/bin/time -v ./cmix -d out.archive restored.bin", cwd=dec_dir)
+    p_dec, dt_dec = run("/usr/bin/time -v ./archive9", cwd=dec_dir)
     rss_dec = parse_rss_mb(p_dec.stderr)
-    restored = (dec_dir / "restored.bin").read_bytes()
+    restored_path = dec_dir / "enwik9_uncompressed"
+    restored = restored_path.read_bytes()
     assert restored == raw, f"BIT-EXACT FAIL: restored {len(restored)} vs raw {len(raw)}!"
 
     res = {
-        "base": "marwoelk/cmix-neif-2.0 (untouched)",
+        "base": "marwoelk/cmix-neif-2.0 (untouched official comp9)",
         "slice_bytes": len(raw),
-        "archive_bytes": arch_bytes,
+        "comp9_bytes": comp9_bytes,
+        "archive9_bytes": arch_bytes,
+        "payload_est_bytes": arch_bytes - 3_744_629 - 183_885,
         "archive_bpb": arch_bytes * 8.0 / len(raw),
         "encode_sec": dt_enc,
         "decode_sec": dt_dec,
