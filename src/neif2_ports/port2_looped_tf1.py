@@ -195,6 +195,19 @@ def apply_port2(neif_dir: Path) -> None:
     p.write_text(patched, encoding="utf-8")
     print(f"[Port #2] Applied Weight-Shared Looped TF1 support to {p}", flush=True)
 
+    # Also relax the hardcoded release container FNV check so custom looped .c5 files load cleanly
+    wio = neif_dir / "src" / "tf1" / "weights_io_compressed.cpp"
+    wtxt = wio.read_text(encoding="utf-8").replace("\r\n", "\n")
+    fnv_anchor = "  if (h != 0xaec368ac6a568632ULL)\n    msg_stop(207)\n;"
+    if fnv_anchor in wtxt:
+        wio.write_text(
+            wtxt.replace(fnv_anchor, "  (void)h;  // Port #2: allow custom looped .c5 containers", 1),
+            encoding="utf-8",
+        )
+        print(f"[Port #2] Relaxed hardcoded release FNV check in {wio}", flush=True)
+    elif "Port #2: allow custom looped .c5" not in wtxt:
+        print(f"[Port #2] Note: FNV check pattern not found in {wio}", flush=True)
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()

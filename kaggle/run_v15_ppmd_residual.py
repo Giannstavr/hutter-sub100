@@ -835,6 +835,7 @@ def run_benchmark(
     n_unique: int = 2,
     n_loops: int = 2,
     lr: float = 3.0e-3,
+    save_ckpt: str = "",
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
@@ -953,6 +954,32 @@ def run_benchmark(
         model.load_state_dict(best_state)
         print(f"  -> Restored BEST checkpoint from step {best_step} (probe={best_probe_bpb:.4f} bpb_stream)\n", flush=True)
 
+    if save_ckpt:
+        ckpt_path = Path(save_ckpt)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        # Save compact fp16 state_dict + exact architecture config for reuse
+        sd_fp16 = {k: v.detach().cpu().half() for k, v in model.state_dict().items()}
+        torch.save(
+            {
+                "config": {
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "d_mlp": d_mlp,
+                    "n_unique": n_unique,
+                    "n_loops": n_loops,
+                    "max_seq_len": seq_len,
+                    "n_params": n_params,
+                    "n_mb": n_mb,
+                    "epochs": epochs,
+                    "best_step": best_step,
+                    "best_probe_bpb": best_probe_bpb,
+                },
+                "state_dict_fp16": sd_fp16,
+            },
+            ckpt_path,
+        )
+        print(f"  -> Saved reusable model checkpoint to {ckpt_path} ({ckpt_path.stat().st_size/1e6:.2f} MB)\n", flush=True)
+
     # Full-stream causal inference -> CPU fp16 buffers
     model.eval()
     starts = np.arange(0, n_tot - seq_len - 1, seq_len)
@@ -1068,12 +1095,14 @@ def main() -> None:
     ap.add_argument("--n-unique", type=int, default=2)
     ap.add_argument("--n-loops", type=int, default=2)
     ap.add_argument("--lr", type=float, default=3.0e-3)
+    ap.add_argument("--save-ckpt", type=str, default="", help="Optional path to save best fp16 checkpoint")
     args = ap.parse_args()
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
         seq_len=args.seq_len, batch_size=args.batch_size,
         d_model=args.d_model, n_heads=args.n_heads, d_mlp=args.d_mlp,
         n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
+        save_ckpt=args.save_ckpt,
     )
 
 
