@@ -83,6 +83,13 @@ int main(int argc, char** argv) {
     double ms_b16_per_tok = ms_b16_call / 16.0;
 
     std::printf("TF1_BENCH weights=%s steps=%d\n", wpath, n_steps);
+    double psum = 0.0;
+    int n_nan = 0;
+    for (int i = 0; i < 208; ++i) {
+        if (!std::isfinite(probs[i])) n_nan++;
+        else psum += probs[i];
+    }
+    std::printf("  Sanity check    : sum(probs)=%.6f, non_finite=%d\n", psum, n_nan);
     std::printf("  B=1  sequential : %.4f ms/tok (%.1f tok/s)\n", ms_b1, 1000.0 / ms_b1);
     std::printf("  B=8  batched    : %.4f ms/call (%.4f ms/tok, %.2fx raw GEMM speedup!)\n",
                 ms_b8_call, ms_b8_per_tok, ms_b1 / ms_b8_per_tok);

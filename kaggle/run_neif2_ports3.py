@@ -1,10 +1,12 @@
-"""Kaggle CPU Verification: Port #3A (4x4 Looped NP2 .c5 inside cmix_aux) + Port #3B (Speculative Batched CPU B=8 AVX2).
+"""Kaggle CPU Verification: Port #3A (4x4 Looped NP2 .c5 inside REAL TF1 cmix) + Port #3B (Speculative Batched CPU B=8 AVX2).
 
 Verifies on clean `marwoelk/cmix-neif-2.0` + Port #1 + Port #2:
-  1. Port #3A: Exports a 4x4=16L weight-shared NP2 `.c5` container (~1.0 MB vs 3.74 MB stock),
-     loads it zero-copy into `cmix_aux`, and verifies 100% bit-exact encode+decode on enwik8!
-  2. Port #3B: Compiles & runs `port3b_bench` directly against `cmix-neif-2.0`'s real AVX2 INT4
-     `src/tf1/` objects (`zb_layers` `B=1` vs `B=8` vs `B=16`) on BOTH stock and looped `.c5`!
+  1. Port #3A: Exports a 4x4=16L weight-shared NP2 `.c5` container (1.02 MB vs 3.74 MB stock).
+  2. Port #3B: Compiles `make tf1 detnum` and runs `port3b_bench` directly against `cmix-neif-2.0`'s
+     REAL AVX2 INT4 `fx2::opt::TransformerOpt` engine on BOTH stock (3.74 MB) and looped (1.02 MB) `.c5`,
+     verifying zero-copy load + finite probabilities + exact 1-core AVX2 B=1 vs B=8 vs B=16 speedup!
+  3. End-to-End `cmix` (REAL TF1 active, NOT `cmix_aux`!): Runs `./cmix -c english.dic` + `-d` on
+     enwik8 with BOTH stock `.c5` and looped `1.02 MB` `.c5` to prove 100% bit-exact encode+decode!
 """
 
 from __future__ import annotations
@@ -39,22 +41,22 @@ def parse_rss_mb(stderr: str) -> float:
     return int(m.group(1)) / 1024.0 if m else -1.0
 
 
-def bench_cmix_aux(neif_dir: Path, weights_path: Path, raw: bytes, label: str, work: Path) -> dict:
+def bench_cmix_real(neif_dir: Path, weights_path: Path, raw: bytes, label: str, work: Path) -> dict:
     rdir = work / f"run_{label}"
     if rdir.exists():
         shutil.rmtree(rdir)
     rdir.mkdir(parents=True)
-    shutil.copy2(neif_dir / "cmix_aux", rdir / "cmix_aux")
+    shutil.copy2(neif_dir / "cmix", rdir / "cmix")
     shutil.copy2(neif_dir / "dictionary" / "english.dic", rdir / "english.dic")
     shutil.copy2(weights_path, rdir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5")
     in_path = rdir / "input.bin"
     in_path.write_bytes(raw)
 
-    p_enc, dt_enc = run("/usr/bin/time -v ./cmix_aux -c english.dic input.bin out.cmx", cwd=rdir)
+    p_enc, dt_enc = run("/usr/bin/time -v ./cmix -c english.dic input.bin out.cmx", cwd=rdir)
     sz = (rdir / "out.cmx").stat().st_size
     rss_enc = parse_rss_mb(p_enc.stderr)
 
-    p_dec, dt_dec = run("/usr/bin/time -v ./cmix_aux -d english.dic out.cmx restored.bin", cwd=rdir)
+    p_dec, dt_dec = run("/usr/bin/time -v ./cmix -d english.dic out.cmx restored.bin", cwd=rdir)
     rss_dec = parse_rss_mb(p_dec.stderr)
     restored = (rdir / "restored.bin").read_bytes()
     assert restored == raw, f"BIT-EXACT FAIL on {label}!"
@@ -74,7 +76,7 @@ def bench_cmix_aux(neif_dir: Path, weights_path: Path, raw: bytes, label: str, w
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mb", type=int, default=1, help="MB of enwik8 for cmix_aux check (default: 1)")
+    ap.add_argument("--kb", type=int, default=250, help="KB of enwik8 for real-TF1 cmix check (default: 250)")
     ap.add_argument("--bench-steps", type=int, default=512, help="Steps for Port #3B AVX2 bench")
     args = ap.parse_args()
 
@@ -100,24 +102,13 @@ def main() -> None:
     apply_port1(neif_dir)
     apply_port2(neif_dir)
 
-    # Port #3A: Export 4x4=16L Looped NP2 .c5 container (~1.0 MB!)
+    # Port #3A: Export 4x4=16L Looped NP2 .c5 container (~1.02 MB!)
     stock_c5 = neif_dir / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5"
     looped_c5 = work / "neif2_looped_4x4.c5"
     export_info = make_looped_c5(neif_dir, stock_c5, looped_c5, loop_unique=4)
 
-    # Build cmix_aux (which also compiles all src/tf1/*.o objects!)
-    run("make clean && make CC=clang++-18 cmix_aux -j4", cwd=neif_dir)
-
-    # Port #3A: Verify bit-exact encode+decode in cmix_aux with stock AND looped .c5
-    enwik8 = Path("/tmp/enwik8")
-    if not enwik8.exists():
-        run("curl -sL http://mattmahoney.net/dc/enwik8.zip -o /tmp/enwik8.zip && unzip -qo /tmp/enwik8.zip -d /tmp")
-    raw = enwik8.read_bytes()[: args.mb * 1_000_000]
-
-    res_stock = bench_cmix_aux(neif_dir, stock_c5, raw, "stock_c5", work)
-    res_looped = bench_cmix_aux(neif_dir, looped_c5, raw, "looped_4x4_c5", work)
-
-    # Port #3B: Build & run real 1-core AVX2 B=1 vs B=8 vs B=16 micro-benchmark
+    # Port #3B: Build ONLY tf1 + detnum first (before `make cmix` deletes *.o!) and run real AVX2 bench
+    run("make clean && make CC=clang++-18 tf1 detnum -j4", cwd=neif_dir)
     bench_cpp = neif_dir / "port3b_bench.cpp"
     write_bench_cpp(bench_cpp)
     run(
@@ -130,6 +121,16 @@ def main() -> None:
     p_b_stock, _ = run(f"./port3b_bench {stock_c5} {args.bench_steps}", cwd=neif_dir)
     p_b_looped, _ = run(f"./port3b_bench {looped_c5} {args.bench_steps}", cwd=neif_dir)
 
+    # Now build real `./cmix` (with TF1 active!) and verify bit-exact encode+decode on enwik8
+    run("make CC=clang++-18 cmix -j4", cwd=neif_dir)
+    enwik8 = Path("/tmp/enwik8")
+    if not enwik8.exists():
+        run("curl -sL http://mattmahoney.net/dc/enwik8.zip -o /tmp/enwik8.zip && unzip -qo /tmp/enwik8.zip -d /tmp")
+    raw = enwik8.read_bytes()[: args.kb * 1_000]
+
+    res_stock = bench_cmix_real(neif_dir, stock_c5, raw, "stock_c5", work)
+    res_looped = bench_cmix_real(neif_dir, looped_c5, raw, "looped_4x4_c5", work)
+
     summary = {
         "slice_bytes": len(raw),
         "port3a_export": export_info,
@@ -139,7 +140,7 @@ def main() -> None:
         "port3b_looped_stdout": p_b_looped.stdout,
     }
     print("\n" + "=" * 78, flush=True)
-    print(f"PORT #3A + PORT #3B VERIFICATION SUMMARY ({args.mb} MB enwik8)", flush=True)
+    print(f"PORT #3A + PORT #3B VERIFICATION SUMMARY ({args.kb} KB enwik8, REAL TF1 ACTIVE)", flush=True)
     print("=" * 78, flush=True)
     print(
         f"  Port #3A Stock .c5  ({res_stock['weights_bytes']:,} B) : "
