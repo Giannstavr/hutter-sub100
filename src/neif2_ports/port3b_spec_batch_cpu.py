@@ -32,8 +32,11 @@ int main(int argc, char** argv) {
     const char* wpath = argv[1];
     const int n_steps = (argc >= 3) ? std::atoi(argv[2]) : 512;
 
+    std::fprintf(stderr, "[bench] loading %s\n", wpath);
     fx2::opt::TransformerOpt tf(wpath);
+    std::fprintf(stderr, "[bench] loaded; begin_article\n");
     tf.begin_article(0);
+    std::fprintf(stderr, "[bench] begin_article ok\n");
 
     std::vector<float> prior(208, 1.0f / 208.0f);
     std::vector<float> probs(208, 0.0f);
@@ -43,6 +46,7 @@ int main(int argc, char** argv) {
         tf.step((uint8_t)((i * 37) % 205), prior.data(), probs.data());
     }
 
+    std::fprintf(stderr, "[bench] warmup ok\n");
     // 1. Measure B=1 sequential step() latency
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_steps; ++i) {

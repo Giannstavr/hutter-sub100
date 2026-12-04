@@ -90,8 +90,8 @@ def main() -> None:
     work = Path("/tmp/neif2_ports3")
     work.mkdir(parents=True, exist_ok=True)
 
-    if not shutil.which("clang++-18") or not shutil.which("lld-18") or not Path("/usr/bin/time").exists():
-        run("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang-18 lld-18 time")
+    if not shutil.which("clang++-18") or not shutil.which("lld-18") or not Path("/usr/bin/time").exists() or not shutil.which("gdb"):
+        run("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang-18 lld-18 time gdb")
 
     neif_dir = work / "cmix-neif-2.0"
     if neif_dir.exists():
@@ -112,14 +112,14 @@ def main() -> None:
     bench_cpp = neif_dir / "port3b_bench.cpp"
     write_bench_cpp(bench_cpp)
     run(
-        "clang++-18 -O3 -m64 -std=c++17 -march=x86-64-v3 -fno-pie -no-pie -Isrc/tf1 port3b_bench.cpp "
+        "clang++-18 -O2 -g -m64 -std=c++17 -march=x86-64-v3 -fno-pie -no-pie -Isrc/tf1 -include src/throw_stubs.h port3b_bench.cpp "
         "weights_io.o weights_io_compressed.o kernels.o arena_build.o attn.o glue.o "
         "kda.o qmat_dense.o qmat_sparse.o model_opt.o detmath.o "
         "-o port3b_bench -lm",
         cwd=neif_dir,
     )
-    p_b_stock, _ = run(f"./port3b_bench {stock_c5} {args.bench_steps}", cwd=neif_dir)
-    p_b_looped, _ = run(f"./port3b_bench {looped_c5} {args.bench_steps}", cwd=neif_dir)
+    p_b_stock, _ = run(f"gdb -q -batch -ex run -ex bt --args ./port3b_bench {stock_c5} {args.bench_steps}", cwd=neif_dir, check=False)
+    p_b_looped, _ = run(f"gdb -q -batch -ex run -ex bt --args ./port3b_bench {looped_c5} {args.bench_steps}", cwd=neif_dir, check=False)
 
     # Now build real `./cmix` (with TF1 active!) and verify bit-exact encode+decode on enwik8
     run("make CC=clang++-18 cmix -j4", cwd=neif_dir)
