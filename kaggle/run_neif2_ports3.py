@@ -112,7 +112,7 @@ def main() -> None:
     bench_cpp = neif_dir / "port3b_bench.cpp"
     write_bench_cpp(bench_cpp)
     run(
-        "clang++-18 -O3 -m64 -std=c++17 -march=x86-64-v3 -Isrc/tf1 port3b_bench.cpp "
+        "clang++-18 -O3 -m64 -std=c++17 -march=x86-64-v3 -fno-pie -no-pie -Isrc/tf1 port3b_bench.cpp "
         "weights_io.o weights_io_compressed.o kernels.o arena_build.o attn.o glue.o "
         "kda.o qmat_dense.o qmat_sparse.o model_opt.o detmath.o "
         "-o port3b_bench -lm",
