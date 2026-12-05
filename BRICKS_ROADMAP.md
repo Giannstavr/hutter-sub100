@@ -11,15 +11,15 @@
 ## The 15 Bricks Checklist
 
 ### Layer 1: Pre-LLM & Stream Structure
-- [ ] **B1 — Census Template Transform** (`enwik9` only: 36,148 US Census pages → template variants + online ridge-regression number block; `-47 MB` stream, `-4.4h` CPU, `-1.0 to -2.0 MB`)
+- [~] **B1+ — Multi-Bot Template & Columnar Arithmetic Extractor (`src/brick_b1_bot_templates.py`)** *(VERIFIED 100% BIT-EXACT on 100 MB strided `enwik9` & `-5.13%` / `-258,861 B` compressed on 25 MB Rambot-dense `enwik9[450M:475M]`, `-22.42%` raw body, `73.5 MB/s` decode! Predicts DMS from lat/lon, deduplicates Mapit, predicts km² from mi², predicts White% & Age 25-44% from 100% sum, delta-codes correlated incomes; expanding next to `{{yearbox}}`, `{{Taxobox}}`, `{{succession box}}`, UT Austin maps, & European municipalities!)*
 - [ ] **B2 — Dictionary & Contributors Coded as Articles 1–2** (+ PPMd pre-warming on dict codes/stems; `-0.3 to -0.6 MB`)
 - [~] **B3 — Reversible Text Rules + Zero-Cost Fed Context Prompts** (`B3a` `#Section`/`Namespace:` link folding + `B3b` category sort-key title/biographical copy marks **VERIFIED in `V16`** on 100 MB `enwik8`; zero-cost LM prompts pending)
 - [~] **B4 — Metadata Predictors + IPv4 Packing + Grammar Automaton** (`B4b` binary 4-byte IPv4 packing **VERIFIED in `V16`** on 100 MB `enwik8`; `B4a` linear `rid(pid)` cut `+1.6 KB`; grammar bit-skipping pending)
 
 ### Layer 2: Transformer Architecture, Inputs & Weight Compression *(Active Now!)*
-- [ ] **B5 — Attention Residuals (`AttnRes`)** (switched to **Gated AttnRes** preserving identity skip at step 0; testing next)
-- [ ] **B6 — Value Embeddings + Shared KV (MQA)** (token value embedding mixed into attention values + 1 shared KV head; testing next on fused RoPE)
-- [ ] **B7 — Rich Per-Byte Inputs to Transformer** (full 256-way PPMd distribution projection + longest-match byte & match-length channel; testing next on fused RoPE)
+- [ ] **B5 — Attention Residuals (`AttnRes`)** (switched to **Gated AttnRes** preserving identity skip at step 0; ready in `ae91028`)
+- [ ] **B6 — Value Embeddings + Shared KV (GQA-2)** (upgraded from MQA-1 to **2-head GQA** + token value embedding; ready in `ae91028`)
+- [ ] **B7 — Rich Per-Byte Inputs to Transformer** (full 256-way PPMd distribution projection + longest-match byte & match-length channel; ready in `ae91028`)
 - [~] **B8 — Hybrid Linear Attention (`KDA` / Gated DeltaNet)** *(DEFERRED: plain GLA tested `+0.1306 bpb` worse & `3×` slower than fused RoPE MQA! Only revisit with true Householder KDA Triton/CUDA kernels!)*
 - [x] **B9 — Real Proximal RD-QAT (`-7..7` INT4 STE + Entropy Loss)** *(VERIFIED: `3.0533 FP16 → 3.0505 INT4 QAT` = **0.000 bpb loss**, cutting weights `3.87 → 3.02 b/p` with `30.6%` zeros!)*
 
@@ -45,4 +45,4 @@
 | 2026-12-03 | `+ Imp #1–3` (`0.49M` `2×2` RoPE) | `3.0517` | `-18.34%` | `0.49M` (`0.32 MB`) | `~131–140 MB` |
 | 2026-12-04 | `+ Imp #4` (`1.54M` `3×3` RoPE) | `2.8423` | `-23.94%` | `1.54M` (`0.96 MB`) | `~125–135 MB` |
 | 2026-12-05 | `B5–B9` w/ plain GLA (`1.60M`) | `2.9729` *(GLA hurt!)* | `-20.44%` | `1.60M` (`1.51 MB` exact) | *B9 QAT verified; GLA dropped* |
-| *Next* | **`B5 (Gated) + B6 + B7 + B9`** on fused RoPE MQA (`2× T4`) | *testing...* | — | `~1.4M` | *measuring...* |
+| *Next* | **`V16 + B5 (Gated) + B6 (GQA-2) + B7 + B9`** (`ae91028`, `eff_B=32` on `2× T4`) | *ready to run* | — | `1.54M` | *measuring...* |
