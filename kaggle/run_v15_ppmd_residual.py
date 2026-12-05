@@ -908,13 +908,15 @@ def run_benchmark(
     qat_frac: float = 0.25,
     adaptive_tau: float = 7.5,
     layer4_table_bits: int = 22,
-    layer1: str = "v16",
+    layer1: str = "v18",
+    ppmd_mem_mb: int = 256,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
     from src.hybrid_lm_b5_b9 import HybridLoopedResidualByteLM, measure_exact_weight_size
     from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
     from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
+    from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
     from src.layer4_b12_b14 import (
         compile_layer4_cpp,
         run_layer4_b12_b13,
@@ -923,8 +925,8 @@ def run_benchmark(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"=== {layer1.upper()} + Bricks B5/B6(GQA-2)/B7/B9 + B12/B13/B14 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
-        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, RD-QAT={qat_frac*100:.0f}%, tau={adaptive_tau}) ===",
+        f"=== {layer1.upper()} + Bricks B5/B6(GQA-2)/B7/B9 + B12/B13/B14 v3 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
+        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, PPMd O{order}, RD-QAT={qat_frac*100:.0f}%, tau={adaptive_tau}) ===",
         flush=True,
     )
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
@@ -937,7 +939,11 @@ def run_benchmark(
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
     t0 = time.time()
-    if layer1.lower() == "v17":
+    if layer1.lower() == "v18":
+        cfg18 = Layer1V18Config()
+        streams = encode_layer1_v18(raw, cfg18, verbose=False)
+        assert decode_layer1_v18(streams, cfg18) == raw, "V18 bit-exact check FAILED!"
+    elif layer1.lower() == "v17":
         cfg17 = Layer1V17Config()
         streams = encode_layer1_v17(raw, cfg17, verbose=False)
         assert decode_layer1_v17(streams, cfg17) == raw, "V17 bit-exact check FAILED!"
@@ -953,9 +959,9 @@ def run_benchmark(
     # Improvement #3: Per-stream LZMA-6 vs Real C++ PPMd O12 side-stream audit!
     side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=order)
 
-    # Exact 256-way C++ PPMd O12 + B7 Match-Channel on bodies
+    # Exact 256-way C++ PPMd + B7 Match-Channel on bodies
     t1 = time.time()
-    logp_u8, prior_feats, match_bytes, match_lens, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=256)
+    logp_u8, prior_feats, match_bytes, match_lens, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=ppmd_mem_mb)
     dt_ppmd = time.time() - t1
     full_ppmd_bpb = float(stats[0] / n_tot)
     ppmd_total_lz = int(stats[0] / 8.0) + side_lzma
@@ -1229,7 +1235,8 @@ def main() -> None:
     ap.add_argument("--qat-frac", type=float, default=0.25)
     ap.add_argument("--adaptive-tau", type=float, default=7.5)
     ap.add_argument("--layer4-table-bits", type=int, default=22)
-    ap.add_argument("--layer1", type=str, default="v16", choices=["v16", "v17"])
+    ap.add_argument("--layer1", type=str, default="v18", choices=["v16", "v17", "v18"])
+    ap.add_argument("--ppmd-mem-mb", type=int, default=256)
     args = ap.parse_args()
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
@@ -1238,7 +1245,7 @@ def main() -> None:
         n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
         lambda_rd=args.lambda_rd, qat_frac=args.qat_frac,
         adaptive_tau=args.adaptive_tau, layer4_table_bits=args.layer4_table_bits,
-        layer1=args.layer1,
+        layer1=args.layer1, ppmd_mem_mb=args.ppmd_mem_mb,
     )
 
 

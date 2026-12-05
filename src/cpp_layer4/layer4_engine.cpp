@@ -235,14 +235,18 @@ struct StateAutomaton {
     }
 };
 
-// Pre-stretched per-model StateMap (20 models x 256 states = 40 KB -> L1/L2 hot!)
+// Pre-stretched per-model StateMap with ZERO-branch rate_lut (22 models x 256 states -> L1/L2 hot!)
 template <int N_MODELS>
 struct StateMapBank {
     float prob[N_MODELS][256];
     float logit[N_MODELS][256];
     uint16_t cnt[N_MODELS][256];
+    float rate_lut[513];
 
     void init(const StateAutomaton& sa, const MathLUT& lut) {
+        for (int c = 0; c <= 512; ++c) {
+            rate_lut[c] = (c < 16) ? (1.0f / (float)(c + 2)) : ((c < 64) ? 0.04f : 0.015f);
+        }
         for (int m = 0; m < N_MODELS; ++m) {
             for (int s = 0; s < 256; ++s) {
                 prob[m][s] = sa.init_p[s];
@@ -258,10 +262,9 @@ struct StateMapBank {
 
     inline void update(int m, uint8_t s, int bit, const MathLUT& lut) {
         uint16_t c = cnt[m][s];
-        if (c < 512) cnt[m][s] = (uint16_t)(c + 1);
+        cnt[m][s] = (uint16_t)(c + (c < 512));
         float p = prob[m][s];
-        float rate = (c < 16) ? (1.0f / (float)(c + 2)) : ((c < 64) ? 0.04f : 0.015f);
-        p = clampf(p + ((float)bit - p) * rate, 1e-4f, 1.0f - 1e-4f);
+        p = clampf(p + ((float)bit - p) * rate_lut[c], 1e-4f, 1.0f - 1e-4f);
         prob[m][s] = p;
         logit[m][s] = lut.stretch(p);
     }
@@ -396,10 +399,10 @@ struct BracketTracker {
 };
 
 // ---------------------------------------------------------------------------
-// B12: Multi-Order Match Slot (5 concurrent match engines w/ bit recovery!)
+// B12: 2-Way Associative Match Slot (stores 2 recent positions in 8B cache line!)
 // ---------------------------------------------------------------------------
 struct MatchSlot {
-    std::vector<int32_t> tab;
+    std::vector<int32_t> tab; // 2 entries per bucket: [idx*2 + 0], [idx*2 + 1]
     uint32_t mask = 0;
     int min_order = 4;
     int32_t ptr = -1;
@@ -409,9 +412,9 @@ struct MatchSlot {
     float conf_logit = 0.0f;
 
     void init(int bits, int order) {
-        mask = (1u << bits) - 1u;
+        mask = (1u << (bits - 1)) - 1u; // same total RAM as 1-way (1<<bits)!
         min_order = order;
-        tab.assign(mask + 1u, -1);
+        tab.assign((size_t)(mask + 1u) * 2u, -1);
         ptr = -1; len = 0;
     }
 
@@ -443,16 +446,22 @@ struct MatchSlot {
         } else {
             ptr = -1; len = 0;
         }
-        uint32_t idx = (uint32_t)(ctx_hash & (uint64_t)mask);
-        int32_t prev = tab[idx];
-        if (len == 0 && prev >= min_order && prev < i && data[prev] == true_b) {
-            if (i >= 3 && data[prev - 1] == data[i - 1] &&
-                data[prev - 2] == data[i - 2] && data[prev - 3] == data[i - 3]) {
-                ptr = prev + 1;
+        size_t bidx = (size_t)(ctx_hash & (uint64_t)mask) * 2u;
+        int32_t p0 = tab[bidx];
+        int32_t p1 = tab[bidx + 1];
+        if (len == 0 && i >= 3) {
+            if (p0 >= min_order && p0 < i && data[p0] == true_b &&
+                data[p0 - 1] == data[i - 1] && data[p0 - 2] == data[i - 2] && data[p0 - 3] == data[i - 3]) {
+                ptr = p0 + 1;
+                len = min_order;
+            } else if (p1 >= min_order && p1 < i && data[p1] == true_b &&
+                       data[p1 - 1] == data[i - 1] && data[p1 - 2] == data[i - 2] && data[p1 - 3] == data[i - 3]) {
+                ptr = p1 + 1;
                 len = min_order;
             }
         }
-        tab[idx] = (int32_t)i;
+        tab[bidx + 1] = p0;
+        tab[bidx] = (int32_t)i;
     }
 };
 
@@ -666,32 +675,33 @@ void run_layer4_b12_b13(
     const bool has_ppmd = (ppmd_logp_u8 != nullptr);
     const bool has_fw = (fw_probs_u16 != nullptr);
 
-    // 20 compact classical state models:
+    // 22 compact classical state models:
     //   0..8  : 9 sparse word models (Nibble-Coalesced!)
     //   9     : Dense O1 (64 KB, L1/L2 resident)
     //   10..18: O2, O3, O4, Sp13, Sp24, DInd, Bracket, Col, Run (Nibble-Coalesced!)
-    //   19    : Order-6 byte model (used in lane 4 when fw_probs_u16 == nullptr!)
-    constexpr int N_SM = 20;
+    //   19    : Order-6 byte model (lane 4 when fw_probs_u16 == nullptr!)
+    //   20    : Order-5 byte model (lane 6!)
+    //   21    : Order-8 byte model (lane 9!)
+    constexpr int N_SM = 22;
     StateMapBank<N_SM> sm;
     sm.init(sa, lut);
 
     // Nibble-Coalesced 16-Byte Cache Blocks:
-    // Total size = (1 << table_bits) bytes -> (1 << (table_bits - 4)) blocks of 16 bytes!
     const uint32_t BLK_BIG = (1u << (table_bits - 4)) - 1u;
     const uint32_t BLK_MED = (1u << (table_bits - 5)) - 1u;
     const size_t SZ_BIG = (size_t)(BLK_BIG + 1u) << 4;
     const size_t SZ_MED = (size_t)(BLK_MED + 1u) << 4;
 
-    // Dense O1 (64 KB) + 19 Nibble-Coalesced hash tables
+    // Dense O1 (64 KB) + 21 Nibble-Coalesced hash tables
     std::vector<uint8_t> t_o1(256 * 256, 0);
-    // Unified array of 19 nibble-coalesced tables:
-    //  0..3: W0..W3 (BIG), 4..8: W4..W8 (MED),
-    //  9..11: O2, O3, O4 (BIG), 12..17: Sp13, Sp24, DInd, Br, Col, Run (MED), 18: O6 (BIG)
-    constexpr int N_NC = 19;
+    // 0..3: W0..W3 (BIG), 4..8: W4..W8 (MED),
+    // 9..11: O2, O3, O4 (BIG), 12..17: Sp13, Sp24, DInd, Br, Col, Run (MED),
+    // 18: O6 (BIG), 19: O5 (BIG), 20: O8 (BIG)
+    constexpr int N_NC = 21;
     std::vector<uint8_t> nc_tab[N_NC];
     uint32_t nc_blk_mask[N_NC];
     for (int j = 0; j < N_NC; ++j) {
-        bool is_big = (j < 4 || (j >= 9 && j <= 11) || j == 18);
+        bool is_big = (j < 4 || (j >= 9 && j <= 11) || j >= 18);
         nc_blk_mask[j] = is_big ? BLK_BIG : BLK_MED;
         nc_tab[j].assign(is_big ? SZ_BIG : SZ_MED, 0);
     }
@@ -741,6 +751,8 @@ void run_layer4_b12_b13(
     }
 
     alignas(32) float W1_base[32] = {0.0f};
+    alignas(32) float G1_base[32];
+    for (int j = 0; j < 32; ++j) G1_base[j] = 1.0f;
     for (int m = 0; m < M0; ++m) W1_base[m] = 1.0f / (float)M0;
     constexpr int L1_ADD_ROWS = 64;
     std::vector<float> W1_add(L1_ADD_ROWS * 32, 0.0f);
@@ -777,6 +789,8 @@ void run_layer4_b12_b13(
         const uint8_t prev4 = (i >= 4) ? data[i - 4] : 0;
         const uint8_t prev5 = (i >= 5) ? data[i - 5] : 0;
         const uint8_t prev6 = (i >= 6) ? data[i - 6] : 0;
+        const uint8_t prev7 = (i >= 7) ? data[i - 7] : 0;
+        const uint8_t prev8 = (i >= 8) ? data[i - 8] : 0;
 
         float lmax = 0.0f, lent = 0.0f, pmax = 0.0f;
         int lm_top1 = 0;
@@ -830,11 +844,13 @@ void run_layer4_b12_b13(
         if (longest_m >= 4) match_hits++;
         if (gram.active) gram_active_cnt++;
 
-        // Hoist ALL 19 Nibble-Coalesced base hashes ONCE per byte!
+        // Hoist ALL 21 Nibble-Coalesced base hashes ONCE per byte!
         const uint64_t h_o2   = splitmix64(((uint64_t)prev1 << 8) | prev2);
         const uint64_t h_o3   = hash_mix(h_o2, prev3);
         const uint64_t h_o4   = hash_mix(h_o3, prev4);
-        const uint64_t h_o6   = hash_mix(h_o4, ((uint64_t)prev5 << 8) | prev6);
+        const uint64_t h_o5   = hash_mix(h_o4, prev5);
+        const uint64_t h_o6   = hash_mix(h_o5, prev6);
+        const uint64_t h_o8   = hash_mix(h_o6, ((uint64_t)prev7 << 8) | prev8);
         const uint64_t h_sp13 = splitmix64(((uint64_t)prev1 << 8) | prev3 | 0x130000ULL);
         const uint64_t h_sp24 = splitmix64(((uint64_t)prev2 << 8) | prev4 | 0x240000ULL);
 
@@ -867,6 +883,8 @@ void run_layer4_b12_b13(
         h_nc[16] = h_col;
         h_nc[17] = h_run;
         h_nc[18] = h_o6;
+        h_nc[19] = h_o5;
+        h_nc[20] = h_o8;
 
         // High-nibble 16-byte cache-block bases + FREE Slot-0 collision tag + PREFETCH!
         for (int j = 0; j < N_NC; ++j) {
@@ -953,15 +971,15 @@ void run_layer4_b12_b13(
             }
             x[5] = 1.0f;
 
-            // 5-Order Match Bank + Longest Surviving Match
-            float best_mlog = 0.0f;
-            int best_mlen_bit = 0;
+            // 2-Way Associative 5-Order Match Bank + O5 (lane 6) & O8 (lane 9)!
+            float best_mlog = 0.0f, short_mlog = 0.0f, long_mlog = 0.0f;
+            int best_mlen_bit = 0, short_mlen = 0, long_mlen = 0;
             for (int m = 0; m < 4; ++m) {
                 float ml = mat[m].bit_logit(k);
-                x[6 + m] = ml;
-                if (mat[m].bit_alive && mat[m].len > best_mlen_bit) {
-                    best_mlen_bit = mat[m].len;
-                    best_mlog = ml;
+                if (mat[m].bit_alive) {
+                    if (m < 2 && mat[m].len > short_mlen) { short_mlen = mat[m].len; short_mlog = ml; }
+                    if (m >= 2 && mat[m].len > long_mlen) { long_mlen = mat[m].len; long_mlog = ml; }
+                    if (mat[m].len > best_mlen_bit) { best_mlen_bit = mat[m].len; best_mlog = ml; }
                 }
             }
             float wm_log = mat[4].bit_logit(k);
@@ -969,8 +987,12 @@ void run_layer4_b12_b13(
                 best_mlen_bit = mat[4].len;
                 best_mlog = wm_log;
             }
-            x[10] = best_mlog;
-            x[19] = wm_log;
+            x[6]  = sm.predict_logit(20, s_nc[19]);  // Order-5 byte model!
+            x[7]  = short_mlog;                      // Best of O4/O6 2-way match
+            x[8]  = long_mlog;                       // Best of O9/O13 2-way match
+            x[9]  = sm.predict_logit(21, s_nc[20]);  // Order-8 byte model!
+            x[10] = best_mlog;                       // Overall longest surviving match
+            x[19] = wm_log;                          // Word-bigram match
 
             // Pre-stretched StateMap predictions (0 stretch() calls!)
             for (int j = 0; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
@@ -1096,8 +1118,14 @@ void run_layer4_b12_b13(
 
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.005f) {
-                    axpy32_clamp(W1_base, z1_in, -lr1 * e_bay, 3.0f);
-                    axpy32_clamp(w1a,     z1_in, -lr1 * 0.65f * e_bay, 1.5f);
+                    // L1 Base: Diagonal AdaGrad (normalizes 10x scale diffs across L1 inputs!)
+                    const float lr1_ada = 0.018f * decay;
+                    for (int j = 0; j < 24; ++j) {
+                        float gj = e_bay * z1_in[j];
+                        G1_base[j] += gj * gj;
+                        W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
+                    }
+                    axpy32_clamp(w1a, z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                 }
 
                 for (int m = 0; m < M0; ++m) {

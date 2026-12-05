@@ -289,11 +289,14 @@ if _HAS_NUMBA:
         n = len(data)
         inv_ln2 = 1.0 / math.log(2.0)
 
-        # 20 pre-stretched StateMaps (0..8 words, 9 O1, 10..18 byte/struct, 19 O6)
-        N_SM = 20
+        # 22 pre-stretched StateMaps + zero-branch rate_lut
+        N_SM = 22
         sm_p = np.empty((N_SM, 256), dtype=np.float32)
         sm_l = np.empty((N_SM, 256), dtype=np.float32)
         sm_c = np.full((N_SM, 256), 4, dtype=np.uint16)
+        rate_lut = np.empty(513, dtype=np.float32)
+        for c_i in range(513):
+            rate_lut[c_i] = (1.0 / (c_i + 2.0)) if c_i < 16 else (0.04 if c_i < 64 else 0.015)
         for m in range(N_SM):
             for s in range(256):
                 sm_p[m, s] = init_p[s]
@@ -306,18 +309,18 @@ if _HAS_NUMBA:
         SZ_MED = (int(BLK_MED) + 1) << 4
 
         t_o1 = np.zeros(256 * 256, dtype=np.uint8)
-        # 8 BIG nibble-coalesced tables: 0..3 (W0..W3), 4..6 (O2,O3,O4), 7 (O6)
-        nc_big = np.zeros((8, SZ_BIG), dtype=np.uint8)
+        # 10 BIG nibble-coalesced tables: 0..3 (W0..W3), 4..6 (O2,O3,O4), 7 (O6), 8 (O5), 9 (O8)
+        nc_big = np.zeros((10, SZ_BIG), dtype=np.uint8)
         # 11 MED nibble-coalesced tables: 0..4 (W4..W8), 5..10 (Sp13,Sp24,DInd,Br,Col,Run)
         nc_med = np.zeros((11, SZ_MED), dtype=np.uint8)
 
         M_LB = (1 << 18) - 1
         last_byte_after = np.zeros(M_LB + 1, dtype=np.uint8)
 
-        # 5-Order Match Bank
+        # 2-Way Associative 5-Order Match Bank (same RAM, 2 recent positions per bucket!)
         mbits = min(table_bits + 1, 22)
-        M_MAT = np.uint64((1 << mbits) - 1)
-        mat_tab = np.full((5, int(M_MAT) + 1), -1, dtype=np.int32)
+        M_MAT = np.uint64((1 << (mbits - 1)) - 1)
+        mat_tab = np.full((5, int(M_MAT) + 1, 2), -1, dtype=np.int32)
         mat_min = np.array([4, 6, 9, 13, 4], dtype=np.int32)
         mat_ptr = np.full(5, -1, dtype=np.int32)
         mat_len = np.zeros(5, dtype=np.int32)
@@ -400,6 +403,7 @@ if _HAS_NUMBA:
             W0[:, 12] = 0.14
 
         W1_base = np.zeros(32, dtype=np.float32)
+        G1_base = np.ones(32, dtype=np.float32)
         for m in range(M0):
             W1_base[m] = 1.0 / M0
         W1_add = np.zeros((64, 32), dtype=np.float32)
@@ -419,13 +423,13 @@ if _HAS_NUMBA:
             np.uint64(0x2222222222222222), np.uint64(0x3333333333333333),
             np.uint64(0x4444444444444444),
         ], dtype=np.uint64)
-        hb = np.zeros(8, dtype=np.uint64)
+        hb = np.zeros(10, dtype=np.uint64)
         hm = np.zeros(11, dtype=np.uint64)
-        blkb = np.zeros(8, dtype=np.int64)
+        blkb = np.zeros(10, dtype=np.int64)
         blkm = np.zeros(11, dtype=np.int64)
-        sb = np.zeros(8, dtype=np.uint8)
+        sb = np.zeros(10, dtype=np.uint8)
         smv = np.zeros(11, dtype=np.uint8)
-        sm_big_id = np.array([0, 1, 2, 3, 10, 11, 12, 19], dtype=np.int32)
+        sm_big_id = np.array([0, 1, 2, 3, 10, 11, 12, 19, 20, 21], dtype=np.int32)
         sm_med_id = np.array([4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 18], dtype=np.int32)
         cur_wlen = 0
         col_pos = 0
@@ -465,6 +469,8 @@ if _HAS_NUMBA:
             prev4 = int(data[i - 4]) if i >= 4 else 0
             prev5 = int(data[i - 5]) if i >= 5 else 0
             prev6 = int(data[i - 6]) if i >= 6 else 0
+            prev7 = int(data[i - 7]) if i >= 7 else 0
+            prev8 = int(data[i - 8]) if i >= 8 else 0
 
             lmax = 0.0
             lent = 0.0
@@ -526,7 +532,9 @@ if _HAS_NUMBA:
             h_o2 = _nb_sm64(np.uint64((prev1 << 8) | prev2))
             h_o3 = _nb_hmix(h_o2, np.uint64(prev3))
             h_o4 = _nb_hmix(h_o3, np.uint64(prev4))
-            h_o6 = _nb_hmix(h_o4, np.uint64((prev5 << 8) | prev6))
+            h_o5 = _nb_hmix(h_o4, np.uint64(prev5))
+            h_o6 = _nb_hmix(h_o5, np.uint64(prev6))
+            h_o8 = _nb_hmix(h_o6, np.uint64((prev7 << 8) | prev8))
             h_sp13 = _nb_sm64(np.uint64((prev1 << 8) | prev3 | 0x130000))
             h_sp24 = _nb_sm64(np.uint64((prev2 << 8) | prev4 | 0x240000))
 
@@ -554,6 +562,8 @@ if _HAS_NUMBA:
             hb[5] = h_o3
             hb[6] = h_o4
             hb[7] = h_o6
+            hb[8] = h_o5
+            hb[9] = h_o8
 
             hm[0] = _nb_hmix(wh[1], wh[3])
             hm[1] = _nb_hmix(wh[2], wh[3])
@@ -567,7 +577,7 @@ if _HAS_NUMBA:
             hm[9] = h_col
             hm[10] = h_run
 
-            for j in range(8):
+            for j in range(10):
                 b0 = int(hb[j] & BLK_BIG) << 4
                 blkb[j] = b0
                 tag = int((hb[j] >> np.uint64(32)) & np.uint64(0xFF))
@@ -605,7 +615,7 @@ if _HAS_NUMBA:
             for k in range(8):
                 if k == 4:
                     hi_nib = np.uint64((node & 15) + 0xA5A5A5A5)
-                    for j in range(8):
+                    for j in range(10):
                         hl = _nb_hmix(hb[j], hi_nib)
                         b0 = int(hl & BLK_BIG) << 4
                         blkb[j] = b0
@@ -632,7 +642,7 @@ if _HAS_NUMBA:
                 bit = (true_b >> (7 - k)) & 1
                 tot_bits_cnt += 1
 
-                for j in range(8):
+                for j in range(10):
                     sb[j] = nc_big[j, blkb[j] | sub_node]
                 for j in range(11):
                     smv[j] = nc_med[j, blkm[j] | sub_node]
@@ -669,17 +679,24 @@ if _HAS_NUMBA:
                 x[5] = 1.0
 
                 best_mlog = 0.0
+                short_mlog = 0.0
+                long_mlog = 0.0
                 best_mlen_b = 0
+                short_mlen = 0
+                long_mlen = 0
                 for m in range(4):
                     if mat_alive[m]:
                         mb = (int(mat_pb[m]) >> (7 - k)) & 1
                         ml = mat_clog[m] if mb else -mat_clog[m]
-                        x[6 + m] = ml
+                        if m < 2 and mat_len[m] > short_mlen:
+                            short_mlen = mat_len[m]
+                            short_mlog = ml
+                        if m >= 2 and mat_len[m] > long_mlen:
+                            long_mlen = mat_len[m]
+                            long_mlog = ml
                         if mat_len[m] > best_mlen_b:
                             best_mlen_b = mat_len[m]
                             best_mlog = ml
-                    else:
-                        x[6 + m] = 0.0
                 wm_log = 0.0
                 if mat_alive[4]:
                     mb = (int(mat_pb[4]) >> (7 - k)) & 1
@@ -687,6 +704,10 @@ if _HAS_NUMBA:
                     if mat_len[4] > best_mlen_b:
                         best_mlen_b = mat_len[4]
                         best_mlog = wm_log
+                x[6] = sm_l[20, sb[8]]   # Order-5!
+                x[7] = short_mlog
+                x[8] = long_mlog
+                x[9] = sm_l[21, sb[9]]   # Order-8!
                 x[10] = best_mlog
                 x[19] = wm_log
 
@@ -954,10 +975,12 @@ if _HAS_NUMBA:
                     b_lw[3] = math.log(0.99 * nv3 / nsum + 0.0025)
 
                     if abs(e_bay) > 0.005:
-                        st1 = -lr1 * e_bay
-                        st1a = st1 * 0.65
+                        lr1_ada = 0.018 * decay
+                        st1a = -lr1 * 0.65 * e_bay
                         for j in range(24):
-                            nv = W1_base[j] + st1 * z1_in[j]
+                            gj = e_bay * z1_in[j]
+                            G1_base[j] += gj * gj
+                            nv = W1_base[j] - lr1_ada * gj / (math.sqrt(G1_base[j]) + 1.0)
                             if nv < -3.0:
                                 nv = -3.0
                             elif nv > 3.0:
@@ -1038,12 +1061,11 @@ if _HAS_NUMBA:
                     if not hit:
                         g_active = False
 
-                # StateMap + Nibble-Coalesced 1-byte StateAutomaton updates
+                # StateMap + Nibble-Coalesced 1-byte StateAutomaton updates (rate_lut!)
                 cj = int(sm_c[9, s_o1])
                 if cj < 512:
                     sm_c[9, s_o1] = cj + 1
-                rate = (1.0 / (cj + 2.0)) if cj < 16 else (0.04 if cj < 64 else 0.015)
-                np_ = sm_p[9, s_o1] + (bit - sm_p[9, s_o1]) * rate
+                np_ = sm_p[9, s_o1] + (bit - sm_p[9, s_o1]) * rate_lut[cj]
                 if np_ < 1e-4:
                     np_ = 1e-4
                 elif np_ > 1.0 - 1e-4:
@@ -1052,14 +1074,13 @@ if _HAS_NUMBA:
                 sm_l[9, s_o1] = _nb_stretch(np_, st_lut)
                 t_o1[i_o1] = next_st[s_o1, bit]
 
-                for j in range(8):
+                for j in range(10):
                     mm = sm_big_id[j]
                     sj = int(sb[j])
                     cj = int(sm_c[mm, sj])
                     if cj < 512:
                         sm_c[mm, sj] = cj + 1
-                    rate = (1.0 / (cj + 2.0)) if cj < 16 else (0.04 if cj < 64 else 0.015)
-                    np_ = sm_p[mm, sj] + (bit - sm_p[mm, sj]) * rate
+                    np_ = sm_p[mm, sj] + (bit - sm_p[mm, sj]) * rate_lut[cj]
                     if np_ < 1e-4:
                         np_ = 1e-4
                     elif np_ > 1.0 - 1e-4:
@@ -1074,8 +1095,7 @@ if _HAS_NUMBA:
                     cj = int(sm_c[mm, sj])
                     if cj < 512:
                         sm_c[mm, sj] = cj + 1
-                    rate = (1.0 / (cj + 2.0)) if cj < 16 else (0.04 if cj < 64 else 0.015)
-                    np_ = sm_p[mm, sj] + (bit - sm_p[mm, sj]) * rate
+                    np_ = sm_p[mm, sj] + (bit - sm_p[mm, sj]) * rate_lut[cj]
                     if np_ < 1e-4:
                         np_ = 1e-4
                     elif np_ > 1.0 - 1e-4:
@@ -1119,12 +1139,17 @@ if _HAS_NUMBA:
                         mat_ptr[m] = -1
                         mat_len[m] = 0
                     midx = int(m_hashes[m] & M_MAT)
-                    prevp = mat_tab[m, midx]
-                    if mat_len[m] == 0 and prevp >= mat_min[m] and prevp < i and int(data[prevp]) == true_b:
-                        if i >= 3 and data[prevp - 1] == data[i - 1] and data[prevp - 2] == data[i - 2] and data[prevp - 3] == data[i - 3]:
-                            mat_ptr[m] = prevp + 1
+                    p0 = mat_tab[m, midx, 0]
+                    p1 = mat_tab[m, midx, 1]
+                    if mat_len[m] == 0 and i >= 3:
+                        if p0 >= mat_min[m] and p0 < i and int(data[p0]) == true_b and data[p0 - 1] == data[i - 1] and data[p0 - 2] == data[i - 2] and data[p0 - 3] == data[i - 3]:
+                            mat_ptr[m] = p0 + 1
                             mat_len[m] = mat_min[m]
-                    mat_tab[m, midx] = i
+                        elif p1 >= mat_min[m] and p1 < i and int(data[p1]) == true_b and data[p1 - 1] == data[i - 1] and data[p1 - 2] == data[i - 2] and data[p1 - 3] == data[i - 3]:
+                            mat_ptr[m] = p1 + 1
+                            mat_len[m] = mat_min[m]
+                    mat_tab[m, midx, 1] = p0
+                    mat_tab[m, midx, 0] = i
 
             # Bracket tracker update
             if br_dist < 255:

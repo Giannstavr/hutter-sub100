@@ -1,10 +1,12 @@
 # `hutter-sub100` — Custom Path A: 15-Brick Master Tracker
 
-**Goal:** Build our own clean, fast, custom Hutter Prize compressor (`V15` Byte Mode + Looped Hybrid Transformer + Classical Bit-Mixer + `BITLSTM`) brick by brick, porting every high-ROI compression advantage from `cmix-neif 2.0` and `Ex-Girlfriend 2.0` without legacy bloat, to beat **`92.45 MB`** (`cmix-neif 2.0` `93.39 MB` - 1%) inside **1 CPU core, ≤ 10 GiB RAM, ≤ 50h**.
+**Goal:** Build our own clean, fast, custom Hutter Prize compressor (`V17` Byte Mode + Looped Hybrid Transformer + `SEMCACHE`/RetoMaton + Fast-Weights + AVX2 Classical Bit-Mixer + Continuous `BITLSTM`) brick by brick, porting every high-ROI compression advantage from `cmix-neif 2.0` and `Ex-Girlfriend 2.0` without legacy bloat — and going beyond them — to beat **`92.45 MB`** (`cmix-neif 2.0` `93.39 MB` - 1%) inside **1 CPU core, ≤ 10 GiB RAM, ≤ 50h**.
 
-**Current Verified Baseline (`25 MB enwik8`, `10.27 MB V15`, `12` ep, `W=1024`, `1.54M` looped):**
-- `Real C++ PPMd O12` alone: `3.7369 bpb_stream` (`1.7460 bpb` total)
-- `V15 + Imp #1–3 + 1.54M RoPE 3×3`: **`2.8423 bpb_stream`** (`-23.94%` vs PPMd, est. `~125–135 MB` on `1 GB enwik9`, `~6–8h` 1-core AVX2)
+**Current Verified Baselines:**
+- **Layer 1 (`100 MB strat100 = 1/10th enwik9`):** `V16` `18,339,043 B` → `V17` `18,269,250 B` → **`V18` `18,199,724 B` (`1.4844 bpb`, `-139.3 KB` PPMd / `-269.0 KB` LZMA vs `V16`, `dec=11.5s`, `8.53 MB/s`, 100% bit-exact!)**
+- **Layer 1 (`1,000 MB enwik9`):** `V17` (`V16 + B1+`) = **100% bit-exact**, `-33.28 MB` bodies (`401.63 → 368.35 MB`), `-2.76 MB` Zstd-6 (`dec=2.6 min`)
+- **Layer 2 (`25 MB enwik8`, `12 ep`, `1.54M` looped):** `2.8423 bpb_stream` (`-23.94%` vs `PPMd O12`) — `B5+B6(GQA-2)+B7+B9` currently running on `2× T4`
+- **Layer 4 (`strat10` `V18`, standalone NO LM/PPMd):** **`B12+B13 v3` = `3.3549 bpb_stream`** (`-0.1708 bpb` / **`-4.84%`** vs `pyppmd O12` alone; `40.1%` 2-way match hit rate!)
 
 ---
 
@@ -12,7 +14,7 @@
 
 ### Layer 1: Pre-LLM & Stream Structure
 - [x] **B1+ — Multi-Bot Template & Columnar Arithmetic Extractor (`src/brick_b1_bot_templates.py`, wired into `src/layer1_v17.py`)** *(VERIFIED 100% BIT-EXACT on FULL `1,000,000,000 B` `data/enwik9`! Strips `79.99 MB` raw across `33,761` `dem1`, `32,862` `dem2`, `32,861` `dem3`, `32,046` `dem4`, `29,245` `geog`, `23,632` `mapit` (`17,584` deduped), `22,853` `lead`, `21,664` `coord`, `1,766` UT Austin maps, `34` `yearbox`. Shrinks `V16` bodies `401.63 → 368.35 MB` (`-33.28 MB`, `-8.29%`), saves **`-2.76 MB`** Zstd-6 on top of `V16` across full 1 GB (`-1.73 MB` / `-14.1%` in Chunk 6 alone!), decodes full 1 GB in `2.6 min` (`6.37 MB/s`)!)*
-- [ ] **B2 — Dictionary & Contributors Coded as Articles 1–2** (+ PPMd pre-warming on dict codes/stems; `-0.3 to -0.6 MB`)
+- [~] **B2 — Dictionary Front-Coding + Contributors & Pre-Warming (`src/layer1_v18.py`)** *(`V18a` Front-Coded `mdl_dict` `-26.3%` + `V18b` Year-Delta Binary `nums_side` `-7.2%` = **`-69,526 B`** on `100 MB strat100` (`18,199,724 B`, faster `11.5s` decode!); `extract_b2_prewarm_bytes` ready for PPMd/LM pre-warming)*
 - [~] **B3 — Reversible Text Rules + Zero-Cost Fed Context Prompts** (`B3a` `#Section`/`Namespace:` link folding + `B3b` category sort-key title/biographical copy marks **VERIFIED in `V16`** on 100 MB `enwik8`; zero-cost LM prompts pending)
 - [~] **B4 — Metadata Predictors + IPv4 Packing + Grammar Automaton** (`B4b` binary 4-byte IPv4 packing **VERIFIED in `V16`** on 100 MB `enwik8`; `B4a` linear `rid(pid)` cut `+1.6 KB`; grammar bit-skipping pending)
 
@@ -39,10 +41,15 @@
 
 ## Verified Milestone Log
 
-| Date | Milestone | `25 MB` `bpb_stream` | vs. `PPMd O12` | Params (`2×` wt) | Est. `1 GB enwik9` `S` |
-|---|---|---:|---:|---:|---:|
-| 2026-12-03 | `V15` + Real C++ `PPMd O12` alone | `3.7369` | `0.00%` | `0` (`0 MB`) | `~160–172 MB` |
-| 2026-12-03 | `+ Imp #1–3` (`0.49M` `2×2` RoPE) | `3.0517` | `-18.34%` | `0.49M` (`0.32 MB`) | `~131–140 MB` |
-| 2026-12-04 | `+ Imp #4` (`1.54M` `3×3` RoPE) | `2.8423` | `-23.94%` | `1.54M` (`0.96 MB`) | `~125–135 MB` |
-| 2026-12-05 | `B5–B9` w/ plain GLA (`1.60M`) | `2.9729` *(GLA hurt!)* | `-20.44%` | `1.60M` (`1.51 MB` exact) | *B9 QAT verified; GLA dropped* |
-| *Next* | **`V16 + B5 (Gated) + B6 (GQA-2) + B7 + B9`** (`ae91028`, `eff_B=32` on `2× T4`) | *ready to run* | — | `1.54M` | *measuring...* |
+| Date | Milestone | Benchmark Slice | `bpb_stream` | vs. `PPMd O12` | Params (`2×` wt) | Notes |
+|---|---|---|---:|---:|---:|---|
+| 2026-12-03 | `V15` + Real C++ `PPMd O12` alone | `25 MB enwik8` | `3.7369` | `0.00%` | `0` (`0 MB`) | `~160–172 MB` est on `enwik9` |
+| 2026-12-03 | `+ Imp #1–3` (`0.49M` `2×2` RoPE) | `25 MB enwik8` | `3.0517` | `-18.34%` | `0.49M` (`0.32 MB`) | `~131–140 MB` est on `enwik9` |
+| 2026-12-04 | `+ Imp #4` (`1.54M` `3×3` RoPE) | `25 MB enwik8` | `2.8423` | `-23.94%` | `1.54M` (`0.96 MB`) | `~125–135 MB` est on `enwik9` |
+| 2026-12-05 | `B5–B9` w/ plain GLA (`1.60M`) | `25 MB enwik8` | `2.9729` | `-20.44%` | `1.60M` (`1.51 MB`) | *B9 QAT verified; plain GLA dropped* |
+| 2026-12-05 | **Layer 1 `V16` + Numba-JIT** | `100 MB enwik8` | `1.8304` *(total)* | `-3.09%` vs `fx2` | `0` | `22,880,568 B`, `dec=12.4s` (`3.8×` faster) |
+| 2026-12-05 | **Layer 1 `V17` (`V16 + B1+`)** | **`1,000 MB enwik9`** | — | `-8.29%` bodies | `0` | **100% bit-exact**, `-33.28 MB` bodies, `-2.76 MB` Zstd-6 |
+| 2026-12-06 | **Bricks `B12+B13+B14` v3 (no LM/PPMd!)** | `strat10` `V18` | **`3.3549`** | **`-4.84%`** | `0` *(no LM)* | O5+O8, 2-way Match (`40.1%`), `rate_lut`, L1 AdaGrad! |
+| 2026-12-06 | **Layer 1 `V18` (`V17 + FC-Dict + YrNums`)** | **`100 MB strat100`** | **`1.4844`** *(total)* | `-139.3 KB` vs `V16` | `0` | **`18,199,724 B`**, `dec=11.5s` (`8.53 MB/s`), **100% EXACT**! |
+| *Running* | **`V16 + B5/B6(GQA-2)/B7/B9`** (`ae91028`) | `25 MB enwik8` | *running...* | — | `1.54M` | Interactive `2× T4` (`eff_B=32`) |
+| *Next* | **Representative `100 MB` (`1/10 enwik9`) + `V17 + B12-B14 + B10 + B11`** | **`100 MB` mixed `enwik9`** | *planned* | — | — | True 1/10th `enwik9` proxy (prose + Rambot + tables!) |
