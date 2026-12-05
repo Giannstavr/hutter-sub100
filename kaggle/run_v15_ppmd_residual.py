@@ -910,11 +910,11 @@ def run_benchmark(
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
     from src.hybrid_lm_b5_b9 import HybridLoopedResidualByteLM, measure_exact_weight_size
-    from src.layer1_v15 import Layer1V15Config, decode_layer1_v15, encode_layer1_v15
+    from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"=== Bricks B5–B9 Hybrid Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
+        f"=== V16 + Bricks B5/B6(GQA-2)/B7/B9 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
         f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, RD-QAT={qat_frac*100:.0f}%) ===",
         flush=True,
     )
@@ -927,13 +927,13 @@ def run_benchmark(
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
     t0 = time.time()
-    cfg = Layer1V15Config(mode="byte")
-    streams = encode_layer1_v15(raw, cfg, verbose=False)
-    assert decode_layer1_v15(streams, cfg) == raw, "V15 bit-exact check FAILED!"
+    cfg = Layer1V16Config()
+    streams = encode_layer1_v16(raw, cfg, verbose=False)
+    assert decode_layer1_v16(streams, cfg) == raw, "V16 bit-exact check FAILED!"
     bodies = np.frombuffer(streams["bodies"], dtype=np.uint8)
     ratio = len(bodies) / len(raw)
     n_tot = len(bodies)
-    print(f"[1/5] V15 Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
+    print(f"[1/5] Fast V16 Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
 
     # Improvement #3: Per-stream LZMA-6 vs Real C++ PPMd O12 side-stream audit!
     side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=order)
@@ -953,9 +953,9 @@ def run_benchmark(
         flush=True,
     )
 
-    # Train Bricks B5/B6/B7/B9 Looped Residual LM (2-Phase: FP16 -> Proximal RD-QAT cool-down!)
+    # Train Bricks B5/B6(GQA-2)/B7/B9 Looped Residual LM (keep exact eff_batch=batch_size split across 2x T4!)
     n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
-    eff_batch = batch_size * max(1, n_gpus)
+    eff_batch = batch_size
     steps = max(200, int(round(epochs * n_tot / (eff_batch * seq_len))))
     qat_start = int(steps * (1.0 - qat_frac))
     torch.manual_seed(42)
@@ -968,8 +968,7 @@ def run_benchmark(
     n_params = sum(p.numel() for p in base_model.parameters())
     model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
-    # Scale LR gently with sqrt(n_gpus) when using 2x T4
-    eff_lr = lr * math.sqrt(max(1, n_gpus))
+    eff_lr = lr
     opt = torch.optim.AdamW(base_model.parameters(), lr=eff_lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
     use_fp16 = device.type == "cuda"

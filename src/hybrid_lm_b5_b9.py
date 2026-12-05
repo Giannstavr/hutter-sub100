@@ -90,20 +90,22 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 # B6: RoPE Multi-Query Attention (Shared 1 KV Head) + Value Embeddings
 # ---------------------------------------------------------------------------
 class MQARoPEWindowMixer(nn.Module):
-    """Multi-Query Attention (1 shared K/V head) + Value Embeddings + RoPE."""
+    """Grouped-Query Attention (n_kv_heads=2 by default) + Value Embeddings + RoPE."""
 
-    def __init__(self, d_model: int, n_heads: int) -> None:
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int = 2) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads if (n_heads % n_kv_heads == 0) else 1
+        self.n_rep = n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
         self.norm = RMSNorm(d_model)
         self.q_proj = QATLinear(d_model, d_model, bias=False)
-        # B6: 1 shared K head + 1 shared V head (cuts KV params & KV cache by n_heads!)
-        self.kv_proj = QATLinear(d_model, 2 * self.head_dim, bias=False)
+        # B6: GQA (2 shared KV heads across 6 Q heads -> sharper than 1-head MQA, still 3x smaller KV cache!)
+        self.kv_proj = QATLinear(d_model, 2 * self.n_kv_heads * self.head_dim, bias=False)
         self.out_proj = QATLinear(d_model, d_model, bias=False)
         # B6: Value Embedding (Modded-NanoGPT)
-        self.val_emb = nn.Embedding(256, self.head_dim)
+        self.val_emb = nn.Embedding(256, self.n_kv_heads * self.head_dim)
         nn.init.normal_(self.val_emb.weight, std=0.02)
         self.ve_gate = nn.Parameter(torch.tensor(0.25))
 
@@ -117,19 +119,20 @@ class MQARoPEWindowMixer(nn.Module):
         B, T, C = x.shape
         h = self.norm(x)
         q = self.q_proj(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)  # [B, H, T, D]
-        kv = self.kv_proj(h).view(B, T, 2, self.head_dim)
-        k, v = kv[:, :, 0, :].unsqueeze(1), kv[:, :, 1, :].unsqueeze(1)  # [B, 1, T, D]
+        kv = self.kv_proj(h).view(B, T, 2, self.n_kv_heads, self.head_dim)
+        k = kv[:, :, 0].transpose(1, 2)  # [B, H_kv, T, D]
+        v = kv[:, :, 1].transpose(1, 2)  # [B, H_kv, T, D]
 
-        # Mix learned Value Embedding into shared V head
+        # Mix learned Value Embedding into KV heads
         g = torch.sigmoid(self.ve_gate)
-        ve = self.val_emb(tok_ids).unsqueeze(1).to(v.dtype)  # [B, 1, T, D]
+        ve = self.val_emb(tok_ids).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2).to(v.dtype)
         v = (1.0 - g) * v + g * ve
 
         q = _apply_rope(q, cos[:, :, :T, :], sin[:, :, :T, :])
         k = _apply_rope(k, cos[:, :, :T, :], sin[:, :, :T, :])
-        # Broadcast shared KV head across all query heads
-        k = k.expand(B, self.n_heads, T, self.head_dim)
-        v = v.expand(B, self.n_heads, T, self.head_dim)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
 
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         return self.out_proj(y.transpose(1, 2).contiguous().view(B, T, C))
