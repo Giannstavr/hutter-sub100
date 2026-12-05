@@ -289,19 +289,20 @@ class HybridLoopedResidualByteLM(nn.Module):
         nn.init.normal_(self.match_byte_emb.weight, std=0.02)
         nn.init.normal_(self.match_len_emb.weight, std=0.02)
 
-        # B8: 2:1 Hybrid pattern (blocks 0,1 = KDA Linear Attention; block 2 = RoPE MQA Window)
+        # B8: Optional KDA linear attention (default False: fused RoPE MQA is 3x faster & sharper!)
         blocks = []
         for idx in range(n_unique_layers):
             is_lin = use_hybrid_kda and ((idx + 1) % n_unique_layers != 0)
             blocks.append(HybridBlock(d_model, n_heads, d_mlp, is_linear=is_lin))
         self.blocks = nn.ModuleList(blocks)
 
-        # Per-loop conditioning + B5 Attention Residuals (DepthQuery per effective sublayer!)
+        # Per-loop conditioning + B5 Gated Attention Residuals (preserves exact identity skip at step 0!)
         n_eff = n_unique_layers * n_loops
         self.loop_emb = nn.Parameter(torch.zeros(n_loops, 1, 1, d_model))
         self.q_mixer = nn.ModuleList([DepthQuery(d_model) for _ in range(n_eff)])
-        self.q_mlp = nn.ModuleList([DepthQuery(d_model) for _ in range(n_eff)])
+        self.g_mixer = nn.Parameter(torch.zeros(n_eff))
         self.q_final = DepthQuery(d_model)
+        self.g_final = nn.Parameter(torch.zeros(1))
 
         self.final_norm = RMSNorm(d_model)
         self.lm_head = QATLinear(d_model, 256, bias=True)
@@ -353,29 +354,42 @@ class HybridLoopedResidualByteLM(nn.Module):
             + self.match_len_emb(match_lens)
         )
 
-        # B5: Attention Residuals over completed layer summaries + running partial sum
+        # B5: Gated Attention Residuals on top of standard identity skip stream h!
+        # At step 0, g_mixer == 0 -> exact standard residual stream (fast convergence, zero penalty!)
+        h = h0
         sources: list[torch.Tensor] = [h0]
         eff_idx = 0
         for lp in range(self.n_loops):
             for blk in self.blocks:
-                # Mixer sublayer reads AttnRes mixture of all earlier sources
-                h_in = self.q_mixer[eff_idx](sources) + self.loop_emb[lp]
+                if len(sources) > 1:
+                    h_in = h + self.g_mixer[eff_idx] * (self.q_mixer[eff_idx](sources) - h) + self.loop_emb[lp]
+                else:
+                    h_in = h + self.loop_emb[lp]
                 if blk.is_linear:
                     m_out = blk.mixer(h_in)
                 else:
                     m_out = blk.mixer(h_in, x, cos, sin)
-
-                # MLP sublayer reads AttnRes mixture of sources + mixer output
-                h_mlp_in = self.q_mlp[eff_idx](sources + [m_out])
-                mlp_out = blk.mlp(h_mlp_in)
-
-                # Append completed block summary (m_out + mlp_out) to AttnRes BlockStack
-                sources.append(m_out + mlp_out)
+                h = h + m_out
+                mlp_out = blk.mlp(h)
+                h = h + mlp_out
+                sources.append(h)
                 eff_idx += 1
 
-        h_final = self.final_norm(self.q_final(sources))
+        h_out = h + self.g_final * (self.q_final(sources) - h)
+        h_final = self.final_norm(h_out)
         logits = self.prior_alpha * log_p_prior + self.lm_head(h_final).float()
         return logits, h_final
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        log_p_prior: torch.Tensor,
+        prior_feats: torch.Tensor,
+        match_bytes: torch.Tensor,
+        match_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Standard forward() alias so nn.DataParallel distributes seamlessly across 2x T4 GPUs!"""
+        return self.forward_with_hidden(x, log_p_prior, prior_feats, match_bytes, match_lens)
 
 
 # ---------------------------------------------------------------------------

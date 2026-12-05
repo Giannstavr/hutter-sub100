@@ -807,8 +807,8 @@ def eval_probe_bpb(
     tot_nats = 0.0
     tot_toks = 0
     with torch.no_grad():
-        for i in range(0, len(probe_starts), 16):
-            idx = probe_starts[i : i + 16]
+        for i in range(0, len(probe_starts), 32):
+            idx = probe_starts[i : i + 32]
             offs = idx[:, None] + np.arange(seq_len)[None, :]
             x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
             y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
@@ -817,7 +817,7 @@ def eval_probe_bpb(
             mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device, non_blocking=True)
             ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, _ = model.forward_with_hidden(x, lp, pf, mb, ml)
+                logits, _ = model(x, lp, pf, mb, ml)
                 loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="sum")
             tot_nats += float(loss.item())
             tot_toks += y.numel()
@@ -953,19 +953,24 @@ def run_benchmark(
         flush=True,
     )
 
-    # Train Bricks B5-B9 Hybrid Looped Residual LM (2-Phase: FP16 -> Proximal RD-QAT cool-down!)
-    steps = max(200, int(round(epochs * n_tot / (batch_size * seq_len))))
+    # Train Bricks B5/B6/B7/B9 Looped Residual LM (2-Phase: FP16 -> Proximal RD-QAT cool-down!)
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
+    eff_batch = batch_size * max(1, n_gpus)
+    steps = max(200, int(round(epochs * n_tot / (eff_batch * seq_len))))
     qat_start = int(steps * (1.0 - qat_frac))
     torch.manual_seed(42)
     rng = np.random.default_rng(42)
-    model = HybridLoopedResidualByteLM(
+    base_model = HybridLoopedResidualByteLM(
         d_model=d_model, n_heads=n_heads, d_mlp=d_mlp,
         n_unique_layers=n_unique, n_loops=n_loops, max_seq_len=seq_len,
-        use_hybrid_kda=True,
+        use_hybrid_kda=False,
     ).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
+    n_params = sum(p.numel() for p in base_model.parameters())
+    model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    # Scale LR gently with sqrt(n_gpus) when using 2x T4
+    eff_lr = lr * math.sqrt(max(1, n_gpus))
+    opt = torch.optim.AdamW(base_model.parameters(), lr=eff_lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
     use_fp16 = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
@@ -979,19 +984,21 @@ def run_benchmark(
     check_every = max(100, steps // 8)
 
     print(
-        f"[3/5] Training B5-B9 Hybrid LM ({n_params/1e6:.3f}M params | 2:1 KDA+MQA | AttnRes | VE | Full PPMd+Match)\n"
-        f"      Schedule: {epochs} ep = {steps:,} steps (FP16: 1..{qat_start}, B9 RD-QAT: {qat_start+1}..{steps}, lambda_rd={lambda_rd})",
+        f"[3/5] Training B5+B6+B7+B9 RoPE-MQA LM ({n_params/1e6:.3f}M params | {n_gpus}x GPU DataParallel | "
+        f"Gated AttnRes | VE+MQA | Full PPMd+Match)\n"
+        f"      Schedule: {epochs} ep = {steps:,} steps (eff_B={eff_batch}x{seq_len}, lr={eff_lr:.4f}, "
+        f"FP16: 1..{qat_start}, B9 RD-QAT: {qat_start+1}..{steps}, lambda_rd={lambda_rd})",
         flush=True,
     )
     t_tr = time.time()
     model.train()
     for step in range(1, steps + 1):
         if step == qat_start + 1 and qat_frac > 0:
-            model.set_qat(True)
+            base_model.set_qat(True)
             best_probe_bpb = 1e9  # Reset best tracker for QAT phase so we keep best quantized ckpt!
             print(f"  >>> [B9] Activated INT4 (-7..7) Proximal RD-QAT cool-down at step {step}!", flush=True)
 
-        idx = rng.integers(0, n_tot - seq_len - 2, size=batch_size)
+        idx = rng.integers(0, n_tot - seq_len - 2, size=eff_batch)
         offs = idx[:, None] + np.arange(seq_len)[None, :]
         x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
         y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
@@ -1002,12 +1009,12 @@ def run_benchmark(
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-            logits, _ = model.forward_with_hidden(x, lp, pf, mb, ml)
+            logits, _ = model(x, lp, pf, mb, ml)
             ce_loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
-            loss = ce_loss + (lambda_rd * model.rd_entropy_loss() if (step > qat_start and lambda_rd > 0) else 0.0)
+            loss = ce_loss + (lambda_rd * base_model.rd_entropy_loss() if (step > qat_start and lambda_rd > 0) else 0.0)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
         sched.step()
@@ -1025,7 +1032,7 @@ def run_benchmark(
             if p_bpb < best_probe_bpb:
                 best_probe_bpb = p_bpb
                 best_step = step
-                best_state = copy.deepcopy(model.state_dict())
+                best_state = copy.deepcopy(base_model.state_dict())
                 tag = " *BEST*"
             print(
                 f"  step {step:4d}/{steps} [{phase_tag:4s}] | ema={ema_bpb:.4f} | fixed_probe={p_bpb:.4f} bpb_stream [{time.time()-t_tr:.1f}s]{tag}",
@@ -1033,13 +1040,13 @@ def run_benchmark(
             )
 
     if best_state is not None:
-        model.load_state_dict(best_state)
+        base_model.load_state_dict(best_state)
         if qat_frac > 0:
-            model.set_qat(True)
+            base_model.set_qat(True)
         print(f"  -> Restored BEST checkpoint from step {best_step} (probe={best_probe_bpb:.4f} bpb_stream)", flush=True)
 
     # B9: Measure EXACT real compressed weight size!
-    w_rep = measure_exact_weight_size(model)
+    w_rep = measure_exact_weight_size(base_model)
     w_2x_bytes = w_rep.exact_2x_shannon_bytes
     print(
         f"  -> [B9 Exact Weights] {w_rep.shannon_bpb_per_qparam:.3f} b/p | zero={w_rep.zero_frac*100:.1f}% | "
@@ -1052,14 +1059,14 @@ def run_benchmark(
     starts = np.arange(0, n_tot - seq_len - 1, seq_len)
     n_eval = len(starts) * seq_len
     logits_cpu = torch.empty((n_eval, 256), dtype=torch.float16)
-    hidden_cpu = torch.empty((n_eval, model.d_model), dtype=torch.float16)
+    hidden_cpu = torch.empty((n_eval, base_model.d_model), dtype=torch.float16)
     targets_cpu = torch.empty((n_eval,), dtype=torch.uint8)
     eval_bodies = np.empty((n_eval,), dtype=np.uint8)
     eval_ppmd_u8 = np.empty((n_eval, 256), dtype=np.uint8)
     cursor = 0
     with torch.no_grad():
-        for i in range(0, len(starts), batch_size):
-            idx = starts[i : i + batch_size]
+        for i in range(0, len(starts), eff_batch):
+            idx = starts[i : i + eff_batch]
             offs = idx[:, None] + np.arange(seq_len)[None, :]
             x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device)
             lp = torch.from_numpy(logp_u8[offs + 1]).to(device).float().mul_(inv_q)
@@ -1067,16 +1074,16 @@ def run_benchmark(
             mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device)
             ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, h_norm = model.forward_with_hidden(x, lp, pf, mb, ml)
+                logits, h_norm = model(x, lp, pf, mb, ml)
             sz = len(idx) * seq_len
             logits_cpu[cursor : cursor + sz] = logits.reshape(-1, 256).to("cpu", dtype=torch.float16)
-            hidden_cpu[cursor : cursor + sz] = h_norm.reshape(-1, model.d_model).to("cpu", dtype=torch.float16)
+            hidden_cpu[cursor : cursor + sz] = h_norm.reshape(-1, base_model.d_model).to("cpu", dtype=torch.float16)
             targets_cpu[cursor : cursor + sz] = torch.from_numpy(bodies[offs + 1].reshape(-1))
             eval_bodies[cursor : cursor + sz] = bodies[offs + 1].reshape(-1)
             eval_ppmd_u8[cursor : cursor + sz] = logp_u8[offs + 1].reshape(-1, 256)
             cursor += sz
 
-    del model, opt, sched, best_state
+    del model, base_model, opt, sched, best_state
     if device.type == "cuda":
         torch.cuda.empty_cache()
 

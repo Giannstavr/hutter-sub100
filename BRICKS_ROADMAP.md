@@ -17,11 +17,11 @@
 - [ ] **B4 — `Ex-GF 1.0` Metadata Predictors + Grammar Automaton** (`rev_id(page_id)` < 17M, local-slope timestamp forecast, deterministic structural bit skipping; `-0.3 to -0.5 MB`)
 
 ### Layer 2: Transformer Architecture, Inputs & Weight Compression *(Active Now!)*
-- [ ] **B5 — Attention Residuals (`AttnRes`)** (learned softmax depth mixture over earlier sublayer outputs instead of plain residual sum; `-1.0 to -2.0 MB`, ~0 params)
-- [ ] **B6 — Value Embeddings + Shared KV (MQA)** (token value embedding mixed into attention values + 1 shared KV head across all Q heads; `-0.8 to -1.5 MB` + faster CPU)
-- [ ] **B7 — Rich Per-Byte Inputs to Transformer** (full 256-way PPMd distribution projection + longest-match byte & match-length channel; `-1.5 to -2.5 MB`)
-- [ ] **B8 — Hybrid Linear Attention (`KDA` / Gated DeltaNet) + Sliding Window (`2:1` / `3:1`)** (`O(1)` per byte linear-attention layers + RoPE MQA window layers; `-2.0 to -3.5 MB` + `2×` faster CPU)
-- [ ] **B9 — Real Mixed-Bit RD-QAT (`2/3/4-bit`) + Entropy-Coded Weight Measurement** (proximal RD-QAT cool-down + real Shannon/range-coded `2×` weight size; `-1.5 to -2.5 MB`)
+- [ ] **B5 — Attention Residuals (`AttnRes`)** (switched to **Gated AttnRes** preserving identity skip at step 0; testing next)
+- [ ] **B6 — Value Embeddings + Shared KV (MQA)** (token value embedding mixed into attention values + 1 shared KV head; testing next on fused RoPE)
+- [ ] **B7 — Rich Per-Byte Inputs to Transformer** (full 256-way PPMd distribution projection + longest-match byte & match-length channel; testing next on fused RoPE)
+- [~] **B8 — Hybrid Linear Attention (`KDA` / Gated DeltaNet)** *(DEFERRED: plain GLA tested `+0.1306 bpb` worse & `3×` slower than fused RoPE MQA! Only revisit with true Householder KDA Triton/CUDA kernels!)*
+- [x] **B9 — Real Proximal RD-QAT (`-7..7` INT4 STE + Entropy Loss)** *(VERIFIED: `3.0533 FP16 → 3.0505 INT4 QAT` = **0.000 bpb loss**, cutting weights `3.87 → 3.02 b/p` with `30.6%` zeros!)*
 
 ### Layer 3: Online Retrieval & Adaptation (`0 B` Stored Weights)
 - [ ] **B10 — Production `SEMCACHE` + RetoMaton Pointer-Following + End-Stage AdaGrad** (4-bit LSH/SimHash ring buffer, byte-by-byte continuation following up to 24B, AdaGrad logistic end-stage; `-2.5 to -4.0 MB`)
@@ -44,4 +44,5 @@
 | 2026-12-03 | `V15` + Real C++ `PPMd O12` alone | `3.7369` | `0.00%` | `0` (`0 MB`) | `~160–172 MB` |
 | 2026-12-03 | `+ Imp #1–3` (`0.49M` `2×2` RoPE) | `3.0517` | `-18.34%` | `0.49M` (`0.32 MB`) | `~131–140 MB` |
 | 2026-12-04 | `+ Imp #4` (`1.54M` `3×3` RoPE) | `2.8423` | `-23.94%` | `1.54M` (`0.96 MB`) | `~125–135 MB` |
-| *Next* | **`+ Bricks B5–B9`** (`AttnRes` + `VE/MQA` + `Full PPMd/Match` + `Hybrid KDA` + `RD-QAT`) | *running...* | — | `~1.5–1.8M` | *measuring...* |
+| 2026-12-05 | `B5–B9` w/ plain GLA (`1.60M`) | `2.9729` *(GLA hurt!)* | `-20.44%` | `1.60M` (`1.51 MB` exact) | *B9 QAT verified; GLA dropped* |
+| *Next* | **`B5 (Gated) + B6 + B7 + B9`** on fused RoPE MQA (`2× T4`) | *testing...* | — | `~1.4M` | *measuring...* |
