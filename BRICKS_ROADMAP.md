@@ -13,8 +13,8 @@
 ### Layer 1: Pre-LLM & Stream Structure
 - [ ] **B1 — Census Template Transform** (`enwik9` only: 36,148 US Census pages → template variants + online ridge-regression number block; `-47 MB` stream, `-4.4h` CPU, `-1.0 to -2.0 MB`)
 - [ ] **B2 — Dictionary & Contributors Coded as Articles 1–2** (+ PPMd pre-warming on dict codes/stems; `-0.3 to -0.6 MB`)
-- [ ] **B3 — Zero-Cost Fed Context Prompts** (uncoded unit conversions `km²→sq mi`, birth/death→age, infobox pairs, link context, redirect synonyms, `#rd`/author/date; `-1.0 to -2.0 MB`, `0 B` archive)
-- [ ] **B4 — `Ex-GF 1.0` Metadata Predictors + Grammar Automaton** (`rev_id(page_id)` < 17M, local-slope timestamp forecast, deterministic structural bit skipping; `-0.3 to -0.5 MB`)
+- [~] **B3 — Reversible Text Rules + Zero-Cost Fed Context Prompts** (`B3a` `#Section`/`Namespace:` link folding + `B3b` category sort-key title/biographical copy marks **VERIFIED in `V16`** on 100 MB `enwik8`; zero-cost LM prompts pending)
+- [~] **B4 — Metadata Predictors + IPv4 Packing + Grammar Automaton** (`B4b` binary 4-byte IPv4 packing **VERIFIED in `V16`** on 100 MB `enwik8`; `B4a` linear `rid(pid)` cut `+1.6 KB`; grammar bit-skipping pending)
 
 ### Layer 2: Transformer Architecture, Inputs & Weight Compression *(Active Now!)*
 - [ ] **B5 — Attention Residuals (`AttnRes`)** (switched to **Gated AttnRes** preserving identity skip at step 0; testing next)

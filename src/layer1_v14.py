@@ -44,6 +44,205 @@ _V10_CFG = Layer1V5Config(
     fold_top_phrases=False,
 )
 
+try:
+    import numba as _nb
+    import numpy as _np
+
+    @_nb.njit(cache=True)
+    def _build_word_ht_jit(
+        dict_bytes: _np.ndarray,
+        offs: _np.ndarray,
+        lens: _np.ndarray,
+        ht_bits: int,
+    ) -> _np.ndarray:
+        ht_size = 1 << ht_bits
+        mask_i = ht_size - 1
+        ht = _np.full(ht_size, -1, dtype=_np.int32)
+        n_words = len(offs)
+        for wid in range(n_words):
+            st = int(offs[wid])
+            ln = int(lens[wid])
+            h = _np.uint64(2166136261)
+            for k in range(ln):
+                h ^= _np.uint64(dict_bytes[st + k])
+                h *= _np.uint64(1099511628211)
+            slot = _np.int64(h & _np.uint64(mask_i))
+            while ht[slot] != -1:
+                slot = (slot + 1) & mask_i
+            ht[slot] = wid
+        return ht
+
+    @_nb.njit(cache=True)
+    def _encode_mdl_dict_jit(
+        data: _np.ndarray,
+        space_absorbed: bool,
+        dict_bytes: _np.ndarray,
+        offs: _np.ndarray,
+        lens: _np.ndarray,
+        ht: _np.ndarray,
+        code_bytes: _np.ndarray,
+        code_lens: _np.ndarray,
+    ) -> _np.ndarray:
+        """Exact single-pass Numba-JIT equivalent of escaping >=0x80 + regex.sub(word -> code)."""
+        n = len(data)
+        mask_i = len(ht) - 1
+        out = _np.empty(n * 2 + 16, dtype=_np.uint8)
+        o = 0
+        i = 0
+        while i < n:
+            b = int(data[i])
+            if b >= 0x80:
+                out[o] = 0xFF
+                out[o + 1] = b
+                o += 2
+                i += 1
+                continue
+
+            # Check if a regex match starts at i: rb" ?[a-z]{2,24}" or rb"[a-z]{2,24}"
+            start = i
+            if space_absorbed and b == 0x20:
+                if i + 2 < n and (97 <= data[i + 1] <= 122) and (97 <= data[i + 2] <= 122):
+                    j = i + 1
+                else:
+                    out[o] = b
+                    o += 1
+                    i += 1
+                    continue
+            elif 97 <= b <= 122:
+                if i + 1 < n and (97 <= data[i + 1] <= 122):
+                    j = i
+                else:
+                    out[o] = b
+                    o += 1
+                    i += 1
+                    continue
+            else:
+                out[o] = b
+                o += 1
+                i += 1
+                continue
+
+            # Scan up to 24 lowercase ASCII letters starting at j
+            lim = j + 24
+            if lim > n:
+                lim = n
+            while j < lim and (97 <= data[j] <= 122):
+                j += 1
+            wlen = j - start
+
+            # FNV-1a hash lookup in open-addressing table
+            h = _np.uint64(2166136261)
+            for k in range(wlen):
+                h ^= _np.uint64(data[start + k])
+                h *= _np.uint64(1099511628211)
+            slot = _np.int64(h & _np.uint64(mask_i))
+            found_wid = -1
+            while True:
+                wid = int(ht[slot])
+                if wid == -1:
+                    break
+                if int(lens[wid]) == wlen:
+                    st = int(offs[wid])
+                    eq = True
+                    for k in range(wlen):
+                        if dict_bytes[st + k] != data[start + k]:
+                            eq = False
+                            break
+                    if eq:
+                        found_wid = wid
+                        break
+                slot = (slot + 1) & mask_i
+
+            if found_wid != -1:
+                cl = int(code_lens[found_wid])
+                for k in range(cl):
+                    out[o + k] = code_bytes[found_wid, k]
+                o += cl
+            else:
+                for k in range(wlen):
+                    out[o + k] = data[start + k]
+                o += wlen
+            i = j
+
+        return out[:o]
+
+    @_nb.njit(cache=True)
+    def _decode_mdl_dict_jit(
+        encoded: _np.ndarray,
+        dict_bytes: _np.ndarray,
+        offs: _np.ndarray,
+        lens: _np.ndarray,
+        n1: int,
+        n2: int,
+    ) -> _np.ndarray:
+        n = len(encoded)
+        # Pass 1: exact output size (super fast L1 scan, zero over-allocation!)
+        out_len = 0
+        i = 0
+        while i < n:
+            b = int(encoded[i])
+            if b < 0x80:
+                out_len += 1
+                i += 1
+            elif b == 0xFF:
+                out_len += 1
+                i += 2
+            elif b < 0xD0:
+                out_len += int(lens[b - 0x80])
+                i += 1
+            elif b < 0xF0:
+                wid = n1 + (b - 0xD0) * 254 + (int(encoded[i + 1]) - 1)
+                out_len += int(lens[wid])
+                i += 2
+            else:
+                wid = n1 + n2 + (b - 0xF0) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
+                out_len += int(lens[wid])
+                i += 3
+
+        # Pass 2: exact copy
+        out = _np.empty(out_len, dtype=_np.uint8)
+        o = 0
+        i = 0
+        while i < n:
+            b = int(encoded[i])
+            if b < 0x80:
+                out[o] = b
+                o += 1
+                i += 1
+            elif b == 0xFF:
+                out[o] = encoded[i + 1]
+                o += 1
+                i += 2
+            elif b < 0xD0:
+                wid = b - 0x80
+                st = int(offs[wid])
+                ln = int(lens[wid])
+                for k in range(ln):
+                    out[o + k] = dict_bytes[st + k]
+                o += ln
+                i += 1
+            elif b < 0xF0:
+                wid = n1 + (b - 0xD0) * 254 + (int(encoded[i + 1]) - 1)
+                st = int(offs[wid])
+                ln = int(lens[wid])
+                for k in range(ln):
+                    out[o + k] = dict_bytes[st + k]
+                o += ln
+                i += 2
+            else:
+                wid = n1 + n2 + (b - 0xF0) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
+                st = int(offs[wid])
+                ln = int(lens[wid])
+                for k in range(ln):
+                    out[o + k] = dict_bytes[st + k]
+                o += ln
+                i += 3
+        return out
+
+    _HAS_NUMBA_V14 = True
+except ImportError:
+    _HAS_NUMBA_V14 = False
+
 
 def encode_mdl_dict_v14(
     data: bytes,
@@ -90,6 +289,56 @@ def encode_mdl_dict_v14(
     dict_2.sort()
     dict_3.sort()
 
+    all_words = dict_1 + dict_2 + dict_3
+    flags = 1 if space_absorbed else 0
+    joined_dict = b"\n".join(all_words)
+    dict_blob = struct.pack("<BIII", flags, len(dict_1), len(dict_2), len(dict_3)) + joined_dict
+
+    if _HAS_NUMBA_V14 and len(data) > 0 and len(all_words) > 0:
+        n_w = len(all_words)
+        offs = _np.empty(n_w, dtype=_np.int32)
+        lens = _np.empty(n_w, dtype=_np.int32)
+        code_bytes = _np.zeros((n_w, 3), dtype=_np.uint8)
+        code_lens = _np.empty(n_w, dtype=_np.uint8)
+        cur = 0
+        for wid, w in enumerate(all_words):
+            offs[wid] = cur
+            wl = len(w)
+            lens[wid] = wl
+            cur += wl + 1
+            if wid < len(dict_1):
+                code_bytes[wid, 0] = 0x80 + wid
+                code_lens[wid] = 1
+            elif wid < len(dict_1) + len(dict_2):
+                i2 = wid - len(dict_1)
+                code_bytes[wid, 0] = _P2_START + (i2 // 254)
+                code_bytes[wid, 1] = 1 + (i2 % 254)
+                code_lens[wid] = 2
+            else:
+                i3 = wid - len(dict_1) - len(dict_2)
+                code_bytes[wid, 0] = _P3_START + (i3 // (254 * 254))
+                rem = i3 % (254 * 254)
+                code_bytes[wid, 1] = 1 + (rem // 254)
+                code_bytes[wid, 2] = 1 + (rem % 254)
+                code_lens[wid] = 3
+
+        ht_bits = 17
+        while (1 << ht_bits) < n_w * 3:
+            ht_bits += 1
+        d_arr = _np.frombuffer(joined_dict, dtype=_np.uint8)
+        ht = _build_word_ht_jit(d_arr, offs, lens, ht_bits)
+        out = _encode_mdl_dict_jit(
+            _np.frombuffer(data, dtype=_np.uint8),
+            space_absorbed,
+            d_arr,
+            offs,
+            lens,
+            ht,
+            code_bytes,
+            code_lens,
+        ).tobytes()
+        return out, dict_blob
+
     tok_to_code: dict[bytes, bytes] = {}
     for idx, w in enumerate(dict_1):
         tok_to_code[w] = bytes([0x80 + idx])
@@ -104,13 +353,9 @@ def encode_mdl_dict_v14(
         s2 = 1 + (rem % 254)
         tok_to_code[w] = bytes([p, s1, s2])
 
-    # Fast single-pass replacement using regex.sub on escaped high-byte stream
-    # First escape any existing byte >= 0x80 with 0xFF + byte
-    # Fast path: only allocate if high bytes exist
     has_high = any(b >= 0x80 for b in data)
     if has_high:
         escaped = bytearray()
-        # Use fast regex for runs of high bytes instead of Python byte-by-byte loop
         pos = 0
         for m in re.finditer(rb"[\x80-\xff]+", data):
             ms, me = m.span()
@@ -126,34 +371,48 @@ def encode_mdl_dict_v14(
     else:
         src = data
 
-    # Single-pass C-level regex substitution for all matched words
     _get = tok_to_code.get
     out = regex.sub(lambda m: _get(m.group(0), m.group(0)), src)
-
-    flags = 1 if space_absorbed else 0
-    dict_blob = struct.pack("<BIII", flags, len(dict_1), len(dict_2), len(dict_3)) + b"\n".join(
-        dict_1 + dict_2 + dict_3
-    )
     return out, dict_blob
 
 
 def decode_mdl_dict_v14(encoded: bytes, dict_blob: bytes) -> bytes:
     """Exact bit-for-bit inverse of encode_mdl_dict_v14."""
     _flags, n1, n2, n3 = struct.unpack("<BIII", dict_blob[:13])
-    words = dict_blob[13:].split(b"\n") if (n1 + n2 + n3) > 0 else []
+    n_w = n1 + n2 + n3
+    raw_words = dict_blob[13:]
+
+    if _HAS_NUMBA_V14 and len(encoded) > 0 and n_w > 0:
+        words = raw_words.split(b"\n")
+        offs = _np.empty(n_w, dtype=_np.int32)
+        lens = _np.empty(n_w, dtype=_np.int32)
+        cur = 0
+        for wid, w in enumerate(words):
+            offs[wid] = cur
+            wl = len(w)
+            lens[wid] = wl
+            cur += wl + 1
+        return _decode_mdl_dict_jit(
+            _np.frombuffer(encoded, dtype=_np.uint8),
+            _np.frombuffer(raw_words, dtype=_np.uint8),
+            offs,
+            lens,
+            n1,
+            n2,
+        ).tobytes()
+
+    words = raw_words.split(b"\n") if n_w > 0 else []
     dict_1 = words[:n1]
     dict_2 = words[n1 : n1 + n2]
     dict_3 = words[n1 + n2 : n1 + n2 + n3]
 
-    # Build fast byte-sequence decoder using a single pass over non-ASCII tokens
     out = bytearray()
     n = len(encoded)
     pos = 0
-    # Regex finds every token starting with >= 0x80 (C-speed scan over ASCII!)
     for m in re.finditer(rb"[\x80-\xff]", encoded):
         idx_pos = m.start()
         if idx_pos < pos:
-            continue  # byte was consumed as part of a 2B/3B token or 0xFF escape
+            continue
         if idx_pos > pos:
             out.extend(encoded[pos:idx_pos])
         b = encoded[idx_pos]

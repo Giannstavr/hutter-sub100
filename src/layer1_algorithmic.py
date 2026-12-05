@@ -22,24 +22,113 @@ from pathlib import Path
 from .layer1_v5 import Layer1V5Config, decode_layer1_v5, encode_layer1_v5
 
 # ---------------------------------------------------------------------------
-# P3: Context-Predictive Case Folding (0-byte dictionary, 100% bit-exact)
+# P3: Context-Predictive Case Folding (0-byte dictionary, 100% bit-exact, Numba-JIT!)
 # ---------------------------------------------------------------------------
 CASE_TOGGLE = 0x7F  # DEL char (absent in UTF-8 Wikipedia XML; escaped if present)
 CASE_ESC = 0x1A
 
+try:
+    import numba as _nb
+    import numpy as _np
+
+    @_nb.njit(cache=True)
+    def _encode_predictive_case_jit(src: _np.ndarray) -> _np.ndarray:
+        n = len(src)
+        out = _np.empty(n * 2, dtype=_np.uint8)
+        o = 0
+        expect_upper = True
+        prev1 = 0
+        for i in range(n):
+            b = int(src[i])
+            if b == 0x7F or b == 0x1A:
+                out[o] = 0x1A
+                out[o + 1] = b
+                o += 2
+                expect_upper = False
+                prev1 = b
+                continue
+            is_upper = 65 <= b <= 90
+            is_lower = 97 <= b <= 122
+            if is_upper or is_lower:
+                if is_upper != expect_upper:
+                    out[o] = 0x7F
+                    o += 1
+                out[o] = (b + 32) if is_upper else b
+                o += 1
+                expect_upper = False
+            else:
+                out[o] = b
+                o += 1
+                if b == 0x00 or b == 0x0A or b == 0x0B:
+                    expect_upper = True
+                elif b == 0x20 and (prev1 == 46 or prev1 == 33 or prev1 == 63):
+                    expect_upper = True
+                elif b != 0x0E and b != 0x0F and b != 34 and b != 39 and b != 40:
+                    expect_upper = False
+            prev1 = b
+        return out[:o]
+
+    @_nb.njit(cache=True)
+    def _decode_predictive_case_jit(src: _np.ndarray) -> _np.ndarray:
+        n = len(src)
+        out = _np.empty(n, dtype=_np.uint8)
+        o = 0
+        expect_upper = True
+        toggle = False
+        prev1 = 0
+        i = 0
+        while i < n:
+            b = int(src[i])
+            i += 1
+            if b == 0x1A:
+                orig = int(src[i])
+                i += 1
+                out[o] = orig
+                o += 1
+                expect_upper = False
+                toggle = False
+                prev1 = orig
+                continue
+            if b == 0x7F:
+                toggle = True
+                continue
+            if 97 <= b <= 122:
+                want_upper = expect_upper ^ toggle
+                out[o] = (b - 32) if want_upper else b
+                o += 1
+                expect_upper = False
+                toggle = False
+            else:
+                out[o] = b
+                o += 1
+                toggle = False
+                if b == 0x00 or b == 0x0A or b == 0x0B:
+                    expect_upper = True
+                elif b == 0x20 and (prev1 == 46 or prev1 == 33 or prev1 == 63):
+                    expect_upper = True
+                elif b != 0x0E and b != 0x0F and b != 34 and b != 39 and b != 40:
+                    expect_upper = False
+            prev1 = b
+        return out[:o]
+
+    _HAS_NUMBA_P3 = True
+except ImportError:
+    _HAS_NUMBA_P3 = False
+
 
 def encode_predictive_case(data: bytes) -> bytes:
     """Fold ASCII A-Z -> a-z, emitting CASE_TOGGLE only when case disagrees with context."""
+    if _HAS_NUMBA_P3 and len(data) > 0:
+        return _encode_predictive_case_jit(_np.frombuffer(data, dtype=_np.uint8)).tobytes()
     out = bytearray()
     expect_upper = True
     prev1 = 0
-    prev2 = 0
     for b in data:
         if b == CASE_TOGGLE or b == CASE_ESC:
             out.append(CASE_ESC)
             out.append(b)
             expect_upper = False
-            prev2, prev1 = prev1, b
+            prev1 = b
             continue
 
         is_upper = 65 <= b <= 90
@@ -51,20 +140,19 @@ def encode_predictive_case(data: bytes) -> bytes:
             expect_upper = False
         else:
             out.append(b)
-            # Deterministic capitalization triggers:
-            # - newline (0x0A), V5 open-link (0x0B), start of body (0x00)
-            # - space (0x20) right after '.', '!', '?'
             if b in (0x00, 0x0A, 0x0B):
                 expect_upper = True
-            elif b == 0x20 and prev1 in (46, 33, 63):  # '. ', '! ', '? '
+            elif b == 0x20 and prev1 in (46, 33, 63):
                 expect_upper = True
-            elif b not in (0x0E, 0x0F, 34, 39, 40):  # quotes/bold/italic/paren preserve expectation
+            elif b not in (0x0E, 0x0F, 34, 39, 40):
                 expect_upper = False
-        prev2, prev1 = prev1, b
+        prev1 = b
     return bytes(out)
 
 
 def decode_predictive_case(data: bytes) -> bytes:
+    if _HAS_NUMBA_P3 and len(data) > 0:
+        return _decode_predictive_case_jit(_np.frombuffer(data, dtype=_np.uint8)).tobytes()
     out = bytearray()
     expect_upper = True
     toggle = False

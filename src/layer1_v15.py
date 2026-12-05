@@ -325,8 +325,8 @@ def isolate_multidigit_numbers(data: bytes) -> tuple[bytes, bytes]:
     If any byte in 0x00..0x1F is completely absent from `data`, uses that 1-byte sentinel
     with zero escaping! Otherwise escapes 0x00 -> 0x00 0x00 and encodes numbers as 0x00 0x01.
     """
-    present = set(data)
-    sentinel = next((b for b in range(0x20) if b not in present), None)
+    # C-speed memchr scan over 0x00..0x1F instead of Python set(data) over 20M+ bytes!
+    sentinel = next((b for b in range(0x20) if bytes([b]) not in data), None)
     nums: list[bytes] = []
 
     if sentinel is not None:
