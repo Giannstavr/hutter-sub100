@@ -101,7 +101,7 @@ def _parse_dec1(s: str) -> int:
     s2 = s.replace(",", "")
     if "." in s2:
         a, b = s2.split(".", 1)
-        if len(b) == 1:
+        if len(b) == 1 and not (len(a) > 1 and a[0] == "0"):
             return int(a) * 10 + int(b)
     raise ValueError(f"Not dec1: {s}")
 
@@ -119,7 +119,7 @@ def _parse_dec2(s: str) -> int:
     s2 = s.replace(",", "")
     if "." in s2:
         a, b = s2.split(".", 1)
-        if len(b) == 2:
+        if len(b) == 2 and not (len(a) > 1 and a[0] == "0"):
             return int(a) * 100 + int(b)
     raise ValueError(f"Not dec2: {s}")
 
@@ -247,10 +247,77 @@ RE_MAPIT = re.compile(
     r"\{\{(?P<tpl>Mapit-US-cityscale|Geolinks-US-cityscale)\|(?P<lat>-?\d+\.\d+)\|(?P<lon>-?\d+\.\d+)\}\}"
 )
 
-# 8. UT Austin public domain map boilerplate:
-RE_UTEX = re.compile(
-    r"Public domain map courtesy of \[http://www\.lib\.utexas\.edu/ The General Libraries, The University of Texas at Austin\]\."
+# 8. UT Austin public domain map boilerplate (2,616+ pages in enwik9):
+UTEX_LONG = (
+    "Public domain map courtesy of [http://www.lib.utexas.edu/ The General Libraries, "
+    "The University of Texas at Austin], modified to show counties. {{GFDL}} "
+    "See [[Wikipedia:U.S. county map]]s.\n\n"
+    "The image was modified from the public domain source by either [[User:Wapcaplet]] or [[User:Jdforrester]]."
 )
+UTEX_SHORT = (
+    "Public domain map courtesy of [http://www.lib.utexas.edu/ The General Libraries, "
+    "The University of Texas at Austin]."
+)
+RE_UTEX = re.compile(re.escape(UTEX_LONG) + r"|" + re.escape(UTEX_SHORT))
+
+# 9. {{yearbox|...}} deterministic calendar math (all 17 fields computed from year Y!):
+RE_YBOX = re.compile(
+    r"\{\{yearbox\|\n"
+    r" in\?= \|\n"
+    r" cp=(?P<cp>\d+(?:st|nd|rd|th) century)\|\n"
+    r" c=(?P<c>\d+(?:st|nd|rd|th) century) \|\n"
+    r" cf=(?P<cf>\d+(?:st|nd|rd|th) century) \|\n\n"
+    r" yp1=(?P<yp1>\d+) \|\n"
+    r" yp2=(?P<yp2>\d+) \|\n"
+    r" yp3=(?P<yp3>\d+) \|\n"
+    r" year=(?P<year>\d+) \|\n"
+    r" ya1=(?P<ya1>\d+) \|\n"
+    r" ya2=(?P<ya2>\d+) \|\n"
+    r" ya3=(?P<ya3>\d+) \|\n\n"
+    r" dp3=(?P<dp3>\d+)s \|\n"
+    r" dp2=(?P<dp2>\d+)s \|\n"
+    r" dp1=(?P<dp1>\d+)s \|\n"
+    r" d=(?P<d>\d+)s \|\n"
+    r" dn1=(?P<dn1>\d+)s \|\n"
+    r" dn2=(?P<dn2>\d+)s \|\n"
+    r" dn3=(?P<dn3>\d+)s \|\n"
+    r"\}\}"
+)
+
+
+def _ord_century(c: int) -> str:
+    if 11 <= (c % 100) <= 13:
+        suf = "th"
+    else:
+        suf = {1: "st", 2: "nd", 3: "rd"}.get(c % 10, "th")
+    return f"{c}{suf} century"
+
+
+def _build_yearbox(y: int) -> str:
+    c = (y - 1) // 100 + 1
+    dec = (y // 10) * 10
+    return (
+        "{{yearbox|\n"
+        " in?= |\n"
+        f" cp={_ord_century(c - 1)}|\n"
+        f" c={_ord_century(c)} |\n"
+        f" cf={_ord_century(c + 1)} |\n\n"
+        f" yp1={y - 3} |\n"
+        f" yp2={y - 2} |\n"
+        f" yp3={y - 1} |\n"
+        f" year={y} |\n"
+        f" ya1={y + 1} |\n"
+        f" ya2={y + 2} |\n"
+        f" ya3={y + 3} |\n\n"
+        f" dp3={dec - 30}s |\n"
+        f" dp2={dec - 20}s |\n"
+        f" dp1={dec - 10}s |\n"
+        f" d={dec}s |\n"
+        f" dn1={dec + 10}s |\n"
+        f" dn2={dec + 20}s |\n"
+        f" dn3={dec + 30}s |\n"
+        "}}"
+    )
 
 # 9. Rambot Lead sentence:
 #    '''Bart Township''' is a township located in [[Lancaster County, Pennsylvania]].  As of the [[2000]] census, the population of the township is 3,003.
@@ -354,12 +421,14 @@ class BrickB1BotExtractor:
             "b1_lead_flags": bytearray(),
             "b1_lead_str": bytearray(),
             "b1_lead_pop": bytearray(),
+            "b1_ybox_years": bytearray(),
+            "b1_utex_flags": bytearray(),
         }
 
         stats = {
             "lead": 0, "coord": 0, "geog_nw": 0, "geog_w": 0,
             "dem1": 0, "dem2": 0, "dem3": 0, "dem4": 0,
-            "mapit": 0, "mapit_dedup": 0, "utex": 0,
+            "mapit": 0, "mapit_dedup": 0, "utex": 0, "ybox": 0,
             "raw_matched_bytes": 0,
         }
 
@@ -401,6 +470,7 @@ class BrickB1BotExtractor:
                 or "Mapit-US-cityscale" in chunk
                 or "Geolinks-US-cityscale" in chunk
                 or "lib.utexas.edu" in chunk
+                or "{{yearbox|" in chunk
             )
             if not has_rambot:
                 out_parts.append(chunk)
@@ -439,6 +509,9 @@ class BrickB1BotExtractor:
             if "lib.utexas.edu" in chunk:
                 for m in RE_UTEX.finditer(chunk):
                     spans.append((m.start(), m.end(), TAG_UTEX, m))
+            if "{{yearbox|" in chunk:
+                for m in RE_YBOX.finditer(chunk):
+                    spans.append((m.start(), m.end(), TAG_YBOX, m))
 
             if not spans:
                 out_parts.append(chunk)
@@ -499,8 +572,15 @@ class BrickB1BotExtractor:
                         if was_dedup:
                             stats["mapit_dedup"] += 1
                 elif tag == TAG_UTEX:
+                    cols["b1_utex_flags"].append(1 if len(orig) > 150 else 0)
                     ok = True
                     stats["utex"] += 1
+                elif tag == TAG_YBOX:
+                    y = int(m.group("year"))
+                    if y >= 100 and _build_yearbox(y) == orig:
+                        _enc_uvarint(cols["b1_ybox_years"], y)
+                        ok = True
+                        stats["ybox"] += 1
 
                 if ok:
                     out_parts.append(chunk[cur:s_start])
@@ -976,9 +1056,12 @@ class BrickB1BotExtractor:
                 elif tag == TAG_MAPIT:
                     out_parts.append(self._dec_mapit(get, pos, last_lat, last_lon))
                 elif tag == TAG_UTEX:
-                    out_parts.append(
-                        "Public domain map courtesy of [http://www.lib.utexas.edu/ The General Libraries, The University of Texas at Austin]."
-                    )
+                    uf = get("b1_utex_flags")[pos["b1_utex_flags"]]
+                    pos["b1_utex_flags"] += 1
+                    out_parts.append(UTEX_LONG if uf else UTEX_SHORT)
+                elif tag == TAG_YBOX:
+                    y, pos["b1_ybox_years"] = _dec_uvarint(get("b1_ybox_years"), pos["b1_ybox_years"])
+                    out_parts.append(_build_yearbox(y))
                 else:
                     raise ValueError(f"Unknown B1+ tag: {tag}")
 
