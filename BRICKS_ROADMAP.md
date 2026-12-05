@@ -1,0 +1,47 @@
+# `hutter-sub100` — Custom Path A: 15-Brick Master Tracker
+
+**Goal:** Build our own clean, fast, custom Hutter Prize compressor (`V15` Byte Mode + Looped Hybrid Transformer + Classical Bit-Mixer + `BITLSTM`) brick by brick, porting every high-ROI compression advantage from `cmix-neif 2.0` and `Ex-Girlfriend 2.0` without legacy bloat, to beat **`92.45 MB`** (`cmix-neif 2.0` `93.39 MB` - 1%) inside **1 CPU core, ≤ 10 GiB RAM, ≤ 50h**.
+
+**Current Verified Baseline (`25 MB enwik8`, `10.27 MB V15`, `12` ep, `W=1024`, `1.54M` looped):**
+- `Real C++ PPMd O12` alone: `3.7369 bpb_stream` (`1.7460 bpb` total)
+- `V15 + Imp #1–3 + 1.54M RoPE 3×3`: **`2.8423 bpb_stream`** (`-23.94%` vs PPMd, est. `~125–135 MB` on `1 GB enwik9`, `~6–8h` 1-core AVX2)
+
+---
+
+## The 15 Bricks Checklist
+
+### Layer 1: Pre-LLM & Stream Structure
+- [ ] **B1 — Census Template Transform** (`enwik9` only: 36,148 US Census pages → template variants + online ridge-regression number block; `-47 MB` stream, `-4.4h` CPU, `-1.0 to -2.0 MB`)
+- [ ] **B2 — Dictionary & Contributors Coded as Articles 1–2** (+ PPMd pre-warming on dict codes/stems; `-0.3 to -0.6 MB`)
+- [ ] **B3 — Zero-Cost Fed Context Prompts** (uncoded unit conversions `km²→sq mi`, birth/death→age, infobox pairs, link context, redirect synonyms, `#rd`/author/date; `-1.0 to -2.0 MB`, `0 B` archive)
+- [ ] **B4 — `Ex-GF 1.0` Metadata Predictors + Grammar Automaton** (`rev_id(page_id)` < 17M, local-slope timestamp forecast, deterministic structural bit skipping; `-0.3 to -0.5 MB`)
+
+### Layer 2: Transformer Architecture, Inputs & Weight Compression *(Active Now!)*
+- [ ] **B5 — Attention Residuals (`AttnRes`)** (learned softmax depth mixture over earlier sublayer outputs instead of plain residual sum; `-1.0 to -2.0 MB`, ~0 params)
+- [ ] **B6 — Value Embeddings + Shared KV (MQA)** (token value embedding mixed into attention values + 1 shared KV head across all Q heads; `-0.8 to -1.5 MB` + faster CPU)
+- [ ] **B7 — Rich Per-Byte Inputs to Transformer** (full 256-way PPMd distribution projection + longest-match byte & match-length channel; `-1.5 to -2.5 MB`)
+- [ ] **B8 — Hybrid Linear Attention (`KDA` / Gated DeltaNet) + Sliding Window (`2:1` / `3:1`)** (`O(1)` per byte linear-attention layers + RoPE MQA window layers; `-2.0 to -3.5 MB` + `2×` faster CPU)
+- [ ] **B9 — Real Mixed-Bit RD-QAT (`2/3/4-bit`) + Entropy-Coded Weight Measurement** (proximal RD-QAT cool-down + real Shannon/range-coded `2×` weight size; `-1.5 to -2.5 MB`)
+
+### Layer 3: Online Retrieval & Adaptation (`0 B` Stored Weights)
+- [ ] **B10 — Production `SEMCACHE` + RetoMaton Pointer-Following + End-Stage AdaGrad** (4-bit LSH/SimHash ring buffer, byte-by-byte continuation following up to 24B, AdaGrad logistic end-stage; `-2.5 to -4.0 MB`)
+- [ ] **B11 — Online Fast-Weight Head on MLP Blocks** (`Ex-GF 1.0/2.0`: online fast weights on last MLP blocks fed as separate expert to bit-mixer; `-0.8 to -1.5 MB`)
+
+### Layer 4: Classical Context Bank, Mixer & `BITLSTM`
+- [ ] **B12 — Deep Classical Context Bank** (Order-25 sparse-paged PPMd, `fxcm` text model, 10 sparse word-order + 5 word-match + 5 byte-match + bracket + grammar-match + word-label + double-indirect; `-6.0 to -10.0 MB`)
+- [ ] **B13 — 2-Stage Neural Bit-Mixer (`20` L0 → L1 Final)** (end-to-end gradient, adaptive depth skipping, Bayesian 4-expert fixed-share, transformer confidence/path-state rows; `-2.0 to -4.0 MB`)
+- [ ] **B14 — Rich-Input Continuous-State `BITLSTM` (32–48 cells)** (21 stage-1 mixer cols + 32-dim projected LM hidden state + 4 SEMCACHE + 12 LM features + never reset state every 1,024 bits; `-1.0 to -2.0 MB`)
+
+### Layer 5: Executable Packaging
+- [ ] **B15 — Custom 2-Stage x86-64 Self-Extracting Packer** (Crinkler/oneKpaq + PAQ x86-64 instruction-length decoder; `~395 KB` total stub; `-0.25 MB`)
+
+---
+
+## Verified Milestone Log
+
+| Date | Milestone | `25 MB` `bpb_stream` | vs. `PPMd O12` | Params (`2×` wt) | Est. `1 GB enwik9` `S` |
+|---|---|---:|---:|---:|---:|
+| 2026-12-03 | `V15` + Real C++ `PPMd O12` alone | `3.7369` | `0.00%` | `0` (`0 MB`) | `~160–172 MB` |
+| 2026-12-03 | `+ Imp #1–3` (`0.49M` `2×2` RoPE) | `3.0517` | `-18.34%` | `0.49M` (`0.32 MB`) | `~131–140 MB` |
+| 2026-12-04 | `+ Imp #4` (`1.54M` `3×3` RoPE) | `2.8423` | `-23.94%` | `1.54M` (`0.96 MB`) | `~125–135 MB` |
+| *Next* | **`+ Bricks B5–B9`** (`AttnRes` + `VE/MQA` + `Full PPMd/Match` + `Hybrid KDA` + `RD-QAT`) | *running...* | — | `~1.5–1.8M` | *measuring...* |

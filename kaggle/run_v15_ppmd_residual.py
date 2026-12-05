@@ -106,12 +106,21 @@ void extract_ppmd_exact256(
     int mem_mb,
     uint8_t* out_logp_u8,
     float* out_feats,
+    uint8_t* out_match_byte,
+    uint8_t* out_match_len,
     double* out_stats
 ) {
     PPMD::mmap_to_disk = false;
     unsigned int byte_ctx = 0;
     std::vector<bool> vocab(256, true);
     PPMD::PPMD ppmd(order, mem_mb, byte_ctx, vocab);
+
+    // B7: Dual-order Match Channel (orders 6 & 10) computed in the exact same pass!
+    const uint32_t M_MAT = (1u << 22) - 1;
+    std::vector<int32_t> mat6(M_MAT + 1, -1);
+    std::vector<int32_t> mat10(M_MAT + 1, -1);
+    int32_t cur_mptr = -1;
+    int cur_mlen = 0;
 
     double total_bits = 0.0;
     int64_t top1_hits = 0;
@@ -124,11 +133,26 @@ void extract_ppmd_exact256(
     float cur_p[256];
     for (int j = 0; j < 256; ++j) cur_p[j] = 1.0f / 256.0f;
 
+    auto hash_mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        return h;
+    };
+
     for (int64_t i = 0; i < n; ++i) {
         uint8_t b = data[i];
         float p_true = cur_p[b];
         if (p_true < 1e-7f) p_true = 1e-7f;
         total_bits += -std::log((double)p_true) * inv_ln2;
+
+        // Export B7 Match Channel strictly causally (predicting byte i from bytes < i)
+        if (cur_mlen >= 4 && cur_mptr >= 0 && cur_mptr < i) {
+            out_match_byte[i] = data[cur_mptr];
+            int lbin = (cur_mlen < 15) ? cur_mlen : 15;
+            out_match_len[i] = (uint8_t)lbin;
+        } else {
+            out_match_byte[i] = 0;
+            out_match_len[i] = 0;
+        }
 
         float top1_p = -1.0f, top2_p = -1.0f;
         int top1_s = 0, higher = 0;
@@ -167,6 +191,41 @@ void extract_ppmd_exact256(
         if (!is_hit || spec_streak >= 8) {
             spec_calls++;
             spec_streak = 0;
+        }
+
+        // Update Match Channel state with true byte b
+        if (cur_mptr >= 0 && cur_mptr < i && data[cur_mptr] == b) {
+            cur_mptr++;
+            cur_mlen++;
+        } else {
+            cur_mptr = -1;
+            cur_mlen = 0;
+        }
+        if (i >= 10) {
+            uint64_t h10 = 0xCBF29CE484222325ULL;
+            for (int d = 1; d <= 10; ++d) h10 = hash_mix(h10, data[i - d]);
+            uint32_t m10i = (uint32_t)(h10 & M_MAT);
+            int32_t prev10 = mat10[m10i];
+            if (cur_mlen == 0 && prev10 >= 10 &&
+                data[prev10 - 1] == data[i - 1] && data[prev10 - 2] == data[i - 2] &&
+                data[prev10 - 3] == data[i - 3] && data[prev10 - 4] == data[i - 4] &&
+                data[prev10] == b) {
+                cur_mptr = prev10 + 1; cur_mlen = 6;
+            }
+            mat10[m10i] = (int32_t)i;
+        }
+        if (i >= 6) {
+            uint64_t h6 = 0xCBF29CE484222325ULL;
+            for (int d = 1; d <= 6; ++d) h6 = hash_mix(h6, data[i - d]);
+            uint32_t m6i = (uint32_t)(h6 & M_MAT);
+            int32_t prev6 = mat6[m6i];
+            if (cur_mlen == 0 && prev6 >= 6 &&
+                data[prev6 - 1] == data[i - 1] && data[prev6 - 2] == data[i - 2] &&
+                data[prev6 - 3] == data[i - 3] && data[prev6 - 4] == data[i - 4] &&
+                data[prev6] == b) {
+                cur_mptr = prev6 + 1; cur_mlen = 5;
+            }
+            mat6[m6i] = (int32_t)i;
         }
 
         byte_ctx = (unsigned int)b;
@@ -556,20 +615,26 @@ def run_cpp_ppmd_exact256(so_path: Path, bodies: np.ndarray, order: int = 12, me
     lib = ctypes.CDLL(str(so_path))
     lib.extract_ppmd_exact256.argtypes = [
         ctypes.POINTER(ctypes.c_uint8), ctypes.c_int64, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_double),
     ]
     n = len(bodies)
     bodies_c = np.ascontiguousarray(bodies, dtype=np.uint8)
     out_logp_u8 = np.empty((n, 256), dtype=np.uint8)
     out_feats = np.empty((n, 3), dtype=np.float32)
+    out_match_byte = np.empty((n,), dtype=np.uint8)
+    out_match_len = np.empty((n,), dtype=np.uint8)
     out_stats = np.zeros(4, dtype=np.float64)
     lib.extract_ppmd_exact256(
         bodies_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), n, order, mem_mb,
         out_logp_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         out_feats.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        out_match_byte.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        out_match_len.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         out_stats.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
-    return out_logp_u8, out_feats, out_stats
+    return out_logp_u8, out_feats, out_match_byte, out_match_len, out_stats
 
 
 def run_cpp_bit_mixer(mix_so: Path, bodies: np.ndarray, lm_probs_u16: np.ndarray, ppmd_logp_u8: np.ndarray, trace_n_bytes: int = 600_000):
@@ -733,7 +798,9 @@ def train_and_eval_bitlstm(bit_feats: np.ndarray, bit_targets: np.ndarray, devic
     return base_bce, (tot_nats / n_bits) / math.log(2.0) * 8.0, n_params
 
 
-def eval_probe_bpb(model, bodies, logp_u8, prior_feats, probe_starts, seq_len, device, use_fp16) -> float:
+def eval_probe_bpb(
+    model, bodies, logp_u8, prior_feats, match_bytes, match_lens, probe_starts, seq_len, device, use_fp16
+) -> float:
     """Fast deterministic fixed-probe evaluation (~0.4s) for best-checkpoint selection."""
     model.eval()
     inv_q = -16.0 / 255.0
@@ -747,8 +814,10 @@ def eval_probe_bpb(model, bodies, logp_u8, prior_feats, probe_starts, seq_len, d
             y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
             lp = torch.from_numpy(logp_u8[offs + 1]).to(device, non_blocking=True).float().mul_(inv_q)
             pf = torch.from_numpy(prior_feats[offs + 1]).to(device, non_blocking=True)
+            mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device, non_blocking=True)
+            ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, _ = model.forward_with_hidden(x, lp, pf)
+                logits, _ = model.forward_with_hidden(x, lp, pf, mb, ml)
                 loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="sum")
             tot_nats += float(loss.item())
             tot_toks += y.numel()
@@ -829,22 +898,24 @@ def run_benchmark(
     order: int = 12,
     seq_len: int = 1024,
     batch_size: int = 32,
-    d_model: int = 128,
-    n_heads: int = 4,
-    d_mlp: int = 384,
-    n_unique: int = 2,
-    n_loops: int = 2,
-    lr: float = 3.0e-3,
-    save_ckpt: str = "",
+    d_model: int = 192,
+    n_heads: int = 6,
+    d_mlp: int = 576,
+    n_unique: int = 3,
+    n_loops: int = 3,
+    lr: float = 2.0e-3,
+    lambda_rd: float = 0.0025,
+    qat_frac: float = 0.25,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
+    from src.hybrid_lm_b5_b9 import HybridLoopedResidualByteLM, measure_exact_weight_size
     from src.layer1_v15 import Layer1V15Config, decode_layer1_v15, encode_layer1_v15
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"=== Imp #4 Scaling ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
-        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L) ===",
+        f"=== Bricks B5–B9 Hybrid Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
+        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, RD-QAT={qat_frac*100:.0f}%) ===",
         flush=True,
     )
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
@@ -867,30 +938,32 @@ def run_benchmark(
     # Improvement #3: Per-stream LZMA-6 vs Real C++ PPMd O12 side-stream audit!
     side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=order)
 
-    # 10x Faster Exact 256-way C++ PPMd O12 on bodies
+    # Exact 256-way C++ PPMd O12 + B7 Match-Channel on bodies
     t1 = time.time()
-    logp_u8, prior_feats, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=256)
+    logp_u8, prior_feats, match_bytes, match_lens, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=256)
     dt_ppmd = time.time() - t1
     full_ppmd_bpb = float(stats[0] / n_tot)
     ppmd_total_lz = int(stats[0] / 8.0) + side_lzma
     ppmd_total_best = int(stats[0] / 8.0) + side_best
+    m_rate = float(np.mean(match_lens > 0))
     print(
-        f"[2/5] Fast Exact 256-way C++ PPMd O{order}: {n_tot/dt_ppmd/1e6:.2f} MB/s ({dt_ppmd:.1f}s) | "
-        f"Full={full_ppmd_bpb:.4f} bpb_stream | Top-1={stats[1]*100:.2f}% | B=8 Accept={stats[3]:.2f} B/c\n"
+        f"[2/5] Fast Exact 256-way C++ PPMd O{order} + B7 Match-Channel: {n_tot/dt_ppmd/1e6:.2f} MB/s ({dt_ppmd:.1f}s) | "
+        f"Full={full_ppmd_bpb:.4f} bpb_stream | Top-1={stats[1]*100:.2f}% | B=8={stats[3]:.2f} B/c | Match={m_rate*100:.1f}%\n"
         f"      PPMd Total S: w/ LZMA side={ppmd_total_lz:,} B -> w/ Imp#3 side={ppmd_total_best:,} B ({ppmd_total_best*8/len(raw):.4f} bpb)\n",
         flush=True,
     )
 
-    # Train RoPE Looped Residual LM with GPU uint8 dequant + fp16 Tensor Cores + Best-Checkpoint!
+    # Train Bricks B5-B9 Hybrid Looped Residual LM (2-Phase: FP16 -> Proximal RD-QAT cool-down!)
     steps = max(200, int(round(epochs * n_tot / (batch_size * seq_len))))
+    qat_start = int(steps * (1.0 - qat_frac))
     torch.manual_seed(42)
     rng = np.random.default_rng(42)
-    model = RoPELoopedResidualByteLM(
+    model = HybridLoopedResidualByteLM(
         d_model=d_model, n_heads=n_heads, d_mlp=d_mlp,
         n_unique_layers=n_unique, n_loops=n_loops, max_seq_len=seq_len,
+        use_hybrid_kda=True,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    w_2x_bytes = int((n_params * 2.5 / 8.0) * 2.0)
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
@@ -898,34 +971,40 @@ def run_benchmark(
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
     inv_q = -16.0 / 255.0
 
-    # Fixed 128-window probe evenly spaced across the 25 MB stream for noise-free best-checkpoint tracking!
     probe_starts = np.linspace(0, n_tot - seq_len - 2, 128, dtype=np.int64)
     best_probe_bpb = 1e9
     best_state = None
     best_step = 0
     ema_bpb = full_ppmd_bpb
-    check_every = max(100, steps // 6)
+    check_every = max(100, steps // 8)
 
     print(
-        f"[3/5] Training Looped LM ({n_params/1e6:.2f}M params, 2x RD-QAT={w_2x_bytes/1024:.0f} KB, "
-        f"{epochs} ep = {steps:,} steps, B={batch_size}x{seq_len}, lr={lr})...",
+        f"[3/5] Training B5-B9 Hybrid LM ({n_params/1e6:.3f}M params | 2:1 KDA+MQA | AttnRes | VE | Full PPMd+Match)\n"
+        f"      Schedule: {epochs} ep = {steps:,} steps (FP16: 1..{qat_start}, B9 RD-QAT: {qat_start+1}..{steps}, lambda_rd={lambda_rd})",
         flush=True,
     )
     t_tr = time.time()
     model.train()
     for step in range(1, steps + 1):
+        if step == qat_start + 1 and qat_frac > 0:
+            model.set_qat(True)
+            best_probe_bpb = 1e9  # Reset best tracker for QAT phase so we keep best quantized ckpt!
+            print(f"  >>> [B9] Activated INT4 (-7..7) Proximal RD-QAT cool-down at step {step}!", flush=True)
+
         idx = rng.integers(0, n_tot - seq_len - 2, size=batch_size)
         offs = idx[:, None] + np.arange(seq_len)[None, :]
         x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
         y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
-        # 4x faster PCIe transfer: send raw uint8 and dequantize on GPU!
         lp = torch.from_numpy(logp_u8[offs + 1]).to(device, non_blocking=True).float().mul_(inv_q)
         pf = torch.from_numpy(prior_feats[offs + 1]).to(device, non_blocking=True)
+        mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device, non_blocking=True)
+        ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device, non_blocking=True)
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-            logits, _ = model.forward_with_hidden(x, lp, pf)
-            loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+            logits, _ = model.forward_with_hidden(x, lp, pf, mb, ml)
+            ce_loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+            loss = ce_loss + (lambda_rd * model.rd_entropy_loss() if (step > qat_start and lambda_rd > 0) else 0.0)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -933,11 +1012,15 @@ def run_benchmark(
         scaler.update()
         sched.step()
 
-        cur_bpb = loss.item() / math.log(2.0)
+        cur_bpb = ce_loss.item() / math.log(2.0)
         ema_bpb = 0.98 * ema_bpb + 0.02 * cur_bpb
 
-        if step % check_every == 0 or step == steps:
-            p_bpb = eval_probe_bpb(model, bodies, logp_u8, prior_feats, probe_starts, seq_len, device, use_fp16)
+        if step % check_every == 0 or step == qat_start or step == steps:
+            p_bpb = eval_probe_bpb(
+                model, bodies, logp_u8, prior_feats, match_bytes, match_lens,
+                probe_starts, seq_len, device, use_fp16,
+            )
+            phase_tag = "QAT" if step > qat_start else "FP16"
             tag = ""
             if p_bpb < best_probe_bpb:
                 best_probe_bpb = p_bpb
@@ -945,42 +1028,26 @@ def run_benchmark(
                 best_state = copy.deepcopy(model.state_dict())
                 tag = " *BEST*"
             print(
-                f"  step {step:4d}/{steps} | ema={ema_bpb:.4f} | fixed_probe={p_bpb:.4f} bpb_stream [{time.time()-t_tr:.1f}s]{tag}",
+                f"  step {step:4d}/{steps} [{phase_tag:4s}] | ema={ema_bpb:.4f} | fixed_probe={p_bpb:.4f} bpb_stream [{time.time()-t_tr:.1f}s]{tag}",
                 flush=True,
             )
 
-    # Restore exact best checkpoint!
     if best_state is not None:
         model.load_state_dict(best_state)
-        print(f"  -> Restored BEST checkpoint from step {best_step} (probe={best_probe_bpb:.4f} bpb_stream)\n", flush=True)
+        if qat_frac > 0:
+            model.set_qat(True)
+        print(f"  -> Restored BEST checkpoint from step {best_step} (probe={best_probe_bpb:.4f} bpb_stream)", flush=True)
 
-    if save_ckpt:
-        ckpt_path = Path(save_ckpt)
-        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-        # Save compact fp16 state_dict + exact architecture config for reuse
-        sd_fp16 = {k: v.detach().cpu().half() for k, v in model.state_dict().items()}
-        torch.save(
-            {
-                "config": {
-                    "d_model": d_model,
-                    "n_heads": n_heads,
-                    "d_mlp": d_mlp,
-                    "n_unique": n_unique,
-                    "n_loops": n_loops,
-                    "max_seq_len": seq_len,
-                    "n_params": n_params,
-                    "n_mb": n_mb,
-                    "epochs": epochs,
-                    "best_step": best_step,
-                    "best_probe_bpb": best_probe_bpb,
-                },
-                "state_dict_fp16": sd_fp16,
-            },
-            ckpt_path,
-        )
-        print(f"  -> Saved reusable model checkpoint to {ckpt_path} ({ckpt_path.stat().st_size/1e6:.2f} MB)\n", flush=True)
+    # B9: Measure EXACT real compressed weight size!
+    w_rep = measure_exact_weight_size(model)
+    w_2x_bytes = w_rep.exact_2x_shannon_bytes
+    print(
+        f"  -> [B9 Exact Weights] {w_rep.shannon_bpb_per_qparam:.3f} b/p | zero={w_rep.zero_frac*100:.1f}% | "
+        f"2x Shannon={w_rep.exact_2x_shannon_bytes/1024:.1f} KB | 2x LZMA-9={w_rep.exact_2x_lzma_bytes/1024:.1f} KB\n",
+        flush=True,
+    )
 
-    # Full-stream causal inference -> CPU fp16 buffers
+    # Full-stream causal inference (with quantized INT4 weights active!) -> CPU fp16 buffers
     model.eval()
     starts = np.arange(0, n_tot - seq_len - 1, seq_len)
     n_eval = len(starts) * seq_len
@@ -997,8 +1064,10 @@ def run_benchmark(
             x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device)
             lp = torch.from_numpy(logp_u8[offs + 1]).to(device).float().mul_(inv_q)
             pf = torch.from_numpy(prior_feats[offs + 1]).to(device)
+            mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device)
+            ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, h_norm = model.forward_with_hidden(x, lp, pf)
+                logits, h_norm = model.forward_with_hidden(x, lp, pf, mb, ml)
             sz = len(idx) * seq_len
             logits_cpu[cursor : cursor + sz] = logits.reshape(-1, 256).to("cpu", dtype=torch.float16)
             hidden_cpu[cursor : cursor + sz] = h_norm.reshape(-1, model.d_model).to("cpu", dtype=torch.float16)
@@ -1032,48 +1101,48 @@ def run_benchmark(
     final_bpb = sse_bpb + bl_delta_bpb
     bl_2x_bytes = bl_params * 4
 
-    print("\n" + "=" * 82, flush=True)
-    print(f"IMPROVEMENT #3 + SPEEDUPS SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB V15, 0.49M params)", flush=True)
-    print("=" * 82, flush=True)
+    print("\n" + "=" * 86, flush=True)
+    print(f"BRICKS B5–B9 SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB V15 | {n_params/1e6:.2f}M params, {w_rep.shannon_bpb_per_qparam:.2f} b/p)", flush=True)
+    print("=" * 86, flush=True)
     rows = [
-        ("Real C++ PPMd O12 + LZMA side (0 B wt)", full_ppmd_bpb, side_lzma, 0),
         ("Real C++ PPMd O12 + Imp #3 side (0 B wt)", full_ppmd_bpb, side_best, 0),
-        ("Imp #1 + C1 (0.49M Best-Ckpt + SEMCACHE)", sem_bpb, side_best, w_2x_bytes),
-        ("Imp #2A (+ 0-B Bit-Mixer + Match + SSE)", sse_bpb, side_best, w_2x_bytes),
-        (f"Imp #2B (+ 32-cell BITLSTM, +{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),
+        ("B5-B9 Hybrid + Gated SEMCACHE", sem_bpb, side_best, w_2x_bytes),
+        ("+ 0-B Bit-Mixer + Match + SSE", sse_bpb, side_best, w_2x_bytes),
+        (f"+ 32-cell BITLSTM (+{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),
     ]
     for name, bpb_s, sb, wt_b in rows:
         st_b = int(bpb_s * n_tot / 8.0)
         tot_b = st_b + sb + wt_b
         d_ppmd = (bpb_s - full_ppmd_bpb) / full_ppmd_bpb * 100.0
         print(
-            f"  {name:<46} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
+            f"  {name:<44} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
             flush=True,
         )
     print(
-        f"\n  Speeds: C++ PPMd={n_tot/dt_ppmd/1e6:.2f} MB/s ({dt_ppmd:.1f}s) | "
-        f"SEMCACHE={t_sem:.1f}s | C++ Bit-Mixer={n_eval/dt_mix/1e6:.2f} MB/s ({dt_mix:.1f}s, match={match_frac*100:.1f}%)",
+        f"\n  vs Prev 1.54M Baseline (2.8423 bpb_s): {final_bpb - 2.8423:+.4f} bpb_stream "
+        f"({(final_bpb - 2.8423)/2.8423*100:+.2f}%) | Exact 2x Weights={w_2x_bytes/1024:.1f} KB (LZMA={w_rep.exact_2x_lzma_bytes/1024:.1f} KB)",
         flush=True,
     )
 
     results = {
         "n_mb": n_mb,
         "epochs": epochs,
+        "params": n_params,
         "best_step": best_step,
         "best_probe_bpb": best_probe_bpb,
         "v15_bodies_bytes": n_tot,
         "side_lzma_bytes": side_lzma,
         "side_imp3_bytes": side_best,
-        "side_breakdown": side_breakdown,
         "ppmd_bpb_stream": full_ppmd_bpb,
-        "ppmd_mb_s": n_tot / dt_ppmd / 1e6,
         "semcache_bpb_stream": sem_bpb,
         "bit_mixer_bpb_stream": mix_bpb,
         "bit_sse_bpb_stream": sse_bpb,
         "bitlstm_delta_bpb": bl_delta_bpb,
         "final_bpb_stream": final_bpb,
-        "bit_mixer_mb_s": n_eval / dt_mix / 1e6,
-        "lm_w_2x_bytes": w_2x_bytes,
+        "w_shannon_bpb_per_param": w_rep.shannon_bpb_per_qparam,
+        "w_zero_frac": w_rep.zero_frac,
+        "lm_w_2x_shannon_bytes": w_rep.exact_2x_shannon_bytes,
+        "lm_w_2x_lzma_bytes": w_rep.exact_2x_lzma_bytes,
         "bitlstm_w_2x_bytes": bl_2x_bytes,
     }
     out_json = work_dir / "v15_ppmd_residual_results.json"
@@ -1089,20 +1158,21 @@ def main() -> None:
     ap.add_argument("--order", type=int, default=12)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--d-model", type=int, default=128)
-    ap.add_argument("--n-heads", type=int, default=4)
-    ap.add_argument("--d-mlp", type=int, default=384)
-    ap.add_argument("--n-unique", type=int, default=2)
-    ap.add_argument("--n-loops", type=int, default=2)
-    ap.add_argument("--lr", type=float, default=3.0e-3)
-    ap.add_argument("--save-ckpt", type=str, default="", help="Optional path to save best fp16 checkpoint")
+    ap.add_argument("--d-model", type=int, default=192)
+    ap.add_argument("--n-heads", type=int, default=6)
+    ap.add_argument("--d-mlp", type=int, default=576)
+    ap.add_argument("--n-unique", type=int, default=3)
+    ap.add_argument("--n-loops", type=int, default=3)
+    ap.add_argument("--lr", type=float, default=2.0e-3)
+    ap.add_argument("--lambda-rd", type=float, default=0.0025)
+    ap.add_argument("--qat-frac", type=float, default=0.25)
     args = ap.parse_args()
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
         seq_len=args.seq_len, batch_size=args.batch_size,
         d_model=args.d_model, n_heads=args.n_heads, d_mlp=args.d_mlp,
         n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
-        save_ckpt=args.save_ckpt,
+        lambda_rd=args.lambda_rd, qat_frac=args.qat_frac,
     )
 
 
