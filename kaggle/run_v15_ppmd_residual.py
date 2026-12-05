@@ -906,16 +906,25 @@ def run_benchmark(
     lr: float = 2.0e-3,
     lambda_rd: float = 0.0025,
     qat_frac: float = 0.25,
+    adaptive_tau: float = 7.5,
+    layer4_table_bits: int = 22,
+    layer1: str = "v16",
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
     from src.hybrid_lm_b5_b9 import HybridLoopedResidualByteLM, measure_exact_weight_size
     from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
+    from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
+    from src.layer4_b12_b14 import (
+        compile_layer4_cpp,
+        run_layer4_b12_b13,
+        train_and_eval_continuous_bitlstm,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"=== V16 + Bricks B5/B6(GQA-2)/B7/B9 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
-        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, RD-QAT={qat_frac*100:.0f}%) ===",
+        f"=== {layer1.upper()} + Bricks B5/B6(GQA-2)/B7/B9 + B12/B13/B14 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
+        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, RD-QAT={qat_frac*100:.0f}%, tau={adaptive_tau}) ===",
         flush=True,
     )
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
@@ -923,17 +932,23 @@ def run_benchmark(
     work_dir = Path("/tmp/v15_ppmd_work")
     work_dir.mkdir(parents=True, exist_ok=True)
     ppmd_so, mix_so = compile_shared_libs(work_dir, repo_root)
+    l4_so = compile_layer4_cpp(work_dir, repo_root)
 
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
     t0 = time.time()
-    cfg = Layer1V16Config()
-    streams = encode_layer1_v16(raw, cfg, verbose=False)
-    assert decode_layer1_v16(streams, cfg) == raw, "V16 bit-exact check FAILED!"
+    if layer1.lower() == "v17":
+        cfg17 = Layer1V17Config()
+        streams = encode_layer1_v17(raw, cfg17, verbose=False)
+        assert decode_layer1_v17(streams, cfg17) == raw, "V17 bit-exact check FAILED!"
+    else:
+        cfg = Layer1V16Config()
+        streams = encode_layer1_v16(raw, cfg, verbose=False)
+        assert decode_layer1_v16(streams, cfg) == raw, "V16 bit-exact check FAILED!"
     bodies = np.frombuffer(streams["bodies"], dtype=np.uint8)
     ratio = len(bodies) / len(raw)
     n_tot = len(bodies)
-    print(f"[1/5] Fast V16 Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
+    print(f"[1/5] Fast {layer1.upper()} Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
 
     # Improvement #3: Per-stream LZMA-6 vs Real C++ PPMd O12 side-stream audit!
     side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=order)
@@ -1086,42 +1101,75 @@ def run_benchmark(
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    print(f"[4/5] Running 0-B Gated SEMCACHE + 4x Faster C++ Bit-Mixer & SSE...", flush=True)
+    print(f"[4/5] Running 0-B Gated SEMCACHE + Legacy Mixer A/B + Bricks B12/B13 AVX2 Engine...", flush=True)
     sem_bpb, lm_probs_u16, t_sem = run_gated_semcache_and_export_u16(
         logits_cpu, hidden_cpu, targets_cpu, device=device, cache_size=32768
     )
     del logits_cpu, hidden_cpu, targets_cpu
 
+    # Legacy 8-input mixer baseline (for strict apples-to-apples A/B!)
     t_mix = time.time()
-    mix_res, bit_feats, bit_targets = run_cpp_bit_mixer(
-        mix_so, eval_bodies, lm_probs_u16, eval_ppmd_u8, trace_n_bytes=600_000
+    mix_res, _, _ = run_cpp_bit_mixer(
+        mix_so, eval_bodies, lm_probs_u16, eval_ppmd_u8, trace_n_bytes=0
     )
     dt_mix = time.time() - t_mix
-    mix_bpb = float(mix_res[1] / n_eval)
-    sse_bpb = float(mix_res[2] / n_eval)
-    match_frac = float(mix_res[3])
+    legacy_sse_bpb = float(mix_res[2] / n_eval)
 
-    print(f"[5/5] Training Tiny 32-cell Frozen BITLSTM on 4.8M-bit trace...", flush=True)
-    trace_sse_bpb, trace_bl_bpb, bl_params = train_and_eval_bitlstm(bit_feats, bit_targets, device=device, steps=600)
-    bl_delta_bpb = trace_bl_bpb - trace_sse_bpb
-    final_bpb = sse_bpb + bl_delta_bpb
-    bl_2x_bytes = bl_params * 4
+    # NEW Bricks B12 + B13: 32-lane AVX2 Nibble-Coalesced Context Bank + 16 L0 + L1 E2E + Bayes4 + Dual SSE + Adaptive Depth!
+    l4_res = run_layer4_b12_b13(
+        eval_bodies,
+        lm_probs_u16=lm_probs_u16,
+        ppmd_logp_u8=eval_ppmd_u8,
+        adaptive_tau=adaptive_tau,
+        table_bits=layer4_table_bits,
+        trace_n_bytes=min(n_eval, 1_000_000),
+        work_dir=work_dir,
+        repo_root=repo_root,
+    )
+    print(
+        f"  -> Legacy 8-in Mixer+SSE : {legacy_sse_bpb:.4f} bpb_s ({n_eval/dt_mix/1e3:.1f} KB/s, {dt_mix:.1f}s)\n"
+        f"  -> [B12+B13 {l4_res.backend}] {n_eval/l4_res.elapsed_sec/1e3:.1f} KB/s ({l4_res.elapsed_sec:.1f}s) | "
+        f"L0={l4_res.l0_bpb:.4f} -> L1+Bay={l4_res.l1_bay_bpb:.4f} -> SSE1={l4_res.sse1_bpb:.4f} -> "
+        f"SSE2={l4_res.sse2_bpb:.4f} bpb_s (vs Legacy: {l4_res.sse2_bpb - legacy_sse_bpb:+.4f}!)\n"
+        f"     Match={l4_res.match_hit_rate*100:.1f}% | Grammar={l4_res.grammar_active_rate*100:.2f}% | "
+        f"AdaptiveSkip(tau={adaptive_tau})={l4_res.skip_rate*100:.1f}%",
+        flush=True,
+    )
 
-    print("\n" + "=" * 86, flush=True)
-    print(f"BRICKS B5–B9 SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB V15 | {n_params/1e6:.2f}M params, {w_rep.shannon_bpb_per_qparam:.2f} b/p)", flush=True)
-    print("=" * 86, flush=True)
+    print(f"[5/5] Training Brick B14 Continuous-State Rich BITLSTM-48 on {len(l4_res.bit_targets)/1e6:.1f}M bits (NEVER reset!)...", flush=True)
+    b14 = train_and_eval_continuous_bitlstm(
+        l4_res.bit_feats, l4_res.bit_targets, l4_res.bit_skipped,
+        device=device, hidden_dim=48, resid_col=19,
+        n_streams=32, tbptt_len=512, epochs=4, cpp_so=l4_so,
+    )
+    bl_delta_bpb = b14["bitlstm_delta_bpb"]
+    final_bpb = l4_res.sse2_bpb + bl_delta_bpb
+    bl_2x_bytes = b14["wt_lzma_bytes"] * 2
+    if b14["bitlstm_cpp_int8_bpb"] is not None:
+        bl_speed = (len(l4_res.bit_targets) / 8.0) / max(b14["cpp_avx2_sec"], 1e-6) / 1e3
+        print(
+            f"  -> [B14 Continuous BITLSTM-48] params={b14['n_params']:,} (2x LZMA9={bl_2x_bytes/1024:.1f} KB) | "
+            f"FP32 delta={bl_delta_bpb:+.4f} bpb | C++ AVX2 INT8={b14['bitlstm_cpp_int8_bpb']:.4f} "
+            f"(d={b14['bitlstm_cpp_int8_bpb']-b14['base_bpb']:+.4f}, 1-core={bl_speed:.1f} KB/s)",
+            flush=True,
+        )
+
+    print("\n" + "=" * 92, flush=True)
+    print(f"BRICKS B5-B9 + B12-B14 SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB {layer1.upper()} | {n_params/1e6:.2f}M params, {w_rep.shannon_bpb_per_qparam:.2f} b/p)", flush=True)
+    print("=" * 92, flush=True)
     rows = [
         ("Real C++ PPMd O12 + Imp #3 side (0 B wt)", full_ppmd_bpb, side_best, 0),
         ("B5-B9 Hybrid + Gated SEMCACHE", sem_bpb, side_best, w_2x_bytes),
-        ("+ 0-B Bit-Mixer + Match + SSE", sse_bpb, side_best, w_2x_bytes),
-        (f"+ 32-cell BITLSTM (+{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),
+        ("+ Legacy 8-in Mixer + SSE (baseline)", legacy_sse_bpb, side_best, w_2x_bytes),
+        ("+ [B12+B13] 32-lane AVX2 + E2E + Bay4 + SSE2", l4_res.sse2_bpb, side_best, w_2x_bytes),
+        (f"+ [B14] Continuous BITLSTM-48 (+{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),
     ]
     for name, bpb_s, sb, wt_b in rows:
         st_b = int(bpb_s * n_tot / 8.0)
         tot_b = st_b + sb + wt_b
         d_ppmd = (bpb_s - full_ppmd_bpb) / full_ppmd_bpb * 100.0
         print(
-            f"  {name:<44} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
+            f"  {name:<46} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
             flush=True,
         )
     print(
@@ -1132,6 +1180,7 @@ def run_benchmark(
 
     results = {
         "n_mb": n_mb,
+        "layer1": layer1,
         "epochs": epochs,
         "params": n_params,
         "best_step": best_step,
@@ -1141,9 +1190,15 @@ def run_benchmark(
         "side_imp3_bytes": side_best,
         "ppmd_bpb_stream": full_ppmd_bpb,
         "semcache_bpb_stream": sem_bpb,
-        "bit_mixer_bpb_stream": mix_bpb,
-        "bit_sse_bpb_stream": sse_bpb,
+        "legacy_sse_bpb_stream": legacy_sse_bpb,
+        "b12_b13_l0_bpb_stream": l4_res.l0_bpb,
+        "b12_b13_l1_bay_bpb_stream": l4_res.l1_bay_bpb,
+        "b12_b13_sse1_bpb_stream": l4_res.sse1_bpb,
+        "b12_b13_sse2_bpb_stream": l4_res.sse2_bpb,
+        "b12_b13_skip_rate": l4_res.skip_rate,
+        "b12_b13_kb_per_sec": (n_eval / max(l4_res.elapsed_sec, 1e-6)) / 1e3,
         "bitlstm_delta_bpb": bl_delta_bpb,
+        "bitlstm_cpp_int8_bpb": b14["bitlstm_cpp_int8_bpb"],
         "final_bpb_stream": final_bpb,
         "w_shannon_bpb_per_param": w_rep.shannon_bpb_per_qparam,
         "w_zero_frac": w_rep.zero_frac,
@@ -1172,6 +1227,9 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2.0e-3)
     ap.add_argument("--lambda-rd", type=float, default=0.0025)
     ap.add_argument("--qat-frac", type=float, default=0.25)
+    ap.add_argument("--adaptive-tau", type=float, default=7.5)
+    ap.add_argument("--layer4-table-bits", type=int, default=22)
+    ap.add_argument("--layer1", type=str, default="v16", choices=["v16", "v17"])
     args = ap.parse_args()
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
@@ -1179,6 +1237,8 @@ def main() -> None:
         d_model=args.d_model, n_heads=args.n_heads, d_mlp=args.d_mlp,
         n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
         lambda_rd=args.lambda_rd, qat_frac=args.qat_frac,
+        adaptive_tau=args.adaptive_tau, layer4_table_bits=args.layer4_table_bits,
+        layer1=args.layer1,
     )
 
 
