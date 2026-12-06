@@ -917,6 +917,7 @@ def run_benchmark(
     from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
     from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
     from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
+    from src.layer3_b10_b11 import run_layer3_b10_b11
     from src.layer4_b12_b14 import (
         compile_layer4_cpp,
         run_layer4_b12_b13,
@@ -1107,9 +1108,20 @@ def run_benchmark(
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    print(f"[4/5] Running 0-B Gated SEMCACHE + Legacy Mixer A/B + Bricks B12/B13 AVX2 Engine...", flush=True)
-    sem_bpb, lm_probs_u16, t_sem = run_gated_semcache_and_export_u16(
-        logits_cpu, hidden_cpu, targets_cpu, device=device, cache_size=32768
+    print(f"[4/5] Running Layer 3 Bricks B10 (RetoMaton SEMCACHE + AdaGrad) + B11 (Fast-Weight Head) -> Layer 4 B12/B13...", flush=True)
+    l3_res = run_layer3_b10_b11(
+        logits_cpu, hidden_cpu, targets_cpu, device=device,
+        enable_b10=True, enable_b11=True, cache_size=65536,
+    )
+    sem_bpb = l3_res.combined_bpb
+    lm_probs_u16 = l3_res.lm_probs_u16
+    fw_probs_u16 = l3_res.fw_probs_u16
+    print(
+        f"  -> [Layer 3 B10+B11, 0 B wt] BaseLM={l3_res.base_lm_bpb:.4f} | +B10(RetoMaton)={l3_res.b10_retomaton_bpb:.4f} "
+        f"| +B11(FW)={l3_res.b11_fw_bpb:.4f} | Combined={l3_res.combined_bpb:.4f} bpb_s "
+        f"({l3_res.combined_bpb - l3_res.base_lm_bpb:+.4f}!) | followers={l3_res.follower_hit_rate*100:.1f}% "
+        f"| lookups={l3_res.cache_lookup_rate*100:.1f}% [{l3_res.elapsed_sec:.1f}s]",
+        flush=True,
     )
     del logits_cpu, hidden_cpu, targets_cpu
 
@@ -1121,11 +1133,12 @@ def run_benchmark(
     dt_mix = time.time() - t_mix
     legacy_sse_bpb = float(mix_res[2] / n_eval)
 
-    # NEW Bricks B12 + B13: 32-lane AVX2 Nibble-Coalesced Context Bank + 16 L0 + L1 E2E + Bayes4 + Dual SSE + Adaptive Depth!
+    # NEW Bricks B12 + B13: 32-lane AVX2 Nibble-Coalesced Context Bank (w/ B11 FW in lane 4!) + 16 L0 + L1 AdaGrad + Bayes4 + Dual SSE!
     l4_res = run_layer4_b12_b13(
         eval_bodies,
         lm_probs_u16=lm_probs_u16,
         ppmd_logp_u8=eval_ppmd_u8,
+        fw_probs_u16=fw_probs_u16,
         adaptive_tau=adaptive_tau,
         table_bits=layer4_table_bits,
         trace_n_bytes=min(n_eval, 1_000_000),
@@ -1165,7 +1178,8 @@ def run_benchmark(
     print("=" * 92, flush=True)
     rows = [
         ("Real C++ PPMd O12 + Imp #3 side (0 B wt)", full_ppmd_bpb, side_best, 0),
-        ("B5-B9 Hybrid + Gated SEMCACHE", sem_bpb, side_best, w_2x_bytes),
+        ("B5-B9 Hybrid Base LM", l3_res.base_lm_bpb, side_best, w_2x_bytes),
+        ("+ [B10+B11] RetoMaton + Fast-Weight (0 B)", sem_bpb, side_best, w_2x_bytes),
         ("+ Legacy 8-in Mixer + SSE (baseline)", legacy_sse_bpb, side_best, w_2x_bytes),
         ("+ [B12+B13] 32-lane AVX2 + E2E + Bay4 + SSE2", l4_res.sse2_bpb, side_best, w_2x_bytes),
         (f"+ [B14] Continuous BITLSTM-48 (+{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),

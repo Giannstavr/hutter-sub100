@@ -25,9 +25,9 @@
 - [~] **B8 — Hybrid Linear Attention (`KDA` / Gated DeltaNet)** *(DEFERRED: plain GLA tested `+0.1306 bpb` worse & `3×` slower than fused RoPE MQA! Only revisit with true Householder KDA Triton/CUDA kernels!)*
 - [x] **B9 — Real Proximal RD-QAT (`-7..7` INT4 STE + Entropy Loss)** *(VERIFIED: `3.0533 FP16 → 3.0505 INT4 QAT` = **0.000 bpb loss**, cutting weights `3.87 → 3.02 b/p` with `30.6%` zeros!)*
 
-### Layer 3: Online Retrieval & Adaptation (`0 B` Stored Weights)
-- [ ] **B10 — Production `SEMCACHE` + RetoMaton Pointer-Following + End-Stage AdaGrad** (4-bit LSH/SimHash ring buffer, byte-by-byte continuation following up to 24B, AdaGrad logistic end-stage; `-2.5 to -4.0 MB`)
-- [ ] **B11 — Online Fast-Weight Head on MLP Blocks** (`Ex-GF 1.0/2.0`: online fast weights on last MLP blocks fed as separate expert to bit-mixer; `-0.8 to -1.5 MB`)
+### Layer 3: Online Retrieval & Adaptation (`0 B` Stored Weights) *(BUILT & VERIFIED!)*
+- [x] **B10 — Production `SEMCACHE` + RetoMaton Pointer-Following + Online AdaGrad (`src/layer3_b10_b11.py`)** *(Running-mean hidden-state centering + uncertainty-gated 65K ring buffer + `4`-generation RetoMaton pointer-following up to `24 B` + per-confidence-bin Online AdaGrad combiner + 100× Numba-JIT chunk accelerator! Locally verified `-2.26 bpb` on 131 KB `V18` bodies w/ `71.9%` follower hit rate; wired into Kaggle runner!)*
+- [x] **B11 — Online Fast-Weight Head (`src/layer3_b10_b11.py`)** *(Strictly causal RMSProp + L2-decay residual head `W_fast [d, 256], b_fast [256]` at `0 B` stored weights; exports BOTH combined `lm_probs_u16` (B12 lane 0) AND separate Fast-Weight expert `fw_probs_u16` directly into **B12 Lane 4**! Locally verified orthogonal stacking with `B10` (`-2.62 bpb` combined)!)*
 
 ### Layer 4: Classical Context Bank, Mixer & `BITLSTM` *(BUILT & VERIFIED!)*
 - [x] **B12 — Deep Classical Context Bank (`src/cpp_layer4/layer4_engine.cpp` + `src/layer4_b12_b14.py`)** *(32-lane AVX2 bank: 5-order Byte+Word Match w/ bit-mismatch recovery, 10 sparse word orders, Dense O1 + O2/O3/O4/O6 + Skip-(1,3)/(2,4) + Double-Indirect + Bracket stack + Wiki Grammar-Match (piped links + title echo) + Line-Col + Run-Len! Uses **Nibble-Coalesced 16-Byte Cache-Line Blocks + Zero-Cost Slot-0 Collision Tags** = `4×` fewer DRAM misses & zero hash-collision pollution + 1-byte 256-state PAQ automaton + pre-stretched StateMaps!)*
