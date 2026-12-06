@@ -213,17 +213,23 @@ def run_layer3_b10_b11(
     device: torch.device,
     enable_b10: bool = True,
     enable_b11: bool = True,
-    # B10 RetoMaton SEMCACHE hyperparameters
+    # B10 RetoMaton SEMCACHE hyperparameters (Gap #3: Global SimHash-LSH + Int8 Key Store!)
+    use_lsh: bool = True,
+    lsh_tables: int = 4,
+    lsh_bits: int = 16,
+    lsh_slots: int = 8,
+    lsh_max_keys: int = 2_000_000,
     cache_size: int = 65536,
     top_k: int = 32,
     tau: float = 0.055,
-    lookup_thresh: float = 0.96,
+    lookup_thresh: float = 0.92,
     store_thresh: float = 0.92,
     sim_thresh: float = 0.42,
     n_gen: int = 4,
     max_follow: int = 24,
     min_gap: int = 64,
-    # B11 Online Fast-Weight Head hyperparameters (calibrated for converged LMs!)
+    # B11 Online Fast-Weight Head hyperparameters (Gap #5: optional 4-block fw_hidden!)
+    fw_hidden_cpu_fp16: Optional[torch.Tensor] = None,
     fw_lr: float = 0.00025,
     fw_decay: float = 0.996,
     chunk_size: int = 64,
@@ -246,12 +252,30 @@ def run_layer3_b10_b11(
     lm_out_u16 = np.empty((N, 256), dtype=np.uint16)
     fw_out_u16 = np.empty((N, 256), dtype=np.uint16) if (enable_b11 and export_fw_u16) else None
 
-    # --- B10 State: Ring Buffer + Running Mean + RetoMaton Followers + AdaGrad ---
-    # Use FP16 Tensor Cores on CUDA (2x less VRAM & faster), FP32 AVX2 on CPU (20x faster than CPU FP16!)
+    # --- B10 State: Gap #3 Global SimHash-LSH + Int8 Key Store (or legacy ring buffer) ---
     ring_dtype = torch.float16 if device.type == "cuda" else torch.float32
-    ring_k = torch.zeros(cache_size, d, dtype=ring_dtype, device=device)
-    ring_v = torch.zeros(cache_size, dtype=torch.long, device=device)
-    ring_pos = np.full(cache_size, -1, dtype=np.int32)
+    if use_lsh:
+        # 4 tables x 2^16 buckets x 8 slots -> O(1) 32-candidate lookup over 2M+ global keys!
+        rng_lsh = np.random.default_rng(20260419)
+        lsh_proj_np = rng_lsh.standard_normal((lsh_tables * lsh_bits, d)).astype(np.float32)
+        lsh_proj = torch.from_numpy(lsh_proj_np).to(device)  # [T*B, d]
+        lsh_bit_w = (1 << np.arange(lsh_bits, dtype=np.int32))
+        lsh_n_buckets = 1 << lsh_bits
+        lsh_buckets = np.full((lsh_tables, lsh_n_buckets, lsh_slots), -1, dtype=np.int32)
+        lsh_bptr = np.zeros((lsh_tables, lsh_n_buckets), dtype=np.uint8)
+        eff_max_keys = min(lsh_max_keys, max(N, 65536))
+        lsh_keys_i8 = np.zeros((eff_max_keys, d), dtype=np.int8)
+        ring_pos = np.full(eff_max_keys, -1, dtype=np.int32)
+        ring_k = None
+        ring_v = None
+        cache_cap = eff_max_keys
+        top_k_eff = min(top_k, lsh_tables * lsh_slots)
+    else:
+        ring_k = torch.zeros(cache_size, d, dtype=ring_dtype, device=device)
+        ring_v = torch.zeros(cache_size, dtype=torch.long, device=device)
+        ring_pos = np.full(cache_size, -1, dtype=np.int32)
+        cache_cap = cache_size
+        top_k_eff = top_k
     ring_filled = 0
     ring_ptr = 0
 
@@ -260,10 +284,10 @@ def run_layer3_b10_b11(
     key_cnt = 0
 
     # RetoMaton active follower generations (CPU arrays — tiny: 4 x 32 = 128 entries!)
-    f_pos = np.full((n_gen, top_k), -1, dtype=np.int32)
-    f_sim = np.zeros((n_gen, top_k), dtype=np.float32)
-    f_age = np.zeros((n_gen, top_k), dtype=np.int32)
-    f_alive = np.zeros((n_gen, top_k), dtype=np.bool_)
+    f_pos = np.full((n_gen, top_k_eff), -1, dtype=np.int32)
+    f_sim = np.zeros((n_gen, top_k_eff), dtype=np.float32)
+    f_age = np.zeros((n_gen, top_k_eff), dtype=np.int32)
+    f_alive = np.zeros((n_gen, top_k_eff), dtype=np.bool_)
     gen_head = 0
 
     # Online AdaGrad Combiner per confidence bin (4 bins x 3 experts: [LM, FreshCache, RetoMaton])
@@ -303,10 +327,11 @@ def run_layer3_b10_b11(
             _lib.retomaton_chunk_cpp.restype = None
             cpp_ret_fn = _lib.retomaton_chunk_cpp
 
-    # --- B11 State: Online Fast-Weight Head (RMSProp + L2 decay) ---
-    W_fast = torch.zeros(d, 256, dtype=torch.float32, device=device)
+    # --- B11 State: Online Fast-Weight Head (RMSProp + L2 decay, supports 4-block fw_hidden!) ---
+    d_fw = fw_hidden_cpu_fp16.shape[1] if fw_hidden_cpu_fp16 is not None else d
+    W_fast = torch.zeros(d_fw, 256, dtype=torch.float32, device=device)
     b_fast = torch.zeros(256, dtype=torch.float32, device=device)
-    v_W = torch.full((d, 256), 1e-2, dtype=torch.float32, device=device)
+    v_W = torch.full((d_fw, 256), 1e-2, dtype=torch.float32, device=device)
     v_b = torch.full((256,), 1e-2, dtype=torch.float32, device=device)
 
     nats_base = 0.0
@@ -333,8 +358,9 @@ def run_layer3_b10_b11(
             nats_base += float(-torch.log(p_base_true).sum().item())
 
             # --- Brick B11: Online Fast-Weight Head (strictly causal: uses W_fast BEFORE chunk) ---
+            hc_fw = fw_hidden_cpu_fp16[pos:end].to(device, dtype=torch.float32) if fw_hidden_cpu_fp16 is not None else hc
             if enable_b11:
-                fw_logits = base_logits + hc @ W_fast + b_fast
+                fw_logits = base_logits + hc_fw @ W_fast + b_fast
                 p_fw = F.softmax(fw_logits, dim=-1)
                 p_fw_true = p_fw[torch.arange(C, device=device), yc].clamp(min=1e-9)
                 nats_b11 += float(-torch.log(p_fw_true).sum().item())
@@ -359,28 +385,46 @@ def run_layer3_b10_b11(
             p_b10_np = np.ascontiguousarray(p_base.cpu().numpy(), dtype=np.float32)
             p_comb_np = p_b10_np if cpp_ret_fn is not None else p_b10_np.copy()
 
-            if enable_b10 and ring_filled >= top_k:
+            if enable_b10 and ring_filled >= top_k_eff:
                 lm_max_t = p_base.max(dim=-1).values
                 lm_max_np = lm_max_t.cpu().numpy()
                 uncertain_mask = lm_max_np < lookup_thresh
                 u_indices = np.nonzero(uncertain_mask)[0]
 
-                # Batch GPU cosine kNN ONLY for uncertain positions in this chunk!
                 knn_top_s = None
                 knn_top_i = None
                 if len(u_indices) > 0:
                     n_lookups += len(u_indices)
                     u_idx_t = torch.from_numpy(u_indices).to(device, dtype=torch.long)
-                    # Fast FP16 Tensor-Core GEMM on CUDA / AVX2 FP32 GEMM on CPU!
-                    sims = (hnc_ring[u_idx_t] @ ring_k[:ring_filled].T).float()  # [U, M]
-                    top_s_t, top_i_t = torch.topk(sims, k=top_k, dim=-1)
-                    knn_top_s = top_s_t.cpu().numpy()
-                    knn_top_i = top_i_t.cpu().numpy()
+                    if use_lsh:
+                        # O(1) Global SimHash-LSH lookup: 4 tables x 8 slots = 32 candidates!
+                        hq = hnc[u_idx_t]  # [U, d]
+                        bits_q = (hq @ lsh_proj.T > 0).cpu().numpy().reshape(len(u_indices), lsh_tables, lsh_bits)
+                        hashes_q = (bits_q * lsh_bit_w[None, None, :]).sum(axis=-1)  # [U, T]
+                        # Gather candidate key indices [U, T*S]
+                        cands = np.empty((len(u_indices), lsh_tables * lsh_slots), dtype=np.int32)
+                        for t_i in range(lsh_tables):
+                            cands[:, t_i * lsh_slots : (t_i + 1) * lsh_slots] = lsh_buckets[t_i, hashes_q[:, t_i]]
+                        valid_c = cands >= 0
+                        safe_c = np.where(valid_c, cands, 0)
+                        cand_k = lsh_keys_i8[safe_c].astype(np.float32) * (1.0 / 127.0)  # [U, K, d]
+                        hq_np = hq.cpu().numpy()  # [U, d]
+                        sims_np = np.einsum("ud,ukd->uk", hq_np, cand_k)
+                        sims_np = np.where(valid_c, sims_np, -2.0).astype(np.float32)
+                        order_c = np.argsort(-sims_np, axis=-1)[:, :top_k_eff]
+                        row_ar = np.arange(len(u_indices))[:, None]
+                        knn_top_s = sims_np[row_ar, order_c]
+                        knn_top_i = safe_c[row_ar, order_c].astype(np.int64)
+                    else:
+                        sims = (hnc_ring[u_idx_t] @ ring_k[:ring_filled].T).float()  # [U, M]
+                        top_s_t, top_i_t = torch.topk(sims, k=top_k_eff, dim=-1)
+                        knn_top_s = top_s_t.cpu().numpy()
+                        knn_top_i = top_i_t.cpu().numpy()
 
                 if cpp_ret_fn is not None:
                     u_c = np.ascontiguousarray(u_indices, dtype=np.int64)
-                    ks_c = np.ascontiguousarray(knn_top_s, dtype=np.float32) if knn_top_s is not None else np.zeros((1, top_k), dtype=np.float32)
-                    ki_c = np.ascontiguousarray(knn_top_i, dtype=np.int64) if knn_top_i is not None else np.zeros((1, top_k), dtype=np.int64)
+                    ks_c = np.ascontiguousarray(knn_top_s, dtype=np.float32) if knn_top_s is not None else np.zeros((1, top_k_eff), dtype=np.float32)
+                    ki_c = np.ascontiguousarray(knn_top_i, dtype=np.int64) if knn_top_i is not None else np.zeros((1, top_k_eff), dtype=np.int64)
                     lm_max_c = np.ascontiguousarray(lm_max_np, dtype=np.float32)
                     f_al_u8 = f_alive.view(np.uint8)
                     gh_c = ctypes.c_int(gen_head)
@@ -398,7 +442,7 @@ def run_layer3_b10_b11(
                         f_sim.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                         f_age.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                         f_al_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                        ctypes.c_int(n_gen), ctypes.c_int(top_k), ctypes.byref(gh_c),
+                        ctypes.c_int(n_gen), ctypes.c_int(top_k_eff), ctypes.byref(gh_c),
                         w_ada.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         g_ada.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         ctypes.c_float(tau), ctypes.c_float(sim_thresh),
@@ -409,8 +453,8 @@ def run_layer3_b10_b11(
                     u_ptr = len(u_indices)
                     c_i = C
                 elif _HAS_NUMBA_L3:
-                    ks_arr = knn_top_s if knn_top_s is not None else np.zeros((1, top_k), dtype=np.float32)
-                    ki_arr = knn_top_i if knn_top_i is not None else np.zeros((1, top_k), dtype=np.int64)
+                    ks_arr = knn_top_s if knn_top_s is not None else np.zeros((1, top_k_eff), dtype=np.float32)
+                    ki_arr = knn_top_i if knn_top_i is not None else np.zeros((1, top_k_eff), dtype=np.int64)
                     gen_head, fh_chunk = _retomaton_chunk_nb(
                         pos, C, targets_np, p_b10_np, p_comb_np, lm_max_np,
                         u_indices.astype(np.int64), ks_arr.astype(np.float32), ki_arr.astype(np.int64),
@@ -559,7 +603,7 @@ def run_layer3_b10_b11(
                 grad_logits = p_fw.clone()
                 grad_logits[torch.arange(C, device=device), yc] -= 1.0
                 grad_logits.div_(float(C))
-                g_W = hc.T @ grad_logits
+                g_W = hc_fw.T @ grad_logits
                 g_b = grad_logits.sum(dim=0)
                 v_W.mul_(0.95).addcmul_(g_W, g_W, value=0.05)
                 v_b.mul_(0.95).addcmul_(g_b, g_b, value=0.05)
@@ -581,25 +625,44 @@ def run_layer3_b10_b11(
                 ns = len(s_idx)
                 if ns > 0:
                     s_idx_t = torch.from_numpy(s_idx).to(device, dtype=torch.long)
-                    sk = hnc_ring[s_idx_t]
-                    sv = yc[s_idx_t]
                     sp = (pos + s_idx).astype(np.int32)
-                    if ring_ptr + ns <= cache_size:
-                        ring_k[ring_ptr : ring_ptr + ns] = sk
-                        ring_v[ring_ptr : ring_ptr + ns] = sv
-                        ring_pos[ring_ptr : ring_ptr + ns] = sp
-                        ring_ptr = (ring_ptr + ns) % cache_size
+                    if use_lsh:
+                        hs_t = hnc[s_idx_t]  # [ns, d]
+                        sk_i8 = np.clip(np.round(hs_t.cpu().numpy() * 127.0), -127, 127).astype(np.int8)
+                        bits_s = (hs_t @ lsh_proj.T > 0).cpu().numpy().reshape(ns, lsh_tables, lsh_bits)
+                        hashes_s = (bits_s * lsh_bit_w[None, None, :]).sum(axis=-1)  # [ns, T]
+                        # Assign global int8 key slots
+                        slot_ids = (ring_ptr + np.arange(ns, dtype=np.int32)) % cache_cap
+                        lsh_keys_i8[slot_ids] = sk_i8
+                        ring_pos[slot_ids] = sp
+                        ring_ptr = int((ring_ptr + ns) % cache_cap)
+                        ring_filled = min(cache_cap, ring_filled + ns)
+                        for j_s in range(ns):
+                            sid = int(slot_ids[j_s])
+                            for t_i in range(lsh_tables):
+                                h_b = int(hashes_s[j_s, t_i])
+                                bp = int(lsh_bptr[t_i, h_b])
+                                lsh_buckets[t_i, h_b, bp] = sid
+                                lsh_bptr[t_i, h_b] = (bp + 1) % lsh_slots
                     else:
-                        first = cache_size - ring_ptr
-                        ring_k[ring_ptr:] = sk[:first]
-                        ring_v[ring_ptr:] = sv[:first]
-                        ring_pos[ring_ptr:] = sp[:first]
-                        rem = ns - first
-                        ring_k[:rem] = sk[first:]
-                        ring_v[:rem] = sv[first:]
-                        ring_pos[:rem] = sp[first:]
-                        ring_ptr = rem
-                    ring_filled = min(cache_size, ring_filled + ns)
+                        sk = hnc_ring[s_idx_t]
+                        sv = yc[s_idx_t]
+                        if ring_ptr + ns <= cache_size:
+                            ring_k[ring_ptr : ring_ptr + ns] = sk
+                            ring_v[ring_ptr : ring_ptr + ns] = sv
+                            ring_pos[ring_ptr : ring_ptr + ns] = sp
+                            ring_ptr = (ring_ptr + ns) % cache_size
+                        else:
+                            first = cache_size - ring_ptr
+                            ring_k[ring_ptr:] = sk[:first]
+                            ring_v[ring_ptr:] = sv[:first]
+                            ring_pos[ring_ptr:] = sp[:first]
+                            rem = ns - first
+                            ring_k[:rem] = sk[first:]
+                            ring_v[:rem] = sv[first:]
+                            ring_pos[:rem] = sp[first:]
+                            ring_ptr = rem
+                        ring_filled = min(cache_size, ring_filled + ns)
 
     return Layer3Result(
         base_lm_bpb=(nats_base / max(N, 1)) * inv_ln2,

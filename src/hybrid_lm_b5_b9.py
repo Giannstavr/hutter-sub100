@@ -213,24 +213,33 @@ class ChunkedGatedLinearMixer(nn.Module):
         diff = diff.clamp(max=0.0)
         decay_intra = torch.where(causal_mask, torch.exp(diff), torch.zeros_like(diff))
 
-        # Parallel intra-chunk output: ( (q @ k^T) * decay_intra ) @ v
+        # Intra-chunk causal attention weights: (q @ k^T) * decay_intra
         qk = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_intra
-        o_intra = torch.matmul(qk, v_c)  # [B, H, n_chunks, cs, D]
 
         # Precompute per-chunk total decay & decayed keys for fast inter-chunk recurrence
         chunk_total_decay = torch.exp(cum[..., -1]).unsqueeze(-1).unsqueeze(-1)  # [B, H, n_chunks, 1, 1]
         q_decay = torch.exp(cum).unsqueeze(-1)                                   # [B, H, n_chunks, cs, 1]
         k_decay = torch.exp((cum[..., -1:] - cum).clamp(max=0.0)).unsqueeze(-1)  # [B, H, n_chunks, cs, 1]
 
-        # Fast inter-chunk state loop (only n_chunks=16 iterations for T=1024!)
+        # Fast inter-chunk Delta-Rule KDA loop (erases old key-value associations before writing!)
+        # S_new = alpha * S + k^T (v - k @ S)  -> exact Householder/DeltaNet associative recall!
         S = torch.zeros(B, H, D, D, device=x.device, dtype=torch.float32)
         o_chunks = []
         for ci in range(n_chunks):
-            # Inter-chunk contribution from previous state S
-            o_inter = torch.matmul(q_c[:, :, ci] * q_decay[:, :, ci], S)
-            o_chunks.append(o_intra[:, :, ci] + o_inter)
-            # Update state S for next chunk
-            kv_chunk = torch.matmul((k_c[:, :, ci] * k_decay[:, :, ci]).transpose(-1, -2), v_c[:, :, ci])
+            qc = q_c[:, :, ci]  # [B, H, cs, D]
+            kc = k_c[:, :, ci]
+            vc = v_c[:, :, ci]
+            qd = q_decay[:, :, ci]
+            kd = k_decay[:, :, ci]
+            # Delta-rule prediction from previous state S: erase what S already maps kc -> v_pred!
+            v_pred = torch.matmul(kc * qd, S)
+            v_delta = vc - v_pred
+            # Output = intra-chunk on v_delta + inter-chunk from S
+            o_inter = torch.matmul(qc * qd, S)
+            o_intra_d = torch.matmul(qk[:, :, ci], v_delta)
+            o_chunks.append(o_intra_d + o_inter)
+            # Update state S with decayed Delta-Rule write
+            kv_chunk = torch.matmul((kc * kd).transpose(-1, -2), v_delta)
             S = S * chunk_total_decay[:, :, ci] + kv_chunk
 
         out = torch.stack(o_chunks, dim=2).view(B, H, Tp, D).transpose(1, 2).contiguous().view(B, Tp, C)
@@ -294,10 +303,13 @@ class HybridLoopedResidualByteLM(nn.Module):
         nn.init.normal_(self.match_byte_emb.weight, std=0.02)
         nn.init.normal_(self.match_len_emb.weight, std=0.02)
 
-        # B8: Optional KDA linear attention (default False: fused RoPE MQA is 3x faster & sharper!)
+        # B8: True Delta-Rule KDA 3:1 hybrid (3 Delta-KDA layers : 1 RoPE Window layer, exact cmix-neif 2.0 ratio!)
         blocks = []
         for idx in range(n_unique_layers):
-            is_lin = use_hybrid_kda and ((idx + 1) % n_unique_layers != 0)
+            if use_hybrid_kda:
+                is_lin = ((idx + 1) % 4 != 0) if n_unique_layers >= 4 else ((idx + 1) % n_unique_layers != 0)
+            else:
+                is_lin = False
             blocks.append(HybridBlock(d_model, n_heads, d_mlp, is_linear=is_lin))
         self.blocks = nn.ModuleList(blocks)
 
@@ -344,8 +356,9 @@ class HybridLoopedResidualByteLM(nn.Module):
         prior_feats: torch.Tensor,
         match_bytes: torch.Tensor,
         match_lens: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass returning (logits [B,T,256], final_hidden [B,T,d])."""
+        return_fw_hidden: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        """Forward pass returning (logits, h_final) or (logits, h_final, h_fw_4block)."""
         B, T = x.shape
         cos, sin = self._get_rope(T, x.device)
 
@@ -360,7 +373,6 @@ class HybridLoopedResidualByteLM(nn.Module):
         )
 
         # B5: Gated Attention Residuals on top of standard identity skip stream h!
-        # At step 0, g_mixer == 0 -> exact standard residual stream (fast convergence, zero penalty!)
         h = h0
         sources: list[torch.Tensor] = [h0]
         eff_idx = 0
@@ -383,6 +395,11 @@ class HybridLoopedResidualByteLM(nn.Module):
         h_out = h + self.g_final * (self.q_final(sources) - h)
         h_final = self.final_norm(h_out)
         logits = self.prior_alpha * log_p_prior + self.lm_head(h_final).float()
+        if return_fw_hidden:
+            # Gap #5: 4-Block Multi-Layer Fast-Weight representation (last 4 blocks averaged & RMS-normed!)
+            last4 = sources[-4:] if len(sources) >= 4 else sources
+            h_fw = F.normalize(torch.stack(last4, dim=0).mean(dim=0).float(), dim=-1).to(h_final.dtype)
+            return logits, h_final, h_fw
         return logits, h_final
 
     def forward(

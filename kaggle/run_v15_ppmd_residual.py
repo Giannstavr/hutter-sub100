@@ -910,6 +910,9 @@ def run_benchmark(
     layer4_table_bits: int = 22,
     layer1: str = "v20",
     ppmd_mem_mb: int = 256,
+    use_kda: bool = False,
+    use_lsh: bool = True,
+    lsh_max_keys: int = 2_000_000,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
@@ -995,7 +998,7 @@ def run_benchmark(
     base_model = HybridLoopedResidualByteLM(
         d_model=d_model, n_heads=n_heads, d_mlp=d_mlp,
         n_unique_layers=n_unique, n_loops=n_loops, max_seq_len=seq_len,
-        use_hybrid_kda=False,
+        use_hybrid_kda=use_kda,
     ).to(device)
     n_params = sum(p.numel() for p in base_model.parameters())
     model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
@@ -1091,6 +1094,7 @@ def run_benchmark(
     n_eval = len(starts) * seq_len
     logits_cpu = torch.empty((n_eval, 256), dtype=torch.float16)
     hidden_cpu = torch.empty((n_eval, base_model.d_model), dtype=torch.float16)
+    fw_hidden_cpu = torch.empty((n_eval, base_model.d_model), dtype=torch.float16)
     targets_cpu = torch.empty((n_eval,), dtype=torch.uint8)
     eval_bodies = np.empty((n_eval,), dtype=np.uint8)
     eval_ppmd_u8 = np.empty((n_eval, 256), dtype=np.uint8)
@@ -1105,10 +1109,11 @@ def run_benchmark(
             mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device)
             ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, h_norm = model(x, lp, pf, mb, ml)
+                logits, h_norm, h_fw = base_model.forward_with_hidden(x, lp, pf, mb, ml, return_fw_hidden=True)
             sz = len(idx) * seq_len
             logits_cpu[cursor : cursor + sz] = logits.reshape(-1, 256).to("cpu", dtype=torch.float16)
             hidden_cpu[cursor : cursor + sz] = h_norm.reshape(-1, base_model.d_model).to("cpu", dtype=torch.float16)
+            fw_hidden_cpu[cursor : cursor + sz] = h_fw.reshape(-1, base_model.d_model).to("cpu", dtype=torch.float16)
             targets_cpu[cursor : cursor + sz] = torch.from_numpy(bodies[offs + 1].reshape(-1))
             eval_bodies[cursor : cursor + sz] = bodies[offs + 1].reshape(-1)
             eval_ppmd_u8[cursor : cursor + sz] = logp_u8[offs + 1].reshape(-1, 256)
@@ -1118,11 +1123,15 @@ def run_benchmark(
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    print(f"[4/5] Running Layer 3 Bricks B10 (RetoMaton SEMCACHE + AdaGrad) + B11 (Fast-Weight Head) -> Layer 4 B12/B13...", flush=True)
+    print(f"[4/5] Running Layer 3 Bricks B10 ({'Global LSH' if use_lsh else 'Ring'} RetoMaton SEMCACHE + AdaGrad) + B11 (4-Block Fast-Weight Head) -> Layer 4 B12v4-64L...", flush=True)
     l3_res = run_layer3_b10_b11(
         logits_cpu, hidden_cpu, targets_cpu, device=device,
-        enable_b10=True, enable_b11=True, cache_size=32768, lookup_thresh=0.90, cpp_so=l4_so,
+        enable_b10=True, enable_b11=True,
+        use_lsh=use_lsh, lsh_max_keys=lsh_max_keys,
+        cache_size=32768, lookup_thresh=0.90,
+        fw_hidden_cpu_fp16=fw_hidden_cpu, cpp_so=l4_so,
     )
+    del fw_hidden_cpu
     sem_bpb = l3_res.combined_bpb
     lm_probs_u16 = l3_res.lm_probs_u16
     fw_probs_u16 = l3_res.fw_probs_u16
@@ -1261,7 +1270,19 @@ def main() -> None:
     ap.add_argument("--layer4-table-bits", type=int, default=22)
     ap.add_argument("--layer1", type=str, default="v20", choices=["v16", "v17", "v18", "v19", "v20"])
     ap.add_argument("--ppmd-mem-mb", type=int, default=256)
+    ap.add_argument("--preset", type=str, default="custom", choices=["custom", "1.8m", "6m", "9m"])
+    ap.add_argument("--use-kda", action="store_true", help="Enable 3:1 Delta-Rule KDA + RoPE Window hybrid")
+    ap.add_argument("--no-lsh", action="store_true", help="Disable Global SimHash-LSH (fallback to 32K ring)")
+    ap.add_argument("--lsh-max-keys", type=int, default=2_000_000)
     args = ap.parse_args()
+    if args.preset == "1.8m":
+        args.d_model, args.n_heads, args.d_mlp, args.n_unique, args.n_loops = 192, 6, 576, 3, 3
+    elif args.preset == "6m":
+        args.d_model, args.n_heads, args.d_mlp, args.n_unique, args.n_loops, args.use_kda = 256, 8, 768, 6, 2, True
+    elif args.preset == "9m":
+        args.d_model, args.n_heads, args.d_mlp, args.n_unique, args.n_loops, args.seq_len, args.use_kda = 192, 6, 768, 16, 1, 2048, True
+        if args.batch_size > 16:
+            args.batch_size = 16
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
         seq_len=args.seq_len, batch_size=args.batch_size,
@@ -1270,6 +1291,7 @@ def main() -> None:
         lambda_rd=args.lambda_rd, qat_frac=args.qat_frac,
         adaptive_tau=args.adaptive_tau, layer4_table_bits=args.layer4_table_bits,
         layer1=args.layer1, ppmd_mem_mb=args.ppmd_mem_mb,
+        use_kda=args.use_kda, use_lsh=not args.no_lsh, lsh_max_keys=args.lsh_max_keys,
     )
 
 
