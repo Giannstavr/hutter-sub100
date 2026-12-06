@@ -33,13 +33,27 @@
 // ============================================================================
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+
+#ifdef ENABLE_STREAM_PPMD
+#include "ppmd.h"
+ByteModel::ByteModel(const std::vector<bool>& vocab)
+    : ex(0), top_(255), mid_(0), bot_(0), vocab_(vocab), probs_(1.0f / 256.0f, 256) {}
+const std::valarray<float>& ByteModel::BytePredict() { return probs_; }
+std::valarray<float>& ByteModel::Predict() { return probs_; }
+void ByteModel::Perceive(int) {}
+void ByteModel::ByteUpdate() {}
+namespace PPMD { extern bool mmap_to_disk; }
 #endif
 
 namespace {
@@ -178,6 +192,54 @@ static inline void axpy32_clamp(float* __restrict w, const float* __restrict x, 
     }
 #else
     for (int i = 0; i < 32; ++i) {
+        w[i] = clampf(w[i] + step * x[i], -lim, lim);
+    }
+#endif
+}
+
+static inline float dot64(const float* __restrict a, const float* __restrict b) {
+#if defined(__AVX2__)
+    __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(a + 0),  _mm256_loadu_ps(b + 0));
+    __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(a + 8),  _mm256_loadu_ps(b + 8));
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 16), _mm256_loadu_ps(b + 16), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 24), _mm256_loadu_ps(b + 24), s1);
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 32), _mm256_loadu_ps(b + 32), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 40), _mm256_loadu_ps(b + 40), s1);
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 48), _mm256_loadu_ps(b + 48), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 56), _mm256_loadu_ps(b + 56), s1);
+    __m256 s = _mm256_add_ps(s0, s1);
+    __m128 hi = _mm256_extractf128_ps(s, 1);
+    __m128 lo = _mm256_castps256_ps128(s);
+    __m128 r = _mm_add_ps(lo, hi);
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_shuffle_ps(r, r, 1));
+    return _mm_cvtss_f32(r);
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int i = 0; i < 64; i += 4) {
+        s0 += a[i + 0] * b[i + 0];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    return (s0 + s1) + (s2 + s3);
+#endif
+}
+
+static inline void axpy64_clamp(float* __restrict w, const float* __restrict x, float step, float lim) {
+#if defined(__AVX2__)
+    __m256 vstep = _mm256_set1_ps(step);
+    __m256 vhi = _mm256_set1_ps(lim);
+    __m256 vlo = _mm256_set1_ps(-lim);
+    for (int i = 0; i < 64; i += 8) {
+        __m256 vw = _mm256_loadu_ps(w + i);
+        __m256 vx = _mm256_loadu_ps(x + i);
+        vw = _mm256_fmadd_ps(vstep, vx, vw);
+        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo), vhi);
+        _mm256_storeu_ps(w + i, vw);
+    }
+#else
+    for (int i = 0; i < 64; ++i) {
         w[i] = clampf(w[i] + step * x[i], -lim, lim);
     }
 #endif
@@ -467,15 +529,15 @@ struct MatchSlot {
 };
 
 // ---------------------------------------------------------------------------
-// B13: Selective L0 Column RMS Preconditioning (lanes 6..31 only, AVX2!)
+// B13: Selective L0 Column RMS Preconditioning (lanes 6..63 only, AVX2!)
 // ---------------------------------------------------------------------------
-struct ColPrecond32 {
-    alignas(32) float v[32];
-    alignas(32) float r[32];
+struct ColPrecond64 {
+    alignas(32) float v[64];
+    alignas(32) float r[64];
     uint64_t n = 0;
 
-    ColPrecond32() {
-        for (int i = 0; i < 32; ++i) { v[i] = 1.0f; r[i] = 1.0f; }
+    ColPrecond64() {
+        for (int i = 0; i < 64; ++i) { v[i] = 1.0f; r[i] = 1.0f; }
     }
 
     inline void apply(const float* __restrict x, float* __restrict xt) {
@@ -484,7 +546,7 @@ struct ColPrecond32 {
 #if defined(__AVX2__)
         __m256 vb = _mm256_set1_ps(beta);
         __m256 vo = _mm256_set1_ps(omb);
-        for (int i = 0; i < 32; i += 8) {
+        for (int i = 0; i < 64; i += 8) {
             __m256 vx = _mm256_loadu_ps(x + i);
             __m256 vv = _mm256_loadu_ps(v + i);
             vv = _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, _mm256_mul_ps(vx, vx)));
@@ -492,17 +554,17 @@ struct ColPrecond32 {
             _mm256_storeu_ps(xt + i, _mm256_mul_ps(vx, _mm256_loadu_ps(r + i)));
         }
 #else
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 64; ++i) {
             v[i] = beta * v[i] + omb * (x[i] * x[i]);
             xt[i] = x[i] * r[i];
         }
 #endif
         if ((n & 63u) == 0u) {
             float sum = 0.0f;
-            for (int i = 6; i < 32; ++i) sum += v[i];
-            float ref = std::sqrt(sum * (1.0f / 26.0f) + 1e-8f);
+            for (int i = 6; i < 64; ++i) sum += v[i];
+            float ref = std::sqrt(sum * (1.0f / 58.0f) + 1e-8f);
             for (int i = 0; i < 6; ++i) r[i] = 1.0f;
-            for (int i = 6; i < 32; ++i) {
+            for (int i = 6; i < 64; ++i) {
                 r[i] = clampf(ref / std::sqrt(v[i] + 1e-8f), 0.35f, 3.0f);
             }
         }
@@ -654,12 +716,15 @@ struct SSEStage {
 // ============================================================================
 extern "C" {
 
-void run_layer4_b12_b13(
+static void run_layer4_b12_b13_impl(
     const uint8_t* data,
     int64_t n,
     const uint16_t* lm_probs_u16,
     const uint8_t* ppmd_logp_u8,
     const uint16_t* fw_probs_u16,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
     float adaptive_tau,
     int table_bits,
     double* out_results,
@@ -673,17 +738,25 @@ void run_layer4_b12_b13(
     static const StateAutomaton sa;
 
     const bool has_lm = (lm_probs_u16 != nullptr);
-    const bool has_ppmd = (ppmd_logp_u8 != nullptr);
+    const bool has_stream_ppmd = (stream_ppmd_order > 0 && stream_ppmd_mem_mb > 0);
+    const bool has_ppmd = (ppmd_logp_u8 != nullptr) || has_stream_ppmd;
     const bool has_fw = (fw_probs_u16 != nullptr);
 
-    // 22 compact classical state models:
-    //   0..8  : 9 sparse word models (Nibble-Coalesced!)
-    //   9     : Dense O1 (64 KB, L1/L2 resident)
-    //   10..18: O2, O3, O4, Sp13, Sp24, DInd, Bracket, Col, Run (Nibble-Coalesced!)
-    //   19    : Order-6 byte model (lane 4 when fw_probs_u16 == nullptr!)
-    //   20    : Order-5 byte model (lane 6!)
-    //   21    : Order-8 byte model (lane 9!)
-    constexpr int N_SM = 22;
+#ifdef ENABLE_STREAM_PPMD
+    std::unique_ptr<PPMD::PPMD> ppmd_live;
+    unsigned int ppmd_byte_ctx = 0;
+    std::vector<bool> ppmd_vocab;
+    if (has_stream_ppmd) {
+        PPMD::mmap_to_disk = (stream_ppmd_use_disk != 0);
+        ppmd_vocab.assign(256, true);
+        ppmd_live.reset(new PPMD::PPMD(stream_ppmd_order, stream_ppmd_mem_mb, ppmd_byte_ctx, ppmd_vocab));
+    }
+#else
+    (void)stream_ppmd_use_disk;
+#endif
+
+    // 53 compact classical state models (1 Dense O1 + 52 Nibble-Coalesced tables -> 64 AVX2 lanes!)
+    constexpr int N_SM = 53;
     StateMapBank<N_SM> sm;
     sm.init(sa, lut);
 
@@ -693,22 +766,20 @@ void run_layer4_b12_b13(
     const size_t SZ_BIG = (size_t)(BLK_BIG + 1u) << 4;
     const size_t SZ_MED = (size_t)(BLK_MED + 1u) << 4;
 
-    // Dense O1 (64 KB) + 21 Nibble-Coalesced hash tables
+    // Dense O1 (64 KB) + 52 Nibble-Coalesced hash tables (~128 MB total at table_bits=22!)
     std::vector<uint8_t> t_o1(256 * 256, 0);
-    // 0..3: W0..W3 (BIG), 4..8: W4..W8 (MED),
-    // 9..11: O2, O3, O4 (BIG), 12..17: Sp13, Sp24, DInd, Br, Col, Run (MED),
-    // 18: O6 (BIG), 19: O5 (BIG), 20: O8 (BIG)
-    constexpr int N_NC = 21;
+    constexpr int N_NC = 52;
     std::vector<uint8_t> nc_tab[N_NC];
     uint32_t nc_blk_mask[N_NC];
     for (int j = 0; j < N_NC; ++j) {
-        bool is_big = (j < 4 || (j >= 9 && j <= 11) || j >= 18);
+        bool is_big = (j < 4 || (j >= 9 && j <= 11) || (j >= 18 && j <= 23));
         nc_blk_mask[j] = is_big ? BLK_BIG : BLK_MED;
         nc_tab[j].assign(is_big ? SZ_BIG : SZ_MED, 0);
     }
 
     const uint32_t M_LASTB = (1u << 18) - 1u;
     std::vector<uint8_t> last_byte_after(M_LASTB + 1, 0);
+    std::vector<uint8_t> last_byte_after2(M_LASTB + 1, 0);
 
     // 5-Order Match Bank
     MatchSlot mat[5];
@@ -721,12 +792,12 @@ void run_layer4_b12_b13(
 
     BracketTracker br;
     GrammarMatchEngine gram;
-    ColPrecond32 precond;
+    ColPrecond64 precond;
     AdaptiveDepthGate16 adepth;
     adepth.init(has_lm, has_ppmd);
     Bayes4 bayes;
 
-    // B13: 16 Flat Cache-Aligned AVX2 L0 Mixers
+    // B13: 16 Flat Cache-Aligned 64-wide AVX2 L0 Mixers (~2 MB total -> L3 hot!)
     constexpr int M0 = 16;
     static const int kRows[M0] = {
         256, 2048, 512, 256, 512, 512, 512, 1024,
@@ -739,15 +810,15 @@ void run_layer4_b12_b13(
     int row_off[M0];
     int total_l0_rows = 0;
     for (int m = 0; m < M0; ++m) { row_off[m] = total_l0_rows; total_l0_rows += kRows[m]; }
-    std::vector<float> W0((size_t)total_l0_rows * 32, 0.0f);
+    std::vector<float> W0((size_t)total_l0_rows * 64, 0.0f);
     for (int r = 0; r < total_l0_rows; ++r) {
-        float* wr = &W0[(size_t)r * 32];
+        float* wr = &W0[(size_t)r * 64];
         if (has_lm) {
             wr[0] = 0.78f; wr[1] = has_ppmd ? 0.16f : 0.0f; wr[10] = 0.08f; wr[21] = 0.04f;
         } else if (has_ppmd) {
-            wr[1] = 0.75f; wr[10] = 0.12f; wr[21] = 0.06f;
+            wr[1] = 0.72f; wr[10] = 0.12f; wr[21] = 0.06f; wr[22] = 0.05f;
         } else {
-            wr[4] = 0.16f; wr[10] = 0.22f; wr[21] = 0.20f; wr[22] = 0.18f; wr[23] = 0.16f; wr[12] = 0.14f;
+            wr[4] = 0.14f; wr[10] = 0.22f; wr[21] = 0.18f; wr[22] = 0.16f; wr[23] = 0.14f; wr[12] = 0.12f;
         }
     }
 
@@ -766,11 +837,18 @@ void run_layer4_b12_b13(
         0xCBF29CE484222325ULL, 0x1111111111111111ULL,
         0x2222222222222222ULL, 0x3333333333333333ULL, 0x4444444444444444ULL
     };
-    int cur_wlen = 0, col_pos = 0, run_len = 0;
-    uint8_t prev_nl_byte = 0;
-    int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0;
+    uint64_t wh_lo[2] = {0xCBF29CE484222325ULL, 0x1111111111111111ULL};
+    uint64_t w_sent0 = 0x5555555555555555ULL;
+    bool next_is_sent0 = true;
+    uint16_t w0_first2 = 0, w1_last2 = 0, w0_last2 = 0;
+    int cur_wlen = 0, col_pos = 0, run_len = 0, dist_sp = 0, dist_nl = 0;
+    uint8_t prev_nl_byte = 0, prev_nl_byte2 = 0;
+    uint8_t prev_line[256] = {0};
+    uint8_t cur_line[256] = {0};
+    int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0, prev_cls4 = 0, prev_cls5 = 0, prev_cls6 = 0;
 
     float lm_p[256], ppmd_p[256], fw_p[256];
+    for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
     float lm_tree[512], ppmd_tree[512], fw_tree[512];
 
     double lm_bits = 0.0, l0_bits = 0.0, l1_bits = 0.0, sse1_bits = 0.0, sse2_bits = 0.0;
@@ -782,16 +860,25 @@ void run_layer4_b12_b13(
     uint32_t blk_base[N_NC];
     uint8_t s_nc[N_NC];
 
+    auto t_start = std::chrono::steady_clock::now();
+    const bool show_prog = (n >= 10000000LL);
+    int64_t prog_step = (n >= 20) ? (n / 20) : n;
+    int64_t next_prog = prog_step;
+
     for (int64_t i = 0; i < n; ++i) {
         const uint8_t true_b = data[i];
-        const uint8_t prev1 = (i >= 1) ? data[i - 1] : 0;
-        const uint8_t prev2 = (i >= 2) ? data[i - 2] : 0;
-        const uint8_t prev3 = (i >= 3) ? data[i - 3] : 0;
-        const uint8_t prev4 = (i >= 4) ? data[i - 4] : 0;
-        const uint8_t prev5 = (i >= 5) ? data[i - 5] : 0;
-        const uint8_t prev6 = (i >= 6) ? data[i - 6] : 0;
-        const uint8_t prev7 = (i >= 7) ? data[i - 7] : 0;
-        const uint8_t prev8 = (i >= 8) ? data[i - 8] : 0;
+        const uint8_t prev1  = (i >= 1)  ? data[i - 1]  : 0;
+        const uint8_t prev2  = (i >= 2)  ? data[i - 2]  : 0;
+        const uint8_t prev3  = (i >= 3)  ? data[i - 3]  : 0;
+        const uint8_t prev4  = (i >= 4)  ? data[i - 4]  : 0;
+        const uint8_t prev5  = (i >= 5)  ? data[i - 5]  : 0;
+        const uint8_t prev6  = (i >= 6)  ? data[i - 6]  : 0;
+        const uint8_t prev7  = (i >= 7)  ? data[i - 7]  : 0;
+        const uint8_t prev8  = (i >= 8)  ? data[i - 8]  : 0;
+        const uint8_t prev9  = (i >= 9)  ? data[i - 9]  : 0;
+        const uint8_t prev10 = (i >= 10) ? data[i - 10] : 0;
+        const uint8_t prev11 = (i >= 11) ? data[i - 11] : 0;
+        const uint8_t prev12 = (i >= 12) ? data[i - 12] : 0;
 
         float lmax = 0.0f, lent = 0.0f, pmax = 0.0f;
         int lm_top1 = 0;
@@ -812,7 +899,7 @@ void run_layer4_b12_b13(
             }
             build_bit_tree(lm_p, lm_tree);
         }
-        if (has_ppmd) {
+        if (ppmd_logp_u8 != nullptr) {
             const uint8_t* prow = ppmd_logp_u8 + i * 256;
             float psum = 0.0f;
             for (int j = 0; j < 256; ++j) {
@@ -825,6 +912,14 @@ void run_layer4_b12_b13(
             for (int j = 0; j < 256; ++j) ppmd_p[j] *= inv_ps;
             build_bit_tree(ppmd_p, ppmd_tree);
         }
+#ifdef ENABLE_STREAM_PPMD
+        else if (ppmd_live) {
+            for (int j = 0; j < 256; ++j) {
+                if (ppmd_p[j] > pmax) pmax = ppmd_p[j];
+            }
+            build_bit_tree(ppmd_p, ppmd_tree);
+        }
+#endif
         if (has_fw) {
             const uint16_t* frow = fw_probs_u16 + i * 256;
             float fsum = 0.0f;
@@ -845,18 +940,24 @@ void run_layer4_b12_b13(
         if (longest_m >= 4) match_hits++;
         if (gram.active) gram_active_cnt++;
 
-        // Hoist ALL 21 Nibble-Coalesced base hashes ONCE per byte!
+        // Hoist ALL 52 Nibble-Coalesced base hashes ONCE per byte!
         const uint64_t h_o2   = splitmix64(((uint64_t)prev1 << 8) | prev2);
         const uint64_t h_o3   = hash_mix(h_o2, prev3);
         const uint64_t h_o4   = hash_mix(h_o3, prev4);
         const uint64_t h_o5   = hash_mix(h_o4, prev5);
         const uint64_t h_o6   = hash_mix(h_o5, prev6);
-        const uint64_t h_o8   = hash_mix(h_o6, ((uint64_t)prev7 << 8) | prev8);
+        const uint64_t h_o7   = hash_mix(h_o6, prev7);
+        const uint64_t h_o8   = hash_mix(h_o7, prev8);
+        const uint64_t h_o10  = hash_mix(h_o8, ((uint64_t)prev9 << 8) | prev10);
+        const uint64_t h_o12  = hash_mix(h_o10, ((uint64_t)prev11 << 8) | prev12);
         const uint64_t h_sp13 = splitmix64(((uint64_t)prev1 << 8) | prev3 | 0x130000ULL);
         const uint64_t h_sp24 = splitmix64(((uint64_t)prev2 << 8) | prev4 | 0x240000ULL);
 
         const uint32_t lb_idx = (uint32_t)((((uint32_t)prev1 << 8) | prev2) & M_LASTB);
         const uint8_t dind_b = last_byte_after[lb_idx];
+        const uint32_t lb2_idx = (uint32_t)((((uint32_t)prev1 << 10) ^ ((uint32_t)prev2 << 5) ^ prev3) & M_LASTB);
+        const uint8_t dind_b2 = last_byte_after2[lb2_idx];
+
         const uint64_t h_dind = splitmix64(((uint64_t)dind_b << 16) | ((uint64_t)prev1 << 8) | (uint64_t)prev_cls1);
         const uint64_t h_br   = splitmix64((br.top_type() << 16) | (br.depth_bin() << 12) | (br.dist_bin() << 8) | prev1);
         const uint32_t col_bin = (col_pos < 4) ? 0u : ((col_pos < 16) ? 1u : ((col_pos < 48) ? 2u : 3u));
@@ -864,7 +965,11 @@ void run_layer4_b12_b13(
         const uint32_t run_bin = (run_len < 2) ? 0u : ((run_len < 5) ? 1u : ((run_len < 12) ? 2u : 3u));
         const uint64_t h_run  = splitmix64(((uint64_t)run_bin << 12) | ((uint64_t)prev_cls1 << 6) | ((uint64_t)prev_cls2 << 3) | prev_cls3);
         const uint32_t wlen_bin = (cur_wlen < 2) ? 0u : ((cur_wlen < 5) ? 1u : ((cur_wlen < 9) ? 2u : 3u));
+        const uint32_t dsp_bin = (dist_sp < 2) ? 0u : ((dist_sp < 5) ? 1u : ((dist_sp < 10) ? 2u : 3u));
+        const uint32_t dnl_bin = (dist_nl < 4) ? 0u : ((dist_nl < 16) ? 1u : ((dist_nl < 48) ? 2u : 3u));
+        const int v15_zone = (prev1 < 0x20) ? 0 : ((prev1 < 0x80) ? 1 : ((prev1 < 0xD0) ? 2 : 3));
 
+        // Original 21 tables (0..20)
         h_nc[0]  = wh[0];
         h_nc[1]  = hash_mix(wh[0], wh[1]);
         h_nc[2]  = wh[1];
@@ -887,7 +992,44 @@ void run_layer4_b12_b13(
         h_nc[19] = h_o5;
         h_nc[20] = h_o8;
 
-        // High-nibble 16-byte cache-block bases + FREE Slot-0 collision tag + PREFETCH!
+        // NEW Gap #2: 31 fxcmv1-style high-ROI orthogonal tables (21..51 -> lanes 32..62)
+        h_nc[21] = h_o7;
+        h_nc[22] = h_o10;
+        h_nc[23] = h_o12;
+        h_nc[24] = splitmix64(((uint64_t)prev1 << 8) | prev4 | 0x140000ULL);
+        h_nc[25] = splitmix64(((uint64_t)prev1 << 8) | prev5 | 0x150000ULL);
+        h_nc[26] = splitmix64(((uint64_t)prev2 << 8) | prev3 | 0x230000ULL);
+        h_nc[27] = splitmix64(((uint64_t)prev3 << 8) | prev4 | 0x340000ULL);
+        h_nc[28] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev2 << 8) | prev4 | 0x124000000ULL);
+        h_nc[29] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev3 << 8) | prev5 | 0x135000000ULL);
+
+        h_nc[30] = wh_lo[0];
+        h_nc[31] = hash_mix(wh_lo[0], wh_lo[1]);
+        h_nc[32] = hash_mix(wh[0], prev1);
+        h_nc[33] = hash_mix(wh[1], prev1);
+        h_nc[34] = hash_mix(wh[0], (uint64_t)cur_wlen);
+        h_nc[35] = hash_mix(wh[1], (uint64_t)w0_first2);
+        h_nc[36] = hash_mix(wh[0], (uint64_t)w1_last2);
+        h_nc[37] = hash_mix(wh[0], wh[2]);
+        h_nc[38] = hash_mix(wh[0], wh[3]);
+        h_nc[39] = hash_mix(w_sent0, wh[0]);
+
+        const uint8_t pl0 = prev_line[col_pos & 255];
+        const uint8_t plm = prev_line[(col_pos > 0 ? col_pos - 1 : 0) & 255];
+        h_nc[40] = splitmix64(((uint64_t)(col_pos & 3) << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC4000000ULL);
+        h_nc[41] = splitmix64(((uint64_t)pl0 << 16) | ((uint64_t)(col_pos & 255) << 8) | prev1 | 0xA1000000ULL);
+        h_nc[42] = splitmix64(((uint64_t)pl0 << 16) | ((uint64_t)plm << 8) | prev1 | 0xA2000000ULL);
+        h_nc[43] = splitmix64(((uint64_t)prev_nl_byte << 16) | ((uint64_t)prev_nl_byte2 << 8) | (uint64_t)col_bin | 0xA3000000ULL);
+        h_nc[44] = splitmix64(((uint64_t)dind_b2 << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xD2000000ULL);
+        h_nc[45] = splitmix64(((uint64_t)prev_cls4 << 17) | ((uint64_t)prev_cls3 << 14) | ((uint64_t)prev_cls2 << 11) | ((uint64_t)prev_cls1 << 8) | prev1);
+        h_nc[46] = splitmix64(((uint64_t)prev_cls6 << 15) | ((uint64_t)prev_cls5 << 12) | ((uint64_t)prev_cls4 << 9) | ((uint64_t)prev_cls3 << 6) | ((uint64_t)prev_cls2 << 3) | prev_cls1);
+        h_nc[47] = splitmix64(((uint64_t)v15_zone << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF1000000ULL);
+        h_nc[48] = splitmix64(((uint64_t)dsp_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF2000000ULL);
+        h_nc[49] = splitmix64(((uint64_t)dnl_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF3000000ULL);
+        h_nc[50] = hash_mix(wh[0], ((uint64_t)br.top_type() << 8) | br.depth_bin());
+        h_nc[51] = splitmix64(((uint64_t)prev1 << 8) | ((uint64_t)prev_cls2 << 3) | (uint64_t)prev_cls3 | 0xF5000000ULL);
+
+        // High-nibble 16-byte cache-block bases + FREE Slot-0 collision tag!
         for (int j = 0; j < N_NC; ++j) {
             uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
             blk_base[j] = b0;
@@ -904,7 +1046,6 @@ void run_layer4_b12_b13(
         const int lm_cbin = (lmax > 0.90f) ? 3 : ((lmax > 0.65f) ? 2 : ((lmax > 0.30f) ? 1 : 0));
         const int pp_cbin = (pmax > 0.85f) ? 3 : ((pmax > 0.55f) ? 2 : ((pmax > 0.25f) ? 1 : 0));
         const int m_bin = (longest_m >= 12) ? 3 : ((longest_m >= 7) ? 2 : ((longest_m >= 4) ? 1 : 0));
-        const int v15_zone = (prev1 < 0x20) ? 0 : ((prev1 < 0x80) ? 1 : ((prev1 < 0xD0) ? 2 : 3));
         const int lent_bin = (lent < 1.2f) ? 0 : ((lent < 2.8f) ? 1 : ((lent < 4.5f) ? 2 : 3));
         const int lm_t1_c = byte_class8((uint8_t)lm_top1) >> 1;
         const int pnl_c = byte_class8(prev_nl_byte) >> 1;
@@ -916,7 +1057,6 @@ void run_layer4_b12_b13(
         int sub_node = 1;
 
         for (int k = 0; k < 8; ++k) {
-            // Switch to low-nibble 16-byte cache blocks at k == 4 + FREE Slot-0 collision tag!
             if (k == 4) {
                 uint64_t hi_nib = (uint64_t)(node & 15) + 0xA5A5A5A5ULL;
                 for (int j = 0; j < N_NC; ++j) {
@@ -937,10 +1077,9 @@ void run_layer4_b12_b13(
             const int bit = (true_b >> (7 - k)) & 1;
             total_bits_cnt++;
 
-            // --- B12: Assemble 32-wide AVX2 Input Vector ---
-            alignas(32) float x[32];
+            // --- B12 v4: Assemble 64-wide AVX2 Input Vector ---
+            alignas(32) float x[64];
 
-            // Fetch all 19 Nibble-Coalesced states with 1 OR instruction (0 hashing!)
             for (int j = 0; j < N_NC; ++j) {
                 s_nc[j] = nc_tab[j][blk_base[j] | (uint32_t)sub_node];
             }
@@ -967,48 +1106,58 @@ void run_layer4_b12_b13(
                 float p_fw = clampf(fw_tree[2 * node + 1] / std::max(fw_tree[node], 1e-9f), 1e-6f, 1.0f - 1e-6f);
                 x[4] = lut.stretch(p_fw);
             } else {
-                // Order-6 byte model in lane 4 when Fast-Weight prior isn't provided!
                 x[4] = sm.predict_logit(19, s_nc[18]);
             }
             x[5] = 1.0f;
 
-            // 2-Way Associative 5-Order Match Bank + O5 (lane 6) & O8 (lane 9)!
-            float best_mlog = 0.0f, short_mlog = 0.0f, long_mlog = 0.0f;
-            int best_mlen_bit = 0, short_mlen = 0, long_mlen = 0;
+            float best_mlog = 0.0f, second_mlog = 0.0f, short_mlog = 0.0f, long_mlog = 0.0f;
+            int best_mlen_bit = 0, second_mlen = 0, short_mlen = 0, long_mlen = 0;
             for (int m = 0; m < 4; ++m) {
                 float ml = mat[m].bit_logit(k);
                 if (mat[m].bit_alive) {
                     if (m < 2 && mat[m].len > short_mlen) { short_mlen = mat[m].len; short_mlog = ml; }
                     if (m >= 2 && mat[m].len > long_mlen) { long_mlen = mat[m].len; long_mlog = ml; }
-                    if (mat[m].len > best_mlen_bit) { best_mlen_bit = mat[m].len; best_mlog = ml; }
+                    if (mat[m].len > best_mlen_bit) {
+                        second_mlen = best_mlen_bit; second_mlog = best_mlog;
+                        best_mlen_bit = mat[m].len; best_mlog = ml;
+                    } else if (mat[m].len > second_mlen) {
+                        second_mlen = mat[m].len; second_mlog = ml;
+                    }
                 }
             }
             float wm_log = mat[4].bit_logit(k);
             if (mat[4].bit_alive && mat[4].len > best_mlen_bit) {
-                best_mlen_bit = mat[4].len;
-                best_mlog = wm_log;
+                second_mlen = best_mlen_bit; second_mlog = best_mlog;
+                best_mlen_bit = mat[4].len; best_mlog = wm_log;
+            } else if (mat[4].bit_alive && mat[4].len > second_mlen) {
+                second_mlen = mat[4].len; second_mlog = wm_log;
             }
-            x[6]  = sm.predict_logit(20, s_nc[19]);  // Order-5 byte model!
-            x[7]  = short_mlog;                      // Best of O4/O6 2-way match
-            x[8]  = long_mlog;                       // Best of O9/O13 2-way match
-            x[9]  = sm.predict_logit(21, s_nc[20]);  // Order-8 byte model!
-            x[10] = best_mlog;                       // Overall longest surviving match
-            x[19] = wm_log;                          // Word-bigram match
+            x[6]  = sm.predict_logit(20, s_nc[19]);  // Order-5
+            x[7]  = short_mlog;
+            x[8]  = long_mlog;
+            x[9]  = sm.predict_logit(21, s_nc[20]);  // Order-8
+            x[10] = best_mlog;
+            x[19] = wm_log;
 
-            // Pre-stretched StateMap predictions (0 stretch() calls!)
             for (int j = 0; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
             x[20] = sm.predict_logit(8,  s_nc[8]);
             x[21] = sm.predict_logit(9,  s_o1);
-            x[22] = sm.predict_logit(10, s_nc[9]);   // O2
-            x[23] = sm.predict_logit(11, s_nc[10]);  // O3
-            x[24] = sm.predict_logit(12, s_nc[11]);  // O4
-            x[25] = sm.predict_logit(13, s_nc[12]);  // Sp13
-            x[26] = sm.predict_logit(14, s_nc[13]);  // Sp24
-            x[27] = sm.predict_logit(15, s_nc[14]);  // DInd
-            x[28] = sm.predict_logit(16, s_nc[15]);  // Bracket
-            x[29] = gram.predict_bit_logit(k, lut);  // Wiki Grammar-Match
-            x[30] = sm.predict_logit(17, s_nc[16]);  // Col
-            x[31] = sm.predict_logit(18, s_nc[17]);  // Run
+            x[22] = sm.predict_logit(10, s_nc[9]);
+            x[23] = sm.predict_logit(11, s_nc[10]);
+            x[24] = sm.predict_logit(12, s_nc[11]);
+            x[25] = sm.predict_logit(13, s_nc[12]);
+            x[26] = sm.predict_logit(14, s_nc[13]);
+            x[27] = sm.predict_logit(15, s_nc[14]);
+            x[28] = sm.predict_logit(16, s_nc[15]);
+            x[29] = gram.predict_bit_logit(k, lut);
+            x[30] = sm.predict_logit(17, s_nc[16]);
+            x[31] = sm.predict_logit(18, s_nc[17]);
+
+            // NEW 32 lanes [32..63]!
+            for (int j = 21; j < N_NC; ++j) {
+                x[11 + j] = sm.predict_logit(j + 1, s_nc[j]);  // j=21..51 -> x[32..62], sm 22..52!
+            }
+            x[63] = second_mlog;
 
             // --- B13: 16-Feature Warmed-Up Adaptive Depth Fast-Path Gate ---
             const bool skip_bit = adepth.evaluate(x, adaptive_tau, lut);
@@ -1032,7 +1181,7 @@ void run_layer4_b12_b13(
                     if (out_bit_skipped) out_bit_skipped[bidx] = 1;
                 }
             } else {
-                alignas(32) float xt[32];
+                alignas(32) float xt[64];
                 precond.apply(x, xt);
 
                 const int agree = ((x[0] >= 0.0f) == (x[1] >= 0.0f)) ? 1 : 0;
@@ -1059,8 +1208,8 @@ void run_layer4_b12_b13(
                 alignas(32) float z1_in[32] = {0.0f};
                 float l0_sum = 0.0f, best_l0_abs = -1.0f, best_l0_z = 0.0f;
                 for (int m = 0; m < M0; ++m) {
-                    const float* wm = &W0[(size_t)(row_off[m] + c0[m]) * 32];
-                    float zm = clampf(dot32(wm, xt), -12.0f, 12.0f);
+                    const float* wm = &W0[(size_t)(row_off[m] + c0[m]) * 64];
+                    float zm = clampf(dot64(wm, xt), -12.0f, 12.0f);
                     z1_in[m] = zm;
                     l0_sum += zm;
                     if (std::fabs(zm) > best_l0_abs) { best_l0_abs = std::fabs(zm); best_l0_z = zm; }
@@ -1109,7 +1258,6 @@ void run_layer4_b12_b13(
                     if (out_bit_skipped) out_bit_skipped[bidx] = 0;
                 }
 
-                // Online Updates + Confident-Bit Write Skipping
                 active_steps++;
                 float decay = (active_steps < 2000000ULL) ? 1.0f :
                               ((active_steps < 10000000ULL) ? 0.65f :
@@ -1119,7 +1267,6 @@ void run_layer4_b12_b13(
 
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.005f) {
-                    // L1 Base: Diagonal AdaGrad (normalizes 10x scale diffs across L1 inputs!)
                     const float lr1_ada = 0.018f * decay;
                     for (int j = 0; j < 24; ++j) {
                         float gj = e_bay * z1_in[j];
@@ -1135,7 +1282,7 @@ void run_layer4_b12_b13(
                     float e_e2e = 0.50f * e_local + 0.50f * e_bay * (w_eff * (float)M0 * 0.5f);
                     float step = -kLr0[m] * decay * e_e2e;
                     if (std::fabs(step) > 2e-5f) {
-                        axpy32_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 32], xt, step, 4.0f);
+                        axpy64_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 64], xt, step, 4.0f);
                     }
                 }
 
@@ -1143,7 +1290,6 @@ void run_layer4_b12_b13(
                 sse2.update(s2_ctx, bu2, bit);
             }
 
-            // Bit-Cost Accounting (exact -log2 via L1 LUT + exact fallback!)
             float pt_lm = bit ? p_lm : (1.0f - p_lm);
             float pt_l0 = bit ? p_l0_eval : (1.0f - p_l0_eval);
             float pt_l1 = bit ? p_l1_eval : (1.0f - p_l1_eval);
@@ -1156,7 +1302,6 @@ void run_layer4_b12_b13(
             float b_final = lut.neg_log2(pt_s2);
             sse2_bits += (double)b_final;
 
-            // ALWAYS Update Adaptive Depth + Classical State Machines (L1-resident block!)
             adepth.update(bit);
             for (int m = 0; m < 5; ++m) mat[m].bit_update(k, bit);
             gram.perceive_bit(k, bit);
@@ -1164,7 +1309,7 @@ void run_layer4_b12_b13(
             sm.update(9, s_o1, bit, lut);
             t_o1[i_o1] = sa.next[s_o1][bit];
             for (int j = 0; j < N_NC; ++j) {
-                int sm_id = (j < 9) ? j : (j + 1); // 0..8 -> 0..8, 9..18 -> 10..19
+                int sm_id = (j < 9) ? j : (j + 1);
                 sm.update(sm_id, s_nc[j], bit, lut);
                 nc_tab[j][blk_base[j] | (uint32_t)sub_node] = sa.next[s_nc[j]][bit];
             }
@@ -1177,7 +1322,17 @@ void run_layer4_b12_b13(
         }
 
         // End-of-Byte Updates
+#ifdef ENABLE_STREAM_PPMD
+        if (ppmd_live) {
+            ppmd_byte_ctx = true_b;
+            ppmd_live->Perceive(true_b);
+            ppmd_live->ByteUpdate();
+            const auto& pr = ppmd_live->BytePredict();
+            for (int j = 0; j < 256; ++j) ppmd_p[j] = pr[j];
+        }
+#endif
         last_byte_after[lb_idx] = true_b;
+        last_byte_after2[lb2_idx] = true_b;
         mat[0].byte_update(data, i, true_b, h_o4);
         if (i >= 6) {
             mat[1].byte_update(data, i, true_b, h_o6);
@@ -1199,27 +1354,46 @@ void run_layer4_b12_b13(
         bool is_word_sep = (true_b == 32 || true_b == 10 || true_b == 9 || true_b == 0 ||
                             true_b == '<' || true_b == '>' || true_b == '[' || true_b == ']' ||
                             true_b == 0x0B || true_b == 0x0C || (true_b >= 0x80 && true_b < 0xD0));
+        uint8_t lo_b = (true_b >= 'A' && true_b <= 'Z') ? (uint8_t)(true_b + 32) : true_b;
         if (is_word_sep) {
             if (true_b >= 0x80 && true_b < 0xD0) {
-                wh[4] = wh[3]; wh[3] = wh[2]; wh[2] = wh[1];
-                wh[1] = splitmix64(0x80000000ULL | (uint64_t)true_b);
-                wh[0] = 0xCBF29CE484222325ULL;
-                cur_wlen = 0;
+                uint64_t tok_h = splitmix64(0x80000000ULL | (uint64_t)true_b);
+                wh[4] = wh[3]; wh[3] = wh[2]; wh[2] = wh[1]; wh[1] = tok_h;
+                wh_lo[1] = tok_h;
+                if (next_is_sent0) { w_sent0 = tok_h; next_is_sent0 = false; }
+                w1_last2 = (uint16_t)true_b;
+                wh[0] = 0xCBF29CE484222325ULL; wh_lo[0] = 0xCBF29CE484222325ULL;
+                w0_first2 = 0; w0_last2 = 0; cur_wlen = 0;
             } else if (cur_wlen > 0) {
                 wh[4] = wh[3]; wh[3] = wh[2]; wh[2] = wh[1]; wh[1] = wh[0];
-                wh[0] = 0xCBF29CE484222325ULL;
-                cur_wlen = 0;
+                wh_lo[1] = wh_lo[0];
+                if (next_is_sent0) { w_sent0 = wh[0]; next_is_sent0 = false; }
+                w1_last2 = w0_last2;
+                wh[0] = 0xCBF29CE484222325ULL; wh_lo[0] = 0xCBF29CE484222325ULL;
+                w0_first2 = 0; w0_last2 = 0; cur_wlen = 0;
             }
+            if (true_b == 32) dist_sp = 0; else if (dist_sp < 64) dist_sp++;
         } else {
             wh[0] = hash_mix(wh[0], (uint64_t)true_b);
+            wh_lo[0] = hash_mix(wh_lo[0], (uint64_t)lo_b);
+            if (cur_wlen == 0) w0_first2 = (uint16_t)lo_b;
+            else if (cur_wlen == 1) w0_first2 = (uint16_t)((w0_first2 << 8) | lo_b);
+            w0_last2 = (uint16_t)((w0_last2 << 8) | lo_b);
             if (cur_wlen < 64) cur_wlen++;
+            if (dist_sp < 64) dist_sp++;
         }
+        if (true_b == '.' || true_b == '\n' || true_b == 0) next_is_sent0 = true;
 
         if (true_b == '\n') {
+            std::memcpy(prev_line, cur_line, 256);
+            std::memset(cur_line, 0, 256);
             col_pos = 0;
+            dist_nl = 0;
         } else {
-            if (col_pos == 0) prev_nl_byte = true_b;
+            if (col_pos == 0) { prev_nl_byte2 = prev_nl_byte; prev_nl_byte = true_b; }
+            if (col_pos < 256) cur_line[col_pos] = true_b;
             if (col_pos < 255) col_pos++;
+            if (dist_nl < 255) dist_nl++;
         }
         int cur_cls = byte_class8(true_b);
         if (cur_cls == prev_cls1) {
@@ -1227,7 +1401,27 @@ void run_layer4_b12_b13(
         } else {
             run_len = 1;
         }
+        prev_cls6 = prev_cls5; prev_cls5 = prev_cls4; prev_cls4 = prev_cls3;
         prev_cls3 = prev_cls2; prev_cls2 = prev_cls1; prev_cls1 = cur_cls;
+
+        if (show_prog && (i + 1 >= next_prog || i + 1 == n)) {
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            double pct = 100.0 * (double)(i + 1) / (double)n;
+            int filled = (int)(pct / 5.0 + 0.5);
+            char bar[21];
+            for (int q = 0; q < 20; ++q) bar[q] = (q < filled) ? '#' : '.';
+            bar[20] = '\0';
+            double kb_s = ((double)(i + 1) / 1e3) / (dt > 1e-6 ? dt : 1e-6);
+            double eta_m = (dt > 1e-6 && i + 1 < n) ? (dt * ((double)(n - i - 1) / (double)(i + 1)) / 60.0) : 0.0;
+            std::printf(
+                "    [B12v4-64L%s] [%s] %5.1f%% (%6.2f/%6.2f MB) | SSE2=%.4f bpb_s | %.1f KB/s | ETA %.1fm\n",
+                has_stream_ppmd ? "+PPMdO25" : "", bar, pct,
+                (double)(i + 1) / 1e6, (double)n / 1e6,
+                sse2_bits / (double)(i + 1), kb_s, eta_m
+            );
+            std::fflush(stdout);
+            next_prog += prog_step;
+        }
     }
 
     out_results[0] = lm_bits;
@@ -1238,6 +1432,53 @@ void run_layer4_b12_b13(
     out_results[5] = (double)match_hits / (double)(n > 0 ? n : 1);
     out_results[6] = (double)skipped_bits_cnt / (double)(total_bits_cnt > 0 ? total_bits_cnt : 1);
     out_results[7] = (double)gram_active_cnt / (double)(n > 0 ? n : 1);
+}
+
+void run_layer4_b12_b13(
+    const uint8_t* data,
+    int64_t n,
+    const uint16_t* lm_probs_u16,
+    const uint8_t* ppmd_logp_u8,
+    const uint16_t* fw_probs_u16,
+    float adaptive_tau,
+    int table_bits,
+    double* out_results,
+    int64_t trace_start_byte,
+    int64_t trace_n_bytes,
+    float* out_bit_feats,
+    uint8_t* out_bit_targets,
+    uint8_t* out_bit_skipped
+) {
+    run_layer4_b12_b13_impl(
+        data, n, lm_probs_u16, ppmd_logp_u8, fw_probs_u16,
+        0, 0, 0, adaptive_tau, table_bits, out_results,
+        trace_start_byte, trace_n_bytes, out_bit_feats, out_bit_targets, out_bit_skipped
+    );
+}
+
+void run_layer4_b12_b13_stream_ppmd(
+    const uint8_t* data,
+    int64_t n,
+    const uint16_t* lm_probs_u16,
+    const uint16_t* fw_probs_u16,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    double* out_results,
+    int64_t trace_start_byte,
+    int64_t trace_n_bytes,
+    float* out_bit_feats,
+    uint8_t* out_bit_targets,
+    uint8_t* out_bit_skipped
+) {
+    run_layer4_b12_b13_impl(
+        data, n, lm_probs_u16, nullptr, fw_probs_u16,
+        stream_ppmd_order, stream_ppmd_mem_mb, stream_ppmd_use_disk,
+        adaptive_tau, table_bits, out_results,
+        trace_start_byte, trace_n_bytes, out_bit_feats, out_bit_targets, out_bit_skipped
+    );
 }
 
 // ============================================================================

@@ -157,6 +157,10 @@ def run_one_version(
     ppmd_configs: list[tuple[int, int]],
     verify_exact: bool = True,
     run_b12: bool = False,
+    b12_ppmd_order: int = 0,
+    b12_ppmd_mem: int = 4096,
+    b12_ppmd_disk: bool = False,
+    skip_pyppmd: bool = False,
     work_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> dict:
@@ -231,41 +235,48 @@ def run_one_version(
             del streams[k]
     trim_ram()
 
-    print(f"  [4/4] Scoring {n_b/1e6:.2f} MB global bodies with fast C PPMd7...", flush=True)
     ppmd_results: dict[str, dict] = {}
-    for order, mem_mb in ppmd_configs:
-        key = f"O{order}_{mem_mb}MB"
-        tp = time.time()
-        pb = ppmd7_compress_streaming(bodies, order=order, mem_mb=mem_mb, label=f"PPMd {key}", verbose=True)
-        dt = time.time() - tp
-        tot = pb + side_best
-        bpb_s = pb * 8.0 / max(n_b, 1)
-        bpb_raw = tot * 8.0 / n_bytes
-        ppmd_results[key] = {
-            "bodies_bytes": pb,
-            "total_bytes": tot,
-            "bpb_stream": bpb_s,
-            "bpb_raw": bpb_raw,
-            "sec": dt,
-        }
-        print(
-            f"  ==> [PPMd {key:<10s}] bodies={pb:11,d} B ({bpb_s:.4f} bpb_s) + side={side_best:10,d} B "
-            f"= {tot:11,d} B ({tot/1e6:7.3f} MB | {bpb_raw:.4f} bpb_raw) [{dt:.1f}s, {n_b/1e6/max(dt,1e-6):.2f} MB/s]",
-            flush=True,
-        )
-        trim_ram()
+    if not skip_pyppmd:
+        print(f"  [4/4] Scoring {n_b/1e6:.2f} MB global bodies with fast C PPMd7...", flush=True)
+        for order, mem_mb in ppmd_configs:
+            key = f"O{order}_{mem_mb}MB"
+            tp = time.time()
+            pb = ppmd7_compress_streaming(bodies, order=order, mem_mb=mem_mb, label=f"PPMd {key}", verbose=True)
+            dt = time.time() - tp
+            tot = pb + side_best
+            bpb_s = pb * 8.0 / max(n_b, 1)
+            bpb_raw = tot * 8.0 / n_bytes
+            ppmd_results[key] = {
+                "bodies_bytes": pb,
+                "total_bytes": tot,
+                "bpb_stream": bpb_s,
+                "bpb_raw": bpb_raw,
+                "sec": dt,
+            }
+            print(
+                f"  ==> [PPMd {key:<10s}] bodies={pb:11,d} B ({bpb_s:.4f} bpb_s) + side={side_best:10,d} B "
+                f"= {tot:11,d} B ({tot/1e6:7.3f} MB | {bpb_raw:.4f} bpb_raw) [{dt:.1f}s, {n_b/1e6/max(dt,1e-6):.2f} MB/s]",
+                flush=True,
+            )
+            trim_ram()
 
     b12_res = None
     if run_b12 and work_dir is not None and repo_root is not None:
         from src.layer4_b12_b14 import run_layer4_b12_b13
         arr_b = np.frombuffer(bodies, dtype=np.uint8)
+        tag = f"64L+PPMdO{b12_ppmd_order}({b12_ppmd_mem}MB)" if b12_ppmd_order > 0 else "64L-Standalone"
+        print(f"  [B12+B13 v4 {tag}] Running C++17 AVX2 on {n_b/1e6:.2f} MB bodies (RSS {rss_gb():.1f}G)...", flush=True)
         r4 = run_layer4_b12_b13(
             arr_b, table_bits=22, adaptive_tau=7.5, trace_n_bytes=0,
             work_dir=work_dir, repo_root=repo_root,
+            stream_ppmd_order=b12_ppmd_order,
+            stream_ppmd_mem_mb=b12_ppmd_mem,
+            stream_ppmd_use_disk=b12_ppmd_disk,
         )
         b12_bytes = int(round(r4.sse2_bpb * n_b / 8.0))
         b12_tot = b12_bytes + side_best
         b12_res = {
+            "backend": r4.backend,
             "sse2_bpb_s": r4.sse2_bpb,
             "bodies_bytes": b12_bytes,
             "total_bytes": b12_tot,
@@ -273,7 +284,7 @@ def run_one_version(
             "sec": r4.elapsed_sec,
         }
         print(
-            f"  ==> [B12+B13 v3 NO-LM] bodies={b12_bytes:11,d} B ({r4.sse2_bpb:.4f} bpb_s) + side={side_best:10,d} B "
+            f"  ==> [B12v4 {r4.backend}] bodies={b12_bytes:11,d} B ({r4.sse2_bpb:.4f} bpb_s) + side={side_best:10,d} B "
             f"= {b12_tot:11,d} B ({b12_tot/1e6:7.3f} MB | {b12_tot*8/n_bytes:.4f} bpb_raw) [{r4.elapsed_sec:.1f}s]",
             flush=True,
         )
@@ -299,7 +310,11 @@ def main() -> None:
     ap.add_argument("--versions", type=str, default="v18,v19,v20", help="Comma-separated Layer 1 versions")
     ap.add_argument("--orders", type=str, default="12:256,12:1024,16:1024", help="Fast C PPMd7 order:mem_mb list")
     ap.add_argument("--no-verify", action="store_true", help="Skip bit-exact decode check (saves ~3 min/version)")
-    ap.add_argument("--run-b12", action="store_true", help="Also run standalone C++17 AVX2 B12+B13 v3 (NO LM)")
+    ap.add_argument("--run-b12", action="store_true", help="Run C++17 AVX2 64-lane B12+B13 v4 (NO LM)")
+    ap.add_argument("--b12-ppmd-order", type=int, default=25, help="In-stream PPMd order fed into B12 Lane 1 (0=off, default 25)")
+    ap.add_argument("--b12-ppmd-mem", type=int, default=4096, help="In-stream PPMd memory in MB (default 4096; up to 14000 w/ --b12-ppmd-disk)")
+    ap.add_argument("--b12-ppmd-disk", action="store_true", help="Use mmap_to_disk for huge 14 GB PPMd O25")
+    ap.add_argument("--skip-pyppmd", action="store_true", help="Skip pyppmd sweep when only running B12+PPMdO25")
     args = ap.parse_args()
 
     ensure_pyppmd()
@@ -335,6 +350,10 @@ def main() -> None:
             ver, enwik9_path, n_bytes, raw_sha256, ppmd_configs,
             verify_exact=not args.no_verify,
             run_b12=args.run_b12,
+            b12_ppmd_order=args.b12_ppmd_order,
+            b12_ppmd_mem=args.b12_ppmd_mem,
+            b12_ppmd_disk=args.b12_ppmd_disk,
+            skip_pyppmd=args.skip_pyppmd,
             work_dir=work_dir,
             repo_root=repo_root,
         )
@@ -344,13 +363,14 @@ def main() -> None:
     print(f"  FINAL GLOBAL 1x{n_bytes/1e6:.0f} MB enwik9 PRE-LLM SCOREBOARD (NO LM!)", flush=True)
     print("==========================================================================", flush=True)
     for r in all_res:
-        best_k, best_v = min(r["ppmd"].items(), key=lambda kv: kv[1]["total_bytes"])
-        print(
-            f"  {r['version'].upper():<4s} | bodies={r['bodies_raw']/1e6:6.2f} MB | side={r['side_best']/1e6:6.2f} MB | "
-            f"Best PPMd ({best_k}) = {best_v['total_bytes']:11,d} B ({best_v['total_bytes']/1e6:7.3f} MB, {best_v['bpb_raw']:.4f} bpb) | "
-            f"enc={r['enc_sec']:.0f}s dec={r['dec_sec']:.0f}s",
-            flush=True,
-        )
+        parts = [f"  {r['version'].upper():<4s} | bodies={r['bodies_raw']/1e6:6.2f} MB | side={r['side_best']/1e6:6.2f} MB"]
+        if r["ppmd"]:
+            best_k, best_v = min(r["ppmd"].items(), key=lambda kv: kv[1]["total_bytes"])
+            parts.append(f"PPMd({best_k})={best_v['total_bytes']/1e6:7.3f} MB ({best_v['bpb_raw']:.4f} bpb)")
+        if r["b12_standalone"]:
+            b4 = r["b12_standalone"]
+            parts.append(f"B12v4={b4['total_bytes']/1e6:7.3f} MB ({b4['bpb_raw']:.4f} bpb)")
+        print(" | ".join(parts), flush=True)
     out_json = work_dir / "enwik9_global_cpu_results.json"
     out_json.write_text(json.dumps(all_res, indent=2), encoding="utf-8")
     print(f"[Saved] {out_json}", flush=True)

@@ -61,22 +61,27 @@ class Layer4Result:
 # C++17 AVX2 Shared Library Compiler & Wrapper
 # ---------------------------------------------------------------------------
 def compile_layer4_cpp(work_dir: Path, repo_root: Path) -> Optional[Path]:
-    """Compile `src/cpp_layer4/layer4_engine.cpp` with AVX2 + strict FP semantics."""
+    """Compile `src/cpp_layer4/layer4_engine.cpp` (v4 64-lane AVX2 + streaming PPMd O25)."""
     cxx = shutil.which("g++") or shutil.which("clang++")
     if not cxx:
         return None
     src = repo_root / "src" / "cpp_layer4" / "layer4_engine.cpp"
     if not src.exists():
         return None
+    ppmd_dir = repo_root / "src" / "cpp_ppmd"
+    ppmd_cpp = ppmd_dir / "ppmd.cpp"
+    has_ppmd_src = ppmd_cpp.exists()
     work_dir.mkdir(parents=True, exist_ok=True)
-    so_path = work_dir / "liblayer4_b12_b14.so"
-    # Recompile if source is newer than shared library
-    if not so_path.exists() or src.stat().st_mtime > so_path.stat().st_mtime:
+    so_path = work_dir / ("liblayer4_b12_b14_v4_ppmd.so" if has_ppmd_src else "liblayer4_b12_b14_v4.so")
+    src_mtime = max(src.stat().st_mtime, ppmd_cpp.stat().st_mtime if has_ppmd_src else 0.0)
+    if not so_path.exists() or src_mtime > so_path.stat().st_mtime:
         cmd = [
             cxx, "-O3", "-march=native", "-fno-fast-math", "-ffp-contract=off",
             "-shared", "-fPIC", "-std=c++17", "-Wall", "-Wextra",
-            str(src), "-o", str(so_path),
         ]
+        if has_ppmd_src:
+            cmd += ["-DENABLE_STREAM_PPMD", f"-I{ppmd_dir}", str(ppmd_cpp)]
+        cmd += [str(src), "-o", str(so_path)]
         subprocess.run(cmd, check=True)
     return so_path
 
@@ -91,6 +96,9 @@ def _run_cpp_b12_b13(
     table_bits: int,
     trace_start_byte: int,
     trace_n_bytes: int,
+    stream_ppmd_order: int = 0,
+    stream_ppmd_mem_mb: int = 0,
+    stream_ppmd_use_disk: bool = False,
 ) -> Layer4Result:
     lib = ctypes.CDLL(str(so_path))
     u8_p = ctypes.POINTER(ctypes.c_uint8)
@@ -107,6 +115,17 @@ def _run_cpp_b12_b13(
         f32_p, u8_p, u8_p,
     ]
     lib.run_layer4_b12_b13.restype = None
+
+    lib.run_layer4_b12_b13_stream_ppmd.argtypes = [
+        u8_p, ctypes.c_int64,
+        u16_p, u16_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_int,
+        f64_p,
+        ctypes.c_int64, ctypes.c_int64,
+        f32_p, u8_p, u8_p,
+    ]
+    lib.run_layer4_b12_b13_stream_ppmd.restype = None
 
     b_arr = np.ascontiguousarray(bodies, dtype=np.uint8)
     n = len(b_arr)
@@ -137,14 +156,28 @@ def _run_cpp_b12_b13(
         bf_ptr = bt_ptr = bs_ptr = None
 
     t0 = time.time()
-    lib.run_layer4_b12_b13(
-        b_arr.ctypes.data_as(u8_p), n,
-        lm_ptr, pp_ptr, fw_ptr,
-        ctypes.c_float(adaptive_tau), ctypes.c_int(table_bits),
-        out_res.ctypes.data_as(f64_p),
-        ctypes.c_int64(trace_start_byte), ctypes.c_int64(trace_n_bytes),
-        bf_ptr, bt_ptr, bs_ptr,
-    )
+    if stream_ppmd_order > 0 and stream_ppmd_mem_mb > 0 and pp_ptr is None:
+        lib.run_layer4_b12_b13_stream_ppmd(
+            b_arr.ctypes.data_as(u8_p), n,
+            lm_ptr, fw_ptr,
+            ctypes.c_int(stream_ppmd_order), ctypes.c_int(stream_ppmd_mem_mb),
+            ctypes.c_int(1 if stream_ppmd_use_disk else 0),
+            ctypes.c_float(adaptive_tau), ctypes.c_int(table_bits),
+            out_res.ctypes.data_as(f64_p),
+            ctypes.c_int64(trace_start_byte), ctypes.c_int64(trace_n_bytes),
+            bf_ptr, bt_ptr, bs_ptr,
+        )
+        backend_tag = f"C++17-AVX2-64L+PPMdO{stream_ppmd_order}({stream_ppmd_mem_mb}MB)"
+    else:
+        lib.run_layer4_b12_b13(
+            b_arr.ctypes.data_as(u8_p), n,
+            lm_ptr, pp_ptr, fw_ptr,
+            ctypes.c_float(adaptive_tau), ctypes.c_int(table_bits),
+            out_res.ctypes.data_as(f64_p),
+            ctypes.c_int64(trace_start_byte), ctypes.c_int64(trace_n_bytes),
+            bf_ptr, bt_ptr, bs_ptr,
+        )
+        backend_tag = "C++17-AVX2-64L"
     dt = time.time() - t0
     inv_n = 1.0 / max(n, 1)
     return Layer4Result(
@@ -158,7 +191,7 @@ def _run_cpp_b12_b13(
         skip_rate=float(out_res[6]),
         grammar_active_rate=float(out_res[7]),
         elapsed_sec=dt,
-        backend="C++17-AVX2",
+        backend=backend_tag,
         bit_feats=bit_feats,
         bit_targets=bit_targets,
         bit_skipped=bit_skipped,
@@ -1269,8 +1302,11 @@ def run_layer4_b12_b13(
     work_dir: Optional[Path] = None,
     repo_root: Optional[Path] = None,
     force_numba: bool = False,
+    stream_ppmd_order: int = 0,
+    stream_ppmd_mem_mb: int = 0,
+    stream_ppmd_use_disk: bool = False,
 ) -> Layer4Result:
-    """Run Bricks B12 + B13 using C++17 AVX2 when available, else Numba-JIT LLVM."""
+    """Run Bricks B12 + B13 using C++17 AVX2 (64-lane v4 + optional streaming PPMd O25) when available."""
     n = len(bodies)
     trace_n = min(n, trace_n_bytes) if trace_n_bytes > 0 else 0
     trace_start = max(0, n - trace_n)
@@ -1283,6 +1319,9 @@ def run_layer4_b12_b13(
             return _run_cpp_b12_b13(
                 so_path, bodies, lm_probs_u16, ppmd_logp_u8, fw_probs_u16,
                 adaptive_tau, table_bits, trace_start, trace_n,
+                stream_ppmd_order=stream_ppmd_order,
+                stream_ppmd_mem_mb=stream_ppmd_mem_mb,
+                stream_ppmd_use_disk=stream_ppmd_use_disk,
             )
 
     if not _HAS_NUMBA:
