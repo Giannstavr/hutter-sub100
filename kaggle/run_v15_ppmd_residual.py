@@ -908,7 +908,7 @@ def run_benchmark(
     qat_frac: float = 0.25,
     adaptive_tau: float = 7.5,
     layer4_table_bits: int = 22,
-    layer1: str = "v19",
+    layer1: str = "v20",
     ppmd_mem_mb: int = 256,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
@@ -918,6 +918,7 @@ def run_benchmark(
     from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
     from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
     from src.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
+    from src.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
     from src.layer3_b10_b11 import run_layer3_b10_b11
     from src.layer4_b12_b14 import (
         compile_layer4_cpp,
@@ -941,7 +942,11 @@ def run_benchmark(
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
     t0 = time.time()
-    if layer1.lower() == "v19":
+    if layer1.lower() == "v20":
+        cfg20 = Layer1V20Config()
+        streams = encode_layer1_v20(raw, cfg20, verbose=False)
+        assert decode_layer1_v20(streams, cfg20) == raw, "V20 bit-exact check FAILED!"
+    elif layer1.lower() == "v19":
         cfg19 = Layer1V19Config()
         streams = encode_layer1_v19(raw, cfg19, verbose=False)
         assert decode_layer1_v19(streams, cfg19) == raw, "V19 bit-exact check FAILED!"
@@ -1254,7 +1259,7 @@ def main() -> None:
     ap.add_argument("--qat-frac", type=float, default=0.25)
     ap.add_argument("--adaptive-tau", type=float, default=7.5)
     ap.add_argument("--layer4-table-bits", type=int, default=22)
-    ap.add_argument("--layer1", type=str, default="v19", choices=["v16", "v17", "v18", "v19"])
+    ap.add_argument("--layer1", type=str, default="v20", choices=["v16", "v17", "v18", "v19", "v20"])
     ap.add_argument("--ppmd-mem-mb", type=int, default=256)
     args = ap.parse_args()
     run_benchmark(

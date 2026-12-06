@@ -3,10 +3,10 @@
 **Goal:** Build our own clean, fast, custom Hutter Prize compressor (`V17` Byte Mode + Looped Hybrid Transformer + `SEMCACHE`/RetoMaton + Fast-Weights + AVX2 Classical Bit-Mixer + Continuous `BITLSTM`) brick by brick, porting every high-ROI compression advantage from `cmix-neif 2.0` and `Ex-Girlfriend 2.0` without legacy bloat — and going beyond them — to beat **`92.45 MB`** (`cmix-neif 2.0` `93.39 MB` - 1%) inside **1 CPU core, ≤ 10 GiB RAM, ≤ 50h**.
 
 **Current Verified Baselines:**
-- **Layer 1 (`100 MB strat100 = 1/10th enwik9`):** `V16` `18,339,043 B` → `V17` `18,269,250 B` → `V18` `18,199,724 B` → **`V19` `18,172,482 B` (`1.4821 bpb`, `-27.2 KB` vs `V18` / `-166.6 KB` vs `V16`, `-1.71 MB` bodies, 100% bit-exact!)**
-- **Layer 1 (`1,000 MB enwik9`):** **`V19`** = **100% BIT-EXACT on all `1,000,000,000 B`**, **`350.00 MB` bodies** (`-18.36 MB` / `-4.98%` vs `V18`, **`-51.63 MB` / `-12.86%` vs `V16`**!), **`-1.37 MB` Zstd-6 vs `V18`** (`-4.13 MB` vs `V16`), **`dec=150.5s` (`6.65 MB/s` = 2.5 min for full 1 GB!)**
-- **Full Stack (`25 MB enwik8`, `2× T4`, `1.79M` INT4 `3.08 b/p`):** **`2.8277 bpb_stream`** (`-24.39%` vs `PPMd O12`) — `V18 + B5–B14 v3`; `V19` wired into Kaggle runner!
-- **Layer 4 (`strat10` `V19`, standalone NO LM/PPMd):** **`B12+B13 v3` = `1,589,937 B` (`1.5526 bpb_raw`, `-1,036 B` vs `V18`!)** — 100% verified NOT noisy!
+- **Layer 1 (`100 MB strat100 = 1/10th enwik9`):** `V16` `18,339,043 B` → `V17` `18,269,250 B` → `V18` `18,199,724 B` → `V19` `18,172,482 B` → **`V20` `18,165,573 B` (`1.4816 bpb` @ 128 MB PPMd) / `17,781,129 B` (`1.4502 bpb` @ 256 MB PPMd!!), `dec=16.1s` (`6.10 MB/s`), 100% bit-exact!**
+- **Layer 1 (`200 MB enwik9` Global Single-Pass vs `2×100 MB`):** **`1×200 MB` Global `V20` = `40,954,940 B` (`1.6382 bpb`) vs `2×100 MB` `41,424,683 B` → `-469,743 B` (`-0.0188 bpb`, `-92.7 KB` dict + `-114.5 KB` other side + `-262.6 KB` PPMd; 100% bit-exact!)** — projects **`~-4.0 to -6.5 MB` FREE WIN** going `10×100 MB → 1×1,000 MB` global!
+- **Layer 1 (`1,000 MB enwik9`):** **`V19`** = **100% BIT-EXACT on all `1,000,000,000 B`**, **`350.00 MB` bodies** (`-18.36 MB` / `-4.98%` vs `V18`, **`-51.63 MB` / `-12.86%` vs `V16`**!), **`-1.37 MB` Zstd-6 vs `V18`** (`-4.13 MB` vs `V16`), **`dec=150.5s` (`6.65 MB/s`)**; `V20` strips another `~-1.7 MB` bodies (`~348.3 MB`)!
+- **Full Stack (`25 MB enwik8`, `2× T4`, `1.79M` INT4 `3.08 b/p`):** **`2.8277 bpb_stream`** (`-24.39%` vs `PPMd O12`) — `V18 + B5–B14 v3`; **`V20` wired as default in Kaggle runner!**
 
 ---
 
@@ -55,3 +55,5 @@
 | 2026-12-06 | **FULL STACK: `V18 + B5/B6(MHA+VE)/B7/B9 + B10/B11 + B12/B13/B14 v3`** (`949110b`) | **`25 MB enwik8`** | **`2.8277`** | **`-24.39%`** | `1.79M` (`2.06 MB` INT4!) | **NEW RECORD!** `B10` `-0.0317`, `B11` `-0.0170`, `B12+B13` **`-0.0454`** (`12×` Legacy!), `B14` `-0.0080` (`INT8 -0.0076`, `60.7 KB/s` 1-core!), `3.08 b/p`! |
 | 2026-12-06 | **Layer 1 `V19` (`src/layer1_v19.py`)** | **`100 MB strat100`** | **`1.4821`** *(total)* | **`-27.2 KB` vs `V18`** | `0` | **`18,172,482 B`** (`-166.6 KB` vs `V16`), `-1.71 MB` bodies; **`B12+B13` verified `-1,036 B` on `strat10` (NOT noisy!)** |
 | 2026-12-06 | **Layer 1 `V19` FULL 1 GB** | **`1,000 MB enwik9`** | — | **`-4.98%` bodies** | `0` | **100% BIT-EXACT**, **`350.00 MB` bodies (`-51.63 MB` vs `V16`!)**, **`-1.37 MB` Zstd-6 vs `V18`**, **`dec=150.5s` (`6.65 MB/s`)**! |
+| 2026-12-06 | **Layer 1 `V20` (`V19 + V20-A` Taxobox Tree + SuccBox)** | **`100 MB strat100`** | **`1.4502`** *(256MB)* | **`-6.9 KB` vs `V19`** | `0` | **`17,781,129 B`** (`18,165,573 B` @ 128MB, `741` zero-bit taxo predictions!), `dec=16.1s` (`6.10 MB/s`), **100% EXACT**! |
+| 2026-12-06 | **Global Single-Pass `V20` (`1×200M` vs `2×100M`)** | **`200 MB enwik9`** | **`1.6382`** *(256MB)* | **`-469.7 KB`!** | `0` | **`40,954,940 B`** vs `41,424,683 B` (`-262.6 KB` PPMd + `-207.2 KB` side), **100% EXACT** (`~-4 to -6.5 MB` on full 1 GB)! |
