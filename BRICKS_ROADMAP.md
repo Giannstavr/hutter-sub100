@@ -51,5 +51,5 @@
 | 2026-12-05 | **Layer 1 `V17` (`V16 + B1+`)** | **`1,000 MB enwik9`** | — | `-8.29%` bodies | `0` | **100% bit-exact**, `-33.28 MB` bodies, `-2.76 MB` Zstd-6 |
 | 2026-12-06 | **Bricks `B12+B13+B14` v3 (no LM/PPMd!)** | `strat10` `V18` | **`3.3549`** | **`-4.84%`** | `0` *(no LM)* | O5+O8, 2-way Match (`40.1%`), `rate_lut`, L1 AdaGrad! |
 | 2026-12-06 | **Layer 1 `V18` (`V17 + FC-Dict + YrNums`)** | **`100 MB strat100`** | **`1.4844`** *(total)* | `-139.3 KB` vs `V16` | `0` | **`18,199,724 B`**, `dec=11.5s` (`8.53 MB/s`), **100% EXACT**! |
-| *Running* | **`V16 + B5/B6(GQA-2)/B7/B9`** (`ae91028`) | `25 MB enwik8` | *running...* | — | `1.54M` | Interactive `2× T4` (`eff_B=32`) |
-| *Next* | **Representative `100 MB` (`1/10 enwik9`) + `V17 + B12-B14 + B10 + B11`** | **`100 MB` mixed `enwik9`** | *planned* | — | — | True 1/10th `enwik9` proxy (prose + Rambot + tables!) |
+| 2026-12-06 | `V16 + B5/B6(GQA-2)/B7/B9` (`ae91028`, `2× T4`) | `25 MB enwik8` | `2.8776` | `-23.01%` | `1.54M` (`1.61 MB` INT4!) | `3.09 b/p` (`28.3%` zeros), `18.4m`; old 8-in mixer only `-0.0039`! |
+| *Next* | **FULL STACK: `V18 + B5/B6(MHA+VE)/B7/B9 + B10/B11 + B12/B13/B14 v3`** | **`25 MB enwik8`** | *ready* | — | `1.79M` (INT4) | Full `0 B` Layer 3 + AVX2 Layer 4 v3 showdown! |
