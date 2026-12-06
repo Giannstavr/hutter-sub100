@@ -915,9 +915,13 @@ static void run_layer4_b12_b13_impl(
 #ifdef ENABLE_STREAM_PPMD
         else if (ppmd_live) {
             for (int j = 0; j < 256; ++j) {
-                if (ppmd_p[j] > pmax) pmax = ppmd_p[j];
+                float pv = ppmd_p[j];
+                ppmd_tree[256 + j] = pv;
+                if (pv > pmax) pmax = pv;
             }
-            build_bit_tree(ppmd_p, ppmd_tree);
+            for (int j = 255; j >= 1; --j) {
+                ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
+            }
         }
 #endif
         if (has_fw) {
@@ -1029,16 +1033,20 @@ static void run_layer4_b12_b13_impl(
         h_nc[50] = hash_mix(wh[0], ((uint64_t)br.top_type() << 8) | br.depth_bin());
         h_nc[51] = splitmix64(((uint64_t)prev1 << 8) | ((uint64_t)prev_cls2 << 3) | (uint64_t)prev_cls3 | 0xF5000000ULL);
 
-        // High-nibble 16-byte cache-block bases + FREE Slot-0 collision tag!
+        // High-nibble 16-byte cache-block bases + PARALLEL PREFETCH (Memory-Level Parallelism!)
+        uint8_t tag_nc[N_NC];
         for (int j = 0; j < N_NC; ++j) {
             uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
             blk_base[j] = b0;
             uint8_t tag = (uint8_t)((h_nc[j] >> 32) & 0xFFu);
-            if (tag == 0) tag = 1;
-            uint8_t* ptr = &nc_tab[j][b0];
-            if (ptr[0] != tag) {
+            tag_nc[j] = (tag == 0) ? 1 : tag;
+            __builtin_prefetch(&nc_tab[j][b0], 1, 1);
+        }
+        for (int j = 0; j < N_NC; ++j) {
+            uint8_t* ptr = &nc_tab[j][blk_base[j]];
+            if (__builtin_expect(ptr[0] != tag_nc[j], 0)) {
                 std::memset(ptr + 1, 0, 15);
-                ptr[0] = tag;
+                ptr[0] = tag_nc[j];
             }
         }
 
@@ -1064,11 +1072,14 @@ static void run_layer4_b12_b13_impl(
                     uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 4;
                     blk_base[j] = b0;
                     uint8_t tag = (uint8_t)((hl >> 32) & 0xFFu);
-                    if (tag == 0) tag = 1;
-                    uint8_t* ptr = &nc_tab[j][b0];
-                    if (ptr[0] != tag) {
+                    tag_nc[j] = (tag == 0) ? 1 : tag;
+                    __builtin_prefetch(&nc_tab[j][b0], 1, 1);
+                }
+                for (int j = 0; j < N_NC; ++j) {
+                    uint8_t* ptr = &nc_tab[j][blk_base[j]];
+                    if (__builtin_expect(ptr[0] != tag_nc[j], 0)) {
                         std::memset(ptr + 1, 0, 15);
-                        ptr[0] = tag;
+                        ptr[0] = tag_nc[j];
                     }
                 }
                 sub_node = 1;
@@ -1281,7 +1292,7 @@ static void run_layer4_b12_b13_impl(
                     float w_eff = clampf(W1_base[m] + w1a[m], 0.05f, 1.5f);
                     float e_e2e = 0.50f * e_local + 0.50f * e_bay * (w_eff * (float)M0 * 0.5f);
                     float step = -kLr0[m] * decay * e_e2e;
-                    if (std::fabs(step) > 2e-5f) {
+                    if (std::fabs(step) > 4e-5f) {
                         axpy64_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 64], xt, step, 4.0f);
                     }
                 }

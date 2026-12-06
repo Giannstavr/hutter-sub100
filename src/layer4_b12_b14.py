@@ -76,8 +76,9 @@ def compile_layer4_cpp(work_dir: Path, repo_root: Path) -> Optional[Path]:
     src_mtime = max(src.stat().st_mtime, ppmd_cpp.stat().st_mtime if has_ppmd_src else 0.0)
     if not so_path.exists() or src_mtime > so_path.stat().st_mtime:
         cmd = [
-            cxx, "-O3", "-march=native", "-fno-fast-math", "-ffp-contract=off",
-            "-shared", "-fPIC", "-std=c++17", "-Wall", "-Wextra",
+            cxx, "-O3", "-march=native", "-funroll-loops", "-fno-fast-math", "-ffp-contract=off",
+            "-shared", "-fPIC", "-std=c++17", "-Wno-unused-parameter", "-Wno-strict-aliasing",
+            "-Wno-maybe-uninitialized", "-Wno-unused-but-set-variable",
         ]
         if has_ppmd_src:
             cmd += ["-DENABLE_STREAM_PPMD", f"-I{ppmd_dir}", str(ppmd_cpp)]

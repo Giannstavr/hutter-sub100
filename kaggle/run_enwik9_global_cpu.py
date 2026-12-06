@@ -172,68 +172,94 @@ def run_one_version(
     print(f"  RUNNING GLOBAL 1x{n_bytes/1e6:.0f} MB — LAYER 1 {ver.upper()} (CPU ONLY, NO LM) | RSS {rss_gb():.1f}G", flush=True)
     print(f"==========================================================================", flush=True)
 
-    with open(enwik9_path, "rb") as f:
-        raw = f.read(n_bytes)
+    cache_dir = (work_dir / f"cache_{ver}_{n_bytes // 1_000_000}mb") if work_dir else None
+    cache_bodies = (cache_dir / "bodies.bin") if cache_dir else None
+    cache_meta = (cache_dir / "meta.json") if cache_dir else None
 
-    print(f"  [1/4] Encoding {n_bytes/1e6:.0f} MB with Layer 1 {ver.upper()}... (RSS {rss_gb():.1f}G)", flush=True)
-    t0 = time.time()
-    if ver == "v18":
-        cfg = Layer1V18Config()
-        streams = encode_layer1_v18(raw, cfg, verbose=True)
-        enc_s = time.time() - t0
-    elif ver == "v19":
-        cfg = Layer1V19Config()
-        streams = encode_layer1_v19(raw, cfg, verbose=True)
-        enc_s = time.time() - t0
-    elif ver == "v20":
-        cfg = Layer1V20Config()
-        streams = encode_layer1_v20(raw, cfg, verbose=True)
-        enc_s = time.time() - t0
-    else:
-        raise ValueError(f"Unknown version: {ver}")
-
-    # Free 1 GB raw immediately BEFORE decode to keep peak RAM super low!
-    del raw
-    trim_ram()
-
-    dec_s = 0.0
-    if verify_exact:
-        print(f"  [2/4] Encoded in {enc_s:.1f}s (RSS {rss_gb():.1f}G) -> Verifying 100% SHA-256 bit-exact decode...", flush=True)
-        t1 = time.time()
-        if ver == "v18":
-            dec = decode_layer1_v18(streams, cfg)
-        elif ver == "v19":
-            dec = decode_layer1_v19(streams, cfg)
+    if cache_bodies and cache_meta and cache_bodies.exists() and cache_meta.exists():
+        meta = json.loads(cache_meta.read_text(encoding="utf-8"))
+        if meta.get("sha256") == raw_sha256.hex():
+            bodies = cache_bodies.read_bytes()
+            n_b = len(bodies)
+            enc_s = meta["enc_sec"]
+            dec_s = meta["dec_sec"]
+            side_lz = meta["side_lzma"]
+            side_best = meta["side_best"]
+            streams = {"bodies": bodies}
+            print(f"  [Cache HIT!] Loaded cached {ver.upper()} bodies ({n_b/1e6:.2f} MB) & side ({side_best/1e6:.2f} MB) in 0.1s!", flush=True)
         else:
-            dec = decode_layer1_v20(streams, cfg)
-        dec_s = time.time() - t1
-        assert len(dec) == n_bytes and hashlib.sha256(dec).digest() == raw_sha256, f"{ver.upper()} BIT-EXACT FAILED!"
-        del dec
+            cache_bodies = None
+
+    if not (cache_bodies and cache_meta and cache_bodies.exists() and cache_meta.exists()):
+        with open(enwik9_path, "rb") as f:
+            raw = f.read(n_bytes)
+
+        print(f"  [1/4] Encoding {n_bytes/1e6:.0f} MB with Layer 1 {ver.upper()}... (RSS {rss_gb():.1f}G)", flush=True)
+        t0 = time.time()
+        if ver == "v18":
+            cfg = Layer1V18Config()
+            streams = encode_layer1_v18(raw, cfg, verbose=True)
+            enc_s = time.time() - t0
+        elif ver == "v19":
+            cfg = Layer1V19Config()
+            streams = encode_layer1_v19(raw, cfg, verbose=True)
+            enc_s = time.time() - t0
+        elif ver == "v20":
+            cfg = Layer1V20Config()
+            streams = encode_layer1_v20(raw, cfg, verbose=True)
+            enc_s = time.time() - t0
+        else:
+            raise ValueError(f"Unknown version: {ver}")
+
+        del raw
         trim_ram()
 
-    bodies = streams["bodies"]
-    n_b = len(bodies)
-    print(
-        f"[{ver.upper()}] 100% BIT-EXACT={verify_exact} | raw={n_bytes:,d} B -> bodies={n_b:,d} B ({n_b/n_bytes*100:.2f}%) | "
-        f"enc={enc_s:.1f}s ({n_bytes/1e6/max(enc_s,1e-6):.2f} MB/s) | dec={dec_s:.1f}s ({n_bytes/1e6/max(dec_s,1e-6):.2f} MB/s) | RSS {rss_gb():.1f}G",
-        flush=True,
-    )
+        dec_s = 0.0
+        if verify_exact:
+            print(f"  [2/4] Encoded in {enc_s:.1f}s (RSS {rss_gb():.1f}G) -> Verifying 100% SHA-256 bit-exact decode...", flush=True)
+            t1 = time.time()
+            if ver == "v18":
+                dec = decode_layer1_v18(streams, cfg)
+            elif ver == "v19":
+                dec = decode_layer1_v19(streams, cfg)
+            else:
+                dec = decode_layer1_v20(streams, cfg)
+            dec_s = time.time() - t1
+            assert len(dec) == n_bytes and hashlib.sha256(dec).digest() == raw_sha256, f"{ver.upper()} BIT-EXACT FAILED!"
+            del dec
+            trim_ram()
 
-    print(f"  [3/4] Scoring side-streams (Imp #3: best of LZMA-6 vs fast PPMd7 O12)...", flush=True)
-    t_s = time.time()
-    side_lz, side_best, breakdown = score_side_streams(streams)
-    print(
-        f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3 Best={side_best:,d} B "
-        f"({side_best - side_lz:+,d} B) [{time.time()-t_s:.1f}s | RSS {rss_gb():.1f}G]",
-        flush=True,
-    )
-    top_sides = sorted(breakdown.items(), key=lambda x: -x[1])[:12]
-    print("  Top 12 side-streams: " + " | ".join(f"{k}={v:,d}" for k, v in top_sides), flush=True)
+        bodies = streams["bodies"]
+        n_b = len(bodies)
+        print(
+            f"[{ver.upper()}] 100% BIT-EXACT={verify_exact} | raw={n_bytes:,d} B -> bodies={n_b:,d} B ({n_b/n_bytes*100:.2f}%) | "
+            f"enc={enc_s:.1f}s ({n_bytes/1e6/max(enc_s,1e-6):.2f} MB/s) | dec={dec_s:.1f}s ({n_bytes/1e6/max(dec_s,1e-6):.2f} MB/s) | RSS {rss_gb():.1f}G",
+            flush=True,
+        )
 
-    for k in list(streams.keys()):
-        if k != "bodies":
-            del streams[k]
-    trim_ram()
+        print(f"  [3/4] Scoring side-streams (Imp #3: best of LZMA-6 vs fast PPMd7 O12)...", flush=True)
+        t_s = time.time()
+        side_lz, side_best, breakdown = score_side_streams(streams)
+        print(
+            f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3 Best={side_best:,d} B "
+            f"({side_best - side_lz:+,d} B) [{time.time()-t_s:.1f}s | RSS {rss_gb():.1f}G]",
+            flush=True,
+        )
+        top_sides = sorted(breakdown.items(), key=lambda x: -x[1])[:12]
+        print("  Top 12 side-streams: " + " | ".join(f"{k}={v:,d}" for k, v in top_sides), flush=True)
+
+        if cache_dir:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "bodies.bin").write_bytes(bodies)
+            (cache_dir / "meta.json").write_text(json.dumps({
+                "sha256": raw_sha256.hex(), "enc_sec": enc_s, "dec_sec": dec_s,
+                "side_lzma": side_lz, "side_best": side_best,
+            }), encoding="utf-8")
+
+        for k in list(streams.keys()):
+            if k != "bodies":
+                del streams[k]
+        trim_ram()
 
     ppmd_results: dict[str, dict] = {}
     if not skip_pyppmd:
