@@ -92,22 +92,24 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 class MQARoPEWindowMixer(nn.Module):
     """Grouped-Query Attention (n_kv_heads=2 by default) + Value Embeddings + RoPE."""
 
-    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int = 2) -> None:
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int = 0) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        # Use full MHA at small scale (d<=256) for max capacity, GQA-2 at large scale (d>256) for KV-cache savings
+        if n_kv_heads <= 0:
+            n_kv_heads = n_heads if d_model <= 256 else 2
         self.n_kv_heads = n_kv_heads if (n_heads % n_kv_heads == 0) else 1
         self.n_rep = n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
         self.norm = RMSNorm(d_model)
         self.q_proj = QATLinear(d_model, d_model, bias=False)
-        # B6: GQA (2 shared KV heads across 6 Q heads -> sharper than 1-head MQA, still 3x smaller KV cache!)
         self.kv_proj = QATLinear(d_model, 2 * self.n_kv_heads * self.head_dim, bias=False)
         self.out_proj = QATLinear(d_model, d_model, bias=False)
-        # B6: Value Embedding (Modded-NanoGPT)
+        # B6: Value Embedding (Modded-NanoGPT) — start gate low (-3.0 -> 4.7%) so step 0 stays clean!
         self.val_emb = nn.Embedding(256, self.n_kv_heads * self.head_dim)
         nn.init.normal_(self.val_emb.weight, std=0.02)
-        self.ve_gate = nn.Parameter(torch.tensor(0.25))
+        self.ve_gate = nn.Parameter(torch.tensor(-3.0))
 
     def forward(
         self,
