@@ -32,8 +32,10 @@ import numpy as np
 # Fast Standalone C++ PPMd Scorer (supports O12..O25 up to 1.5+ GB RAM!)
 # ---------------------------------------------------------------------------
 _PPMD_SCORER_CPP = r"""
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 #include "ppmd.h"
 
@@ -50,7 +52,7 @@ extern bool mmap_to_disk;
 
 extern "C" {
 
-double score_ppmd_stream(const uint8_t* data, int64_t n, int order, int mem_mb) {
+double score_ppmd_stream(const uint8_t* data, int64_t n, int order, int mem_mb, int verbose) {
     if (n <= 0) return 0.0;
     PPMD::mmap_to_disk = false;
     unsigned int byte_ctx = 0;
@@ -61,6 +63,10 @@ double score_ppmd_stream(const uint8_t* data, int64_t n, int order, int mem_mb) 
     const double inv_ln2 = 1.0 / std::log(2.0);
     float cur_p[256];
     for (int j = 0; j < 256; ++j) cur_p[j] = 1.0f / 256.0f;
+
+    auto t0 = std::chrono::steady_clock::now();
+    int64_t step = (n >= 20) ? (n / 20) : n;
+    int64_t next_report = step;
 
     for (int64_t i = 0; i < n; ++i) {
         uint8_t b = data[i];
@@ -73,6 +79,24 @@ double score_ppmd_stream(const uint8_t* data, int64_t n, int order, int mem_mb) 
         ppmd.ByteUpdate();
         const auto& probs = ppmd.BytePredict();
         for (int j = 0; j < 256; ++j) cur_p[j] = probs[j];
+
+        if (verbose && (i + 1 >= next_report || i + 1 == n)) {
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double pct = 100.0 * (double)(i + 1) / (double)n;
+            int filled = (int)(pct / 5.0 + 0.5);
+            char bar[21];
+            for (int k = 0; k < 20; ++k) bar[k] = (k < filled) ? '#' : '.';
+            bar[20] = '\0';
+            double mb_s = ((double)(i + 1) / 1e6) / (dt > 1e-6 ? dt : 1e-6);
+            double eta_s = (dt > 1e-6 && i + 1 < n) ? dt * ((double)(n - i - 1) / (double)(i + 1)) : 0.0;
+            double bpb = total_bits / (double)(i + 1);
+            std::printf(
+                "    [PPMd O%d %dMB] [%s] %5.1f%% (%6.2f/%6.2f MB) | %.4f bpb_s | %.2f MB/s | ETA %.1fm\n",
+                order, mem_mb, bar, pct, (double)(i + 1) / 1e6, (double)n / 1e6, bpb, mb_s, eta_s / 60.0
+            );
+            std::fflush(stdout);
+            next_report += step;
+        }
     }
     return total_bits;
 }
@@ -82,24 +106,26 @@ double score_ppmd_stream(const uint8_t* data, int64_t n, int order, int mem_mb) 
 
 
 def compile_ppmd_scorer(work_dir: Path, repo_root: Path) -> ctypes.CDLL:
-    so_path = work_dir / "libppmd_scorer_cpu.so"
+    so_path = work_dir / "libppmd_scorer_cpu_v2.so"
     if not so_path.exists():
-        cmix_src = repo_root / "reference_compressors" / "cmix" / "src"
-        cpp_file = work_dir / "ppmd_scorer_cpu.cpp"
+        ppmd_dir = repo_root / "src" / "cpp_ppmd"
+        if not (ppmd_dir / "ppmd.cpp").exists():
+            raise FileNotFoundError(f"Missing {ppmd_dir / 'ppmd.cpp'}")
+        cpp_file = work_dir / "ppmd_scorer_cpu_v2.cpp"
         cpp_file.write_text(_PPMD_SCORER_CPP, encoding="utf-8")
         cmd = [
             "g++", "-O3", "-march=native", "-shared", "-fPIC", "-std=c++17",
-            f"-I{cmix_src}", f"-I{cmix_src / 'models'}",
+            f"-I{ppmd_dir}",
+            str(ppmd_dir / "ppmd.cpp"),
             str(cpp_file),
-            str(cmix_src / "models" / "ppmd.cpp"),
-            str(cmix_src / "ppmd" / "Model.cpp"),
             "-o", str(so_path),
         ]
-        print(f"[Build] Compiling C++ PPMd scorer: {' '.join(cmd)}", flush=True)
+        print(f"[Build] Compiling Real C++ PPMd scorer (src/cpp_ppmd)...", flush=True)
         subprocess.run(cmd, check=True)
+        print(f"[Build] Compiled {so_path} OK!", flush=True)
     lib = ctypes.CDLL(str(so_path))
     lib.score_ppmd_stream.argtypes = [
-        ctypes.POINTER(ctypes.c_uint8), ctypes.c_int64, ctypes.c_int, ctypes.c_int
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int
     ]
     lib.score_ppmd_stream.restype = ctypes.c_double
     return lib
@@ -135,13 +161,13 @@ def find_or_download_enwik9(repo_root: Path, work_dir: Path) -> Path:
     return out_path
 
 
-def score_ppmd_bytes(lib: ctypes.CDLL | None, data: bytes, order: int, mem_mb: int) -> int:
+def score_ppmd_bytes(lib: ctypes.CDLL | None, data: bytes, order: int, mem_mb: int, verbose: bool = False) -> int:
     if not data:
         return 0
     if lib is not None:
         arr = np.frombuffer(data, dtype=np.uint8)
         bits = lib.score_ppmd_stream(
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), len(arr), order, mem_mb
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), len(arr), order, mem_mb, 1 if verbose else 0
         )
         return int((bits + 7.999999) // 8) + 8
     import pyppmd
@@ -152,18 +178,27 @@ def score_side_streams(lib: ctypes.CDLL | None, streams: dict[str, bytes]) -> tu
     lz_tot = 0
     best_tot = 0
     breakdown: dict[str, int] = {}
-    for k, v in sorted(streams.items()):
-        if k == "bodies":
-            continue
+    items = [(k, v) for k, v in sorted(streams.items()) if k != "bodies"]
+    n_tot = len(items)
+    t0 = time.time()
+    for idx, (k, v) in enumerate(items, 1):
         if not v:
             breakdown[k] = 0
             continue
         lz = len(lzma.compress(v, preset=6))
-        pm = score_ppmd_bytes(lib, v, order=12, mem_mb=64)
+        pm = score_ppmd_bytes(lib, v, order=12, mem_mb=64, verbose=False)
         b = min(lz, pm)
+        winner = "PPMd" if pm < lz else "LZMA"
         lz_tot += lz
         best_tot += b
         breakdown[k] = b
+        if len(v) >= 200_000 or idx == n_tot:
+            pct = 100.0 * idx / max(n_tot, 1)
+            bar = "#" * int(pct // 5) + "." * (20 - int(pct // 5))
+            print(
+                f"    [Side {idx:2d}/{n_tot:2d}] [{bar}] {k:<16s} raw={len(v)/1e6:6.2f}MB -> {b/1e6:5.2f}MB ({winner}) [{time.time()-t0:.1f}s]",
+                flush=True,
+            )
     return lz_tot, best_tot, breakdown
 
 
@@ -185,12 +220,14 @@ def run_one_version(
     print(f"  RUNNING GLOBAL 1x{len(raw)/1e6:.0f} MB — LAYER 1 {ver.upper()} (CPU ONLY, NO LM)", flush=True)
     print(f"==========================================================================", flush=True)
 
+    print(f"  [1/4] Encoding {len(raw)/1e6:.0f} MB with Layer 1 {ver.upper()}...", flush=True)
     t0 = time.time()
     if ver == "v18":
         cfg = Layer1V18Config()
         streams = encode_layer1_v18(raw, cfg, verbose=True)
         enc_s = time.time() - t0
         if verify_exact:
+            print(f"  [2/4] Encoded in {enc_s:.1f}s -> Verifying 100% bit-exact decode...", flush=True)
             t1 = time.time()
             dec = decode_layer1_v18(streams, cfg)
             dec_s = time.time() - t1
@@ -203,6 +240,7 @@ def run_one_version(
         streams = encode_layer1_v19(raw, cfg, verbose=True)
         enc_s = time.time() - t0
         if verify_exact:
+            print(f"  [2/4] Encoded in {enc_s:.1f}s -> Verifying 100% bit-exact decode...", flush=True)
             t1 = time.time()
             dec = decode_layer1_v19(streams, cfg)
             dec_s = time.time() - t1
@@ -215,6 +253,7 @@ def run_one_version(
         streams = encode_layer1_v20(raw, cfg, verbose=True)
         enc_s = time.time() - t0
         if verify_exact:
+            print(f"  [2/4] Encoded in {enc_s:.1f}s -> Verifying 100% bit-exact decode...", flush=True)
             t1 = time.time()
             dec = decode_layer1_v20(streams, cfg)
             dec_s = time.time() - t1
@@ -252,8 +291,9 @@ def run_one_version(
 
     ppmd_results: dict[str, dict] = {}
     for order, mem_mb in ppmd_configs:
+        print(f"  -> Scoring {n_b/1e6:.2f} MB bodies with Real C++ PPMd O{order} ({mem_mb} MB)...", flush=True)
         tp = time.time()
-        pb = score_ppmd_bytes(ppmd_lib, bodies, order=order, mem_mb=mem_mb)
+        pb = score_ppmd_bytes(ppmd_lib, bodies, order=order, mem_mb=mem_mb, verbose=True)
         dt = time.time() - tp
         tot = pb + side_best
         bpb_s = pb * 8.0 / max(n_b, 1)
