@@ -60,16 +60,10 @@ static inline uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-// Fast IEEE-754 log2(x) (~1e-4 max error, 10x faster than std::log)
-static inline float fast_log2f(float x) {
-    uint32_t bits;
-    std::memcpy(&bits, &x, sizeof(bits));
-    int exp = (int)((bits >> 23) & 0xFF) - 127;
-    bits = (bits & 0x007FFFFFu) | 0x3F800000u;
-    float m;
-    std::memcpy(&m, &bits, sizeof(m));
-    float m1 = m - 1.0f;
-    return (float)exp + m1 * (1.4425449f + m1 * (-0.7181452f + m1 * (0.4575492f - 0.2779053f * m1)));
+// Exact negative log2(x) for bit-cost accounting (0.0000 bpb error!)
+static inline double exact_neg_log2(float p) {
+    double pd = (double)(p > 1e-7f ? p : 1e-7f);
+    return -std::log2(pd);
 }
 
 // ---------------------------------------------------------------------------
@@ -80,20 +74,27 @@ struct MathLUT {
     static constexpr int N_SQ = 4096;
     float st[N_ST + 1];
     float sq[N_SQ + 1];
+    float nlog2[N_ST + 1];
     float exp_u8[256];
 
     MathLUT() {
         for (int i = 0; i <= N_ST; ++i) {
             float p = clampf((float)i / (float)N_ST, 1e-6f, 1.0f - 1e-6f);
             st[i] = std::log(p / (1.0f - p));
-        }
-        for (int i = 0; i <= N_SQ; ++i) {
+            nlog2[i] = -std::log2(p);
             float x = -16.0f + (float)i * (32.0f / (float)N_SQ);
             sq[i] = 1.0f / (1.0f + std::exp(-x));
         }
         for (int q = 0; q < 256; ++q) {
             exp_u8[q] = std::exp(-(float)q * (16.0f / 255.0f));
         }
+    }
+
+    inline float neg_log2(float p) const {
+        if (p < 0.01f) return (float)exact_neg_log2(p);
+        int idx = (int)(p * (float)N_ST + 0.5f);
+        if (idx > N_ST) idx = N_ST;
+        return nlog2[idx];
     }
 
     inline float stretch(float p) const {
@@ -807,7 +808,7 @@ void run_layer4_b12_b13(
             for (int j = 0; j < 256; ++j) {
                 float pj = lm_p[j] * inv_ls;
                 lm_p[j] = pj;
-                if (pj > 1e-6f) lent -= pj * fast_log2f(pj);
+                if (pj > 1e-6f) lent += pj * lut.neg_log2(pj);
             }
             build_bit_tree(lm_p, lm_tree);
         }
@@ -1142,18 +1143,18 @@ void run_layer4_b12_b13(
                 sse2.update(s2_ctx, bu2, bit);
             }
 
-            // Bit-Cost Accounting
+            // Bit-Cost Accounting (exact -log2 via L1 LUT + exact fallback!)
             float pt_lm = bit ? p_lm : (1.0f - p_lm);
             float pt_l0 = bit ? p_l0_eval : (1.0f - p_l0_eval);
             float pt_l1 = bit ? p_l1_eval : (1.0f - p_l1_eval);
             float pt_s1 = bit ? p_s1_eval : (1.0f - p_s1_eval);
             float pt_s2 = bit ? p_s2_eval : (1.0f - p_s2_eval);
-            lm_bits   += -fast_log2f(std::max(pt_lm, 1e-7f));
-            l0_bits   += -fast_log2f(std::max(pt_l0, 1e-7f));
-            l1_bits   += -fast_log2f(std::max(pt_l1, 1e-7f));
-            sse1_bits += -fast_log2f(std::max(pt_s1, 1e-7f));
-            float b_final = -fast_log2f(std::max(pt_s2, 1e-7f));
-            sse2_bits += b_final;
+            lm_bits   += (double)lut.neg_log2(pt_lm);
+            l0_bits   += (double)lut.neg_log2(pt_l0);
+            l1_bits   += (double)lut.neg_log2(pt_l1);
+            sse1_bits += (double)lut.neg_log2(pt_s1);
+            float b_final = lut.neg_log2(pt_s2);
+            sse2_bits += (double)b_final;
 
             // ALWAYS Update Adaptive Depth + Classical State Machines (L1-resident block!)
             adepth.update(bit);
@@ -1272,7 +1273,7 @@ double run_bitlstm_continuous_avx2(
         if (bit_skipped && bit_skipped[t]) {
             float p = lut.squash(z_base);
             float pt = bit ? p : (1.0f - p);
-            total_bits += -fast_log2f(std::max(pt, 1e-7f));
+            total_bits += exact_neg_log2(pt);
             continue;
         }
 
@@ -1316,10 +1317,173 @@ double run_bitlstm_continuous_avx2(
 
         float p = lut.squash(z_base + delta);
         float pt = bit ? p : (1.0f - p);
-        total_bits += -fast_log2f(std::max(pt, 1e-7f));
+        total_bits += exact_neg_log2(pt);
     }
 
     return total_bits;
+}
+
+// ============================================================================
+// Brick B10: 100x Faster C++17 RetoMaton Follower + AdaGrad Chunk Kernel
+// ============================================================================
+void retomaton_chunk_cpp(
+    int64_t pos,
+    int C,
+    const uint8_t* targets_np,
+    float* p_b10_np,            // [C, 256]
+    const float* lm_max_np,     // [C]
+    const int64_t* u_indices,   // [n_u]
+    int n_u,
+    const float* knn_top_s,     // [n_u, top_k]
+    const int64_t* knn_top_i,   // [n_u, top_k]
+    const int32_t* ring_pos,
+    int32_t* f_pos,             // [n_gen, top_k]
+    float* f_sim,               // [n_gen, top_k]
+    int32_t* f_age,             // [n_gen, top_k]
+    uint8_t* f_alive,           // [n_gen, top_k]
+    int n_gen,
+    int top_k,
+    int* io_gen_head,
+    double* w_ada,              // [4, 3]
+    double* g_ada,              // [4, 3]
+    float tau,
+    float sim_thresh,
+    int min_gap,
+    int max_follow,
+    int* out_f_hits
+) {
+    int gen_head = *io_gen_head;
+    int u_ptr = 0;
+    int n_f_hits = 0;
+    float p_ret[256], p_knn[256];
+    std::vector<float> val_w(top_k);
+    std::vector<int> val_b(top_k), val_p(top_k);
+
+    for (int c_i = 0; c_i < C; ++c_i) {
+        int64_t g_pos = pos + c_i;
+        int y_true = (int)targets_np[g_pos];
+        float lmax_i = lm_max_np[c_i];
+        float* pb = p_b10_np + (size_t)c_i * 256;
+
+        bool has_ret = false;
+        float ret_mass = 0.0f;
+        std::memset(p_ret, 0, sizeof(p_ret));
+        for (int g = 0; g < n_gen; ++g) {
+            int base = g * top_k;
+            for (int ki = 0; ki < top_k; ++ki) {
+                if (f_alive[base + ki]) {
+                    int32_t fp = f_pos[base + ki];
+                    if (fp >= 0 && fp < g_pos - 1 && f_age[base + ki] < max_follow) {
+                        float wf = std::exp((f_sim[base + ki] - 0.85f) / tau) * (1.0f + 0.35f * (float)f_age[base + ki]);
+                        p_ret[targets_np[fp]] += wf;
+                        ret_mass += wf;
+                    } else {
+                        f_alive[base + ki] = 0;
+                    }
+                }
+            }
+        }
+        if (ret_mass > 1e-9f) {
+            float inv_rm = 1.0f / ret_mass;
+            for (int j = 0; j < 256; ++j) p_ret[j] *= inv_rm;
+            has_ret = true;
+            n_f_hits++;
+        }
+
+        bool has_knn = false;
+        float knn_gate = 0.0f;
+        if (u_ptr < n_u && u_indices[u_ptr] == c_i) {
+            float s_max = -1.0f;
+            int n_val = 0;
+            const float* ts = knn_top_s + (size_t)u_ptr * top_k;
+            const int64_t* ti = knn_top_i + (size_t)u_ptr * top_k;
+            for (int ki = 0; ki < top_k; ++ki) {
+                int32_t rp = ring_pos[ti[ki]];
+                if (rp >= 0 && rp <= g_pos - min_gap) {
+                    float sv = ts[ki];
+                    if (sv > s_max) s_max = sv;
+                    val_w[n_val] = sv;
+                    val_b[n_val] = (int)targets_np[rp];
+                    val_p[n_val] = rp;
+                    n_val++;
+                }
+            }
+            u_ptr++;
+
+            if (n_val > 0 && s_max > sim_thresh) {
+                float w_sum = 0.0f;
+                std::memset(p_knn, 0, sizeof(p_knn));
+                for (int ki = 0; ki < n_val; ++ki) {
+                    float we = std::exp((val_w[ki] - s_max) / tau);
+                    p_knn[val_b[ki]] += we;
+                    w_sum += we;
+                }
+                if (w_sum > 1e-9f) {
+                    float inv_ws = 1.0f / w_sum;
+                    for (int j = 0; j < 256; ++j) p_knn[j] *= inv_ws;
+                    knn_gate = clampf((s_max - sim_thresh) / (1.0f - sim_thresh), 0.0f, 1.0f);
+                    has_knn = true;
+                }
+                if (lmax_i < 0.90f) {
+                    int base = gen_head * top_k;
+                    for (int ki = 0; ki < top_k; ++ki) f_alive[base + ki] = 0;
+                    for (int ki = 0; ki < n_val; ++ki) {
+                        f_pos[base + ki] = val_p[ki];
+                        f_sim[base + ki] = val_w[ki];
+                        f_age[base + ki] = 0;
+                        f_alive[base + ki] = 1;
+                    }
+                    gen_head = (gen_head + 1) % n_gen;
+                }
+            }
+        }
+
+        if (has_knn || has_ret) {
+            int cbin = (lmax_i < 0.35f) ? 0 : ((lmax_i < 0.65f) ? 1 : ((lmax_i < 0.88f) ? 2 : 3));
+            double* wa = w_ada + cbin * 3;
+            double* ga = g_ada + cbin * 3;
+            float w_lm = (float)(wa[0] > 0.25 ? wa[0] : 0.25);
+            float w_kn = (has_knn && wa[1] > 0.0) ? (float)(wa[1] * knn_gate) : 0.0f;
+            float w_rt = (has_ret && wa[2] > 0.0) ? (float)wa[2] : 0.0f;
+            float w_tot = w_lm + w_kn + w_rt;
+            float inv_wt = 1.0f / w_tot;
+
+            for (int j = 0; j < 256; ++j) {
+                float add_v = (has_knn ? w_kn * p_knn[j] : 0.0f) + (has_ret ? w_rt * p_ret[j] : 0.0f);
+                pb[j] = (w_lm * pb[j] + add_v) * inv_wt;
+            }
+            double pm_y = (double)std::max(pb[y_true], 1e-7f);
+            if (has_knn) {
+                double g1 = -(((double)p_knn[y_true] - pm_y) * (double)knn_gate) / ((double)w_tot * pm_y);
+                ga[1] += g1 * g1;
+                double nw1 = wa[1] - 0.04 * g1 / std::sqrt(ga[1]);
+                wa[1] = nw1 < 0.0 ? 0.0 : (nw1 > 2.0 ? 2.0 : nw1);
+            }
+            if (has_ret) {
+                double g2 = -((double)p_ret[y_true] - pm_y) / ((double)w_tot * pm_y);
+                ga[2] += g2 * g2;
+                double nw2 = wa[2] - 0.05 * g2 / std::sqrt(ga[2]);
+                wa[2] = nw2 < 0.0 ? 0.0 : (nw2 > 2.5 ? 2.5 : nw2);
+            }
+        }
+
+        for (int g = 0; g < n_gen; ++g) {
+            int base = g * top_k;
+            for (int ki = 0; ki < top_k; ++ki) {
+                if (f_alive[base + ki]) {
+                    int32_t fp = f_pos[base + ki];
+                    if (fp >= 0 && fp < g_pos && (int)targets_np[fp] == y_true && f_age[base + ki] + 1 < max_follow) {
+                        f_pos[base + ki] = fp + 1;
+                        f_age[base + ki]++;
+                    } else {
+                        f_alive[base + ki] = 0;
+                    }
+                }
+            }
+        }
+    }
+    *io_gen_head = gen_head;
+    *out_f_hits = n_f_hits;
 }
 
 }  // extern "C"

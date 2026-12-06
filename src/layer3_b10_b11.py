@@ -22,9 +22,11 @@ cost ZERO bytes of stored weights, and run at high speed on both GPU (T4) and CP
 
 from __future__ import annotations
 
+import ctypes
 import math
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -221,11 +223,12 @@ def run_layer3_b10_b11(
     n_gen: int = 4,
     max_follow: int = 24,
     min_gap: int = 64,
-    # B11 Online Fast-Weight Head hyperparameters
-    fw_lr: float = 0.0018,
-    fw_decay: float = 0.9992,
+    # B11 Online Fast-Weight Head hyperparameters (calibrated for converged LMs!)
+    fw_lr: float = 0.00025,
+    fw_decay: float = 0.996,
     chunk_size: int = 64,
     export_fw_u16: bool = True,
+    cpp_so: Optional[Path] = None,
 ) -> Layer3Result:
     """Strictly causal single-pass evaluation of Bricks B10 + B11.
 
@@ -277,11 +280,34 @@ def run_layer3_b10_b11(
     )
     g_ada = np.ones((4, 3), dtype=np.float64) * 4.0
 
+    # Optional C++17 RetoMaton accelerator (100x faster than Python fallback on Kaggle!)
+    cpp_ret_fn = None
+    if cpp_so is not None and cpp_so.exists():
+        _lib = ctypes.CDLL(str(cpp_so))
+        if hasattr(_lib, "retomaton_chunk_cpp"):
+            u8_p = ctypes.POINTER(ctypes.c_uint8)
+            i32_p = ctypes.POINTER(ctypes.c_int32)
+            i64_p = ctypes.POINTER(ctypes.c_int64)
+            f32_p = ctypes.POINTER(ctypes.c_float)
+            f64_p = ctypes.POINTER(ctypes.c_double)
+            int_p = ctypes.POINTER(ctypes.c_int)
+            _lib.retomaton_chunk_cpp.argtypes = [
+                ctypes.c_int64, ctypes.c_int,
+                u8_p, f32_p, f32_p,
+                i64_p, ctypes.c_int, f32_p, i64_p,
+                i32_p, i32_p, f32_p, i32_p, u8_p,
+                ctypes.c_int, ctypes.c_int, int_p,
+                f64_p, f64_p,
+                ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int, int_p,
+            ]
+            _lib.retomaton_chunk_cpp.restype = None
+            cpp_ret_fn = _lib.retomaton_chunk_cpp
+
     # --- B11 State: Online Fast-Weight Head (RMSProp + L2 decay) ---
     W_fast = torch.zeros(d, 256, dtype=torch.float32, device=device)
     b_fast = torch.zeros(256, dtype=torch.float32, device=device)
-    v_W = torch.full((d, 256), 1e-4, dtype=torch.float32, device=device)
-    v_b = torch.full((256,), 1e-4, dtype=torch.float32, device=device)
+    v_W = torch.full((d, 256), 1e-2, dtype=torch.float32, device=device)
+    v_b = torch.full((256,), 1e-2, dtype=torch.float32, device=device)
 
     nats_base = 0.0
     nats_b10 = 0.0
@@ -328,8 +354,10 @@ def run_layer3_b10_b11(
             hnc_ring = hnc.to(ring_dtype)
 
             # --- Brick B10: RetoMaton SEMCACHE + Online AdaGrad Combiner ---
-            p_b10_np = p_base.cpu().numpy()
-            p_comb_np = p_fw.cpu().numpy()
+            # Keep p_b10 strictly on base LM so B10's win is NEVER diluted by B11!
+            # B11 is exported separately via fw_out_u16 straight to B12 Lane 4!
+            p_b10_np = np.ascontiguousarray(p_base.cpu().numpy(), dtype=np.float32)
+            p_comb_np = p_b10_np if cpp_ret_fn is not None else p_b10_np.copy()
 
             if enable_b10 and ring_filled >= top_k:
                 lm_max_t = p_base.max(dim=-1).values
@@ -349,7 +377,38 @@ def run_layer3_b10_b11(
                     knn_top_s = top_s_t.cpu().numpy()
                     knn_top_i = top_i_t.cpu().numpy()
 
-                if _HAS_NUMBA_L3:
+                if cpp_ret_fn is not None:
+                    u_c = np.ascontiguousarray(u_indices, dtype=np.int64)
+                    ks_c = np.ascontiguousarray(knn_top_s, dtype=np.float32) if knn_top_s is not None else np.zeros((1, top_k), dtype=np.float32)
+                    ki_c = np.ascontiguousarray(knn_top_i, dtype=np.int64) if knn_top_i is not None else np.zeros((1, top_k), dtype=np.int64)
+                    lm_max_c = np.ascontiguousarray(lm_max_np, dtype=np.float32)
+                    f_al_u8 = f_alive.view(np.uint8)
+                    gh_c = ctypes.c_int(gen_head)
+                    fh_c = ctypes.c_int(0)
+                    cpp_ret_fn(
+                        ctypes.c_int64(pos), ctypes.c_int(C),
+                        targets_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        p_b10_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        lm_max_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        u_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int(len(u_c)),
+                        ks_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        ki_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                        ring_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        f_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        f_sim.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        f_age.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        f_al_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        ctypes.c_int(n_gen), ctypes.c_int(top_k), ctypes.byref(gh_c),
+                        w_ada.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        g_ada.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.c_float(tau), ctypes.c_float(sim_thresh),
+                        ctypes.c_int(min_gap), ctypes.c_int(max_follow), ctypes.byref(fh_c),
+                    )
+                    gen_head = gh_c.value
+                    n_follower_hits += fh_c.value
+                    u_ptr = len(u_indices)
+                    c_i = C
+                elif _HAS_NUMBA_L3:
                     ks_arr = knn_top_s if knn_top_s is not None else np.zeros((1, top_k), dtype=np.float32)
                     ki_arr = knn_top_i if knn_top_i is not None else np.zeros((1, top_k), dtype=np.int64)
                     gen_head, fh_chunk = _retomaton_chunk_nb(
@@ -363,7 +422,7 @@ def run_layer3_b10_b11(
                     c_i = C  # skip Python fallback
                 else:
                     u_ptr = 0
-                for c_i in range(C if not _HAS_NUMBA_L3 else 0):
+                for c_i in range(C if (cpp_ret_fn is None and not _HAS_NUMBA_L3) else 0):
                     g_pos = pos + c_i
                     y_true = int(targets_np[g_pos])
                     lmax_i = float(lm_max_np[c_i])

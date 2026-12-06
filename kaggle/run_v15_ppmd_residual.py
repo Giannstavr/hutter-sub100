@@ -1111,7 +1111,7 @@ def run_benchmark(
     print(f"[4/5] Running Layer 3 Bricks B10 (RetoMaton SEMCACHE + AdaGrad) + B11 (Fast-Weight Head) -> Layer 4 B12/B13...", flush=True)
     l3_res = run_layer3_b10_b11(
         logits_cpu, hidden_cpu, targets_cpu, device=device,
-        enable_b10=True, enable_b11=True, cache_size=65536,
+        enable_b10=True, enable_b11=True, cache_size=65536, cpp_so=l4_so,
     )
     sem_bpb = l3_res.combined_bpb
     lm_probs_u16 = l3_res.lm_probs_u16
