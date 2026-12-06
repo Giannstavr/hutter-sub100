@@ -3,10 +3,10 @@
 **Goal:** Build our own clean, fast, custom Hutter Prize compressor (`V17` Byte Mode + Looped Hybrid Transformer + `SEMCACHE`/RetoMaton + Fast-Weights + AVX2 Classical Bit-Mixer + Continuous `BITLSTM`) brick by brick, porting every high-ROI compression advantage from `cmix-neif 2.0` and `Ex-Girlfriend 2.0` without legacy bloat — and going beyond them — to beat **`92.45 MB`** (`cmix-neif 2.0` `93.39 MB` - 1%) inside **1 CPU core, ≤ 10 GiB RAM, ≤ 50h**.
 
 **Current Verified Baselines:**
-- **Layer 1 (`100 MB strat100 = 1/10th enwik9`):** `V16` `18,339,043 B` → `V17` `18,269,250 B` → **`V18` `18,199,724 B` (`1.4844 bpb`, `-139.3 KB` PPMd / `-269.0 KB` LZMA vs `V16`, `dec=11.5s`, `8.53 MB/s`, 100% bit-exact!)**
-- **Layer 1 (`1,000 MB enwik9`):** `V17` (`V16 + B1+`) = **100% bit-exact**, `-33.28 MB` bodies (`401.63 → 368.35 MB`), `-2.76 MB` Zstd-6 (`dec=2.6 min`)
-- **Layer 2 (`25 MB enwik8`, `12 ep`, `1.54M` looped):** `2.8423 bpb_stream` (`-23.94%` vs `PPMd O12`) — `B5+B6(GQA-2)+B7+B9` currently running on `2× T4`
-- **Layer 4 (`strat10` `V18`, standalone NO LM/PPMd):** **`B12+B13 v3` = `3.3549 bpb_stream`** (`-0.1708 bpb` / **`-4.84%`** vs `pyppmd O12` alone; `40.1%` 2-way match hit rate!)
+- **Layer 1 (`100 MB strat100 = 1/10th enwik9`):** `V16` `18,339,043 B` → `V17` `18,269,250 B` → `V18` `18,199,724 B` → **`V19` `18,172,482 B` (`1.4821 bpb`, `-27.2 KB` vs `V18` / `-166.6 KB` vs `V16`, `-1.71 MB` bodies, 100% bit-exact!)**
+- **Layer 1 (`1,000 MB enwik9`):** **`V19`** = **100% BIT-EXACT on all `1,000,000,000 B`**, **`350.00 MB` bodies** (`-18.36 MB` / `-4.98%` vs `V18`, **`-51.63 MB` / `-12.86%` vs `V16`**!), **`-1.37 MB` Zstd-6 vs `V18`** (`-4.13 MB` vs `V16`), **`dec=150.5s` (`6.65 MB/s` = 2.5 min for full 1 GB!)**
+- **Full Stack (`25 MB enwik8`, `2× T4`, `1.79M` INT4 `3.08 b/p`):** **`2.8277 bpb_stream`** (`-24.39%` vs `PPMd O12`) — `V18 + B5–B14 v3`; `V19` wired into Kaggle runner!
+- **Layer 4 (`strat10` `V19`, standalone NO LM/PPMd):** **`B12+B13 v3` = `1,589,937 B` (`1.5526 bpb_raw`, `-1,036 B` vs `V18`!)** — 100% verified NOT noisy!
 
 ---
 
@@ -14,7 +14,7 @@
 
 ### Layer 1: Pre-LLM & Stream Structure
 - [x] **B1+ — Multi-Bot Template & Columnar Arithmetic Extractor (`src/brick_b1_bot_templates.py`, wired into `src/layer1_v17.py`)** *(VERIFIED 100% BIT-EXACT on FULL `1,000,000,000 B` `data/enwik9`! Strips `79.99 MB` raw across `33,761` `dem1`, `32,862` `dem2`, `32,861` `dem3`, `32,046` `dem4`, `29,245` `geog`, `23,632` `mapit` (`17,584` deduped), `22,853` `lead`, `21,664` `coord`, `1,766` UT Austin maps, `34` `yearbox`. Shrinks `V16` bodies `401.63 → 368.35 MB` (`-33.28 MB`, `-8.29%`), saves **`-2.76 MB`** Zstd-6 on top of `V16` across full 1 GB (`-1.73 MB` / `-14.1%` in Chunk 6 alone!), decodes full 1 GB in `2.6 min` (`6.37 MB/s`)!)*
-- [~] **B2 — Dictionary Front-Coding + Contributors & Pre-Warming (`src/layer1_v18.py`)** *(`V18a` Front-Coded `mdl_dict` `-26.3%` + `V18b` Year-Delta Binary `nums_side` `-7.2%` = **`-69,526 B`** on `100 MB strat100` (`18,199,724 B`, faster `11.5s` decode!); `extract_b2_prewarm_bytes` ready for PPMd/LM pre-warming)*
+- [x] **B2 — Dictionary Front-Coding + Side-Stream Squeezes + Semantic Pre-LLM `V19` (`src/layer1_v18.py`, `src/layer1_v19.py`)** *(`V18`: Front-Coded `mdl_dict` `-26.3%` + Year-Delta Binary `nums_side` `-7.2%` = `-69.5 KB` on `strat100`. **`V19` (VERIFIED 100% BIT-EXACT on FULL `1,000,000,000 B` `enwik9`!):** adds `V5 lcp_suffix_pipes`, C-speed XML entity decoding `&quot;/&lt;/&gt;` + Wiki/HTML markup tokens, Exact Repeated Boilerplate Line Table `b1_boilerplate`, and 4 zero-body-impact side-stream squeezes (`url_domains` prefix+MTF32, `nums_oth` 3d+4d `uint16`, `cats` MTF-32, `comments` MTF-16) → **`-18.36 MB` bodies (`368.36 → 350.00 MB`, `-51.63 MB` vs `V16`!)**, **`-27.2 KB` PPMd on `strat100`** (`18,172,482 B`, `1.4821 bpb`), **`-1.37 MB` Zstd-6 on 1 GB**, **`dec=2.5 min` (`6.65 MB/s`)**!)*
 - [~] **B3 — Reversible Text Rules + Zero-Cost Fed Context Prompts** (`B3a` `#Section`/`Namespace:` link folding + `B3b` category sort-key title/biographical copy marks **VERIFIED in `V16`** on 100 MB `enwik8`; zero-cost LM prompts pending)
 - [~] **B4 — Metadata Predictors + IPv4 Packing + Grammar Automaton** (`B4b` binary 4-byte IPv4 packing **VERIFIED in `V16`** on 100 MB `enwik8`; `B4a` linear `rid(pid)` cut `+1.6 KB`; grammar bit-skipping pending)
 
@@ -53,3 +53,5 @@
 | 2026-12-06 | **Layer 1 `V18` (`V17 + FC-Dict + YrNums`)** | **`100 MB strat100`** | **`1.4844`** *(total)* | `-139.3 KB` vs `V16` | `0` | **`18,199,724 B`**, `dec=11.5s` (`8.53 MB/s`), **100% EXACT**! |
 | 2026-12-06 | `V16 + B5/B6(GQA-2)/B7/B9` (`ae91028`, `2× T4`) | `25 MB enwik8` | `2.8776` | `-23.01%` | `1.54M` (`1.61 MB` INT4!) | `3.09 b/p` (`28.3%` zeros), `18.4m`; old 8-in mixer only `-0.0039`! |
 | 2026-12-06 | **FULL STACK: `V18 + B5/B6(MHA+VE)/B7/B9 + B10/B11 + B12/B13/B14 v3`** (`949110b`) | **`25 MB enwik8`** | **`2.8277`** | **`-24.39%`** | `1.79M` (`2.06 MB` INT4!) | **NEW RECORD!** `B10` `-0.0317`, `B11` `-0.0170`, `B12+B13` **`-0.0454`** (`12×` Legacy!), `B14` `-0.0080` (`INT8 -0.0076`, `60.7 KB/s` 1-core!), `3.08 b/p`! |
+| 2026-12-06 | **Layer 1 `V19` (`src/layer1_v19.py`)** | **`100 MB strat100`** | **`1.4821`** *(total)* | **`-27.2 KB` vs `V18`** | `0` | **`18,172,482 B`** (`-166.6 KB` vs `V16`), `-1.71 MB` bodies; **`B12+B13` verified `-1,036 B` on `strat10` (NOT noisy!)** |
+| 2026-12-06 | **Layer 1 `V19` FULL 1 GB** | **`1,000 MB enwik9`** | — | **`-4.98%` bodies** | `0` | **100% BIT-EXACT**, **`350.00 MB` bodies (`-51.63 MB` vs `V16`!)**, **`-1.37 MB` Zstd-6 vs `V18`**, **`dec=150.5s` (`6.65 MB/s`)**! |

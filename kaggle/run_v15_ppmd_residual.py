@@ -908,7 +908,7 @@ def run_benchmark(
     qat_frac: float = 0.25,
     adaptive_tau: float = 7.5,
     layer4_table_bits: int = 22,
-    layer1: str = "v18",
+    layer1: str = "v19",
     ppmd_mem_mb: int = 256,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
@@ -917,6 +917,7 @@ def run_benchmark(
     from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
     from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
     from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
+    from src.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
     from src.layer3_b10_b11 import run_layer3_b10_b11
     from src.layer4_b12_b14 import (
         compile_layer4_cpp,
@@ -940,7 +941,11 @@ def run_benchmark(
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
     t0 = time.time()
-    if layer1.lower() == "v18":
+    if layer1.lower() == "v19":
+        cfg19 = Layer1V19Config()
+        streams = encode_layer1_v19(raw, cfg19, verbose=False)
+        assert decode_layer1_v19(streams, cfg19) == raw, "V19 bit-exact check FAILED!"
+    elif layer1.lower() == "v18":
         cfg18 = Layer1V18Config()
         streams = encode_layer1_v18(raw, cfg18, verbose=False)
         assert decode_layer1_v18(streams, cfg18) == raw, "V18 bit-exact check FAILED!"
@@ -1111,7 +1116,7 @@ def run_benchmark(
     print(f"[4/5] Running Layer 3 Bricks B10 (RetoMaton SEMCACHE + AdaGrad) + B11 (Fast-Weight Head) -> Layer 4 B12/B13...", flush=True)
     l3_res = run_layer3_b10_b11(
         logits_cpu, hidden_cpu, targets_cpu, device=device,
-        enable_b10=True, enable_b11=True, cache_size=65536, cpp_so=l4_so,
+        enable_b10=True, enable_b11=True, cache_size=32768, lookup_thresh=0.90, cpp_so=l4_so,
     )
     sem_bpb = l3_res.combined_bpb
     lm_probs_u16 = l3_res.lm_probs_u16
@@ -1249,7 +1254,7 @@ def main() -> None:
     ap.add_argument("--qat-frac", type=float, default=0.25)
     ap.add_argument("--adaptive-tau", type=float, default=7.5)
     ap.add_argument("--layer4-table-bits", type=int, default=22)
-    ap.add_argument("--layer1", type=str, default="v18", choices=["v16", "v17", "v18"])
+    ap.add_argument("--layer1", type=str, default="v19", choices=["v16", "v17", "v18", "v19"])
     ap.add_argument("--ppmd-mem-mb", type=int, default=256)
     args = ap.parse_args()
     run_benchmark(
