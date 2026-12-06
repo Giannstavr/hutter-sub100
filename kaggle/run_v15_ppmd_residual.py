@@ -1005,7 +1005,13 @@ def run_benchmark(
 
     eff_lr = lr
     opt = torch.optim.AdamW(base_model.parameters(), lr=eff_lr, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
+    warmup_steps = min(100, max(20, steps // 20))
+    def _lr_lambda(st: int) -> float:
+        if st < warmup_steps:
+            return float(st + 1) / float(warmup_steps)
+        prog = float(st - warmup_steps) / float(max(1, steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
     use_fp16 = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
     inv_q = -16.0 / 255.0
@@ -1283,6 +1289,8 @@ def main() -> None:
         args.d_model, args.n_heads, args.d_mlp, args.n_unique, args.n_loops, args.seq_len, args.use_kda = 192, 6, 768, 16, 1, 2048, True
         if args.batch_size > 16:
             args.batch_size = 16
+        if args.lr >= 0.0020:
+            args.lr = 0.0012
     run_benchmark(
         n_mb=args.mb, epochs=args.epochs, order=args.order,
         seq_len=args.seq_len, batch_size=args.batch_size,

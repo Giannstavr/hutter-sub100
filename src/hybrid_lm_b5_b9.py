@@ -153,7 +153,7 @@ class ChunkedGatedLinearMixer(nn.Module):
     Computed exactly in parallel within chunks of C=64 and recurrently across T/C chunks!
     """
 
-    def __init__(self, d_model: int, n_heads: int, chunk_size: int = 64) -> None:
+    def __init__(self, d_model: int, n_heads: int, chunk_size: int = 128) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -168,7 +168,7 @@ class ChunkedGatedLinearMixer(nn.Module):
         nn.init.zeros_(self.gate_proj.weight)
         with torch.no_grad():
             self.gate_proj.bias[:n_heads].fill_(2.2)   # sigmoid(2.2) ~ 0.90
-            self.gate_proj.bias[n_heads:].fill_(0.0)   # beta ~ 0.50
+            self.gate_proj.bias[n_heads:].fill_(-0.5)  # beta ~ 0.38
         self.out_norm = RMSNorm(d_model)
         self.out_proj = QATLinear(d_model, d_model, bias=False)
 
@@ -188,19 +188,22 @@ class ChunkedGatedLinearMixer(nn.Module):
         h = self.norm(x)
         qkv = self.qkv_proj(h).view(B, Tp, 3, H, D)
         q, k, v = qkv.unbind(dim=2)  # [B, Tp, H, D]
-        # L2-normalize q & k for numerical stability (standard DeltaNet / KDA practice!)
-        q = F.normalize(q.float(), dim=-1) * (D ** -0.25)
-        k = F.normalize(k.float(), dim=-1) * (D ** -0.25)
+        # Unit-norm q & k_unit; write key scaled by beta/cs guarantees ||K_write^T @ K_unit||_2 <= 1 (ZERO NaN!)
+        q = F.normalize(q.float(), dim=-1)
+        k_unit = F.normalize(k.float(), dim=-1)
         v = v.float()
 
         gb = self.gate_proj(h).float()  # [B, Tp, 2*H]
-        log_alpha = F.logsigmoid(gb[..., :H])          # [B, Tp, H] in (-inf, 0)
-        beta = torch.sigmoid(gb[..., H:]).unsqueeze(-1) # [B, Tp, H, 1]
-        k = k * beta
+        log_alpha = F.logsigmoid(gb[..., :H])           # [B, Tp, H] in (-inf, 0)
+        beta = torch.sigmoid(gb[..., H:]).unsqueeze(-1) # [B, Tp, H, 1] in (0, 1)
+        k_write = k_unit * (beta * (1.0 / float(cs)))
+        k_intra = k_unit * (beta * (1.0 / math.sqrt(float(D))))
 
         # Reshape into [B, H, n_chunks, cs, D]
         q_c = q.transpose(1, 2).view(B, H, n_chunks, cs, D)
-        k_c = k.transpose(1, 2).view(B, H, n_chunks, cs, D)
+        ku_c = k_unit.transpose(1, 2).view(B, H, n_chunks, cs, D)
+        kw_c = k_write.transpose(1, 2).view(B, H, n_chunks, cs, D)
+        ki_c = k_intra.transpose(1, 2).view(B, H, n_chunks, cs, D)
         v_c = v.transpose(1, 2).view(B, H, n_chunks, cs, D)
         la_c = log_alpha.transpose(1, 2).view(B, H, n_chunks, cs)
 
@@ -209,37 +212,33 @@ class ChunkedGatedLinearMixer(nn.Module):
 
         # Intra-chunk causal decay matrix: D[i, j] = exp(cum[i] - cum[j]) for i >= j else 0
         causal_mask = torch.tril(torch.ones(cs, cs, device=x.device, dtype=torch.bool))
-        diff = cum.unsqueeze(-1) - cum.unsqueeze(-2)  # [B, H, n_chunks, cs, cs]
-        diff = diff.clamp(max=0.0)
+        diff = (cum.unsqueeze(-1) - cum.unsqueeze(-2)).clamp(min=-20.0, max=0.0)
         decay_intra = torch.where(causal_mask, torch.exp(diff), torch.zeros_like(diff))
 
-        # Intra-chunk causal attention weights: (q @ k^T) * decay_intra
-        qk = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_intra
+        # Intra-chunk causal attention weights: (q @ k_intra^T) * decay_intra
+        qk = torch.matmul(q_c, ki_c.transpose(-1, -2)) * decay_intra
 
         # Precompute per-chunk total decay & decayed keys for fast inter-chunk recurrence
-        chunk_total_decay = torch.exp(cum[..., -1]).unsqueeze(-1).unsqueeze(-1)  # [B, H, n_chunks, 1, 1]
-        q_decay = torch.exp(cum).unsqueeze(-1)                                   # [B, H, n_chunks, cs, 1]
-        k_decay = torch.exp((cum[..., -1:] - cum).clamp(max=0.0)).unsqueeze(-1)  # [B, H, n_chunks, cs, 1]
+        chunk_total_decay = torch.exp(cum[..., -1].clamp(min=-20.0)).unsqueeze(-1).unsqueeze(-1)
+        q_decay = torch.exp(cum.clamp(min=-20.0)).unsqueeze(-1)
+        k_decay = torch.exp((cum[..., -1:] - cum).clamp(min=-20.0, max=0.0)).unsqueeze(-1)
 
-        # Fast inter-chunk Delta-Rule KDA loop (erases old key-value associations before writing!)
-        # S_new = alpha * S + k^T (v - k @ S)  -> exact Householder/DeltaNet associative recall!
+        # Spectrally-stable inter-chunk Delta-Rule KDA loop (||kwc^T @ kuc||_2 <= 1 guaranteed!)
         S = torch.zeros(B, H, D, D, device=x.device, dtype=torch.float32)
         o_chunks = []
         for ci in range(n_chunks):
-            qc = q_c[:, :, ci]  # [B, H, cs, D]
-            kc = k_c[:, :, ci]
+            qc = q_c[:, :, ci]
+            kuc = ku_c[:, :, ci]
+            kwc = kw_c[:, :, ci]
             vc = v_c[:, :, ci]
             qd = q_decay[:, :, ci]
             kd = k_decay[:, :, ci]
-            # Delta-rule prediction from previous state S: erase what S already maps kc -> v_pred!
-            v_pred = torch.matmul(kc * qd, S)
+            v_pred = torch.matmul(kuc * qd, S)
             v_delta = vc - v_pred
-            # Output = intra-chunk on v_delta + inter-chunk from S
             o_inter = torch.matmul(qc * qd, S)
             o_intra_d = torch.matmul(qk[:, :, ci], v_delta)
             o_chunks.append(o_intra_d + o_inter)
-            # Update state S with decayed Delta-Rule write
-            kv_chunk = torch.matmul((kc * kd).transpose(-1, -2), v_delta)
+            kv_chunk = torch.matmul((kwc * kd).transpose(-1, -2), v_delta)
             S = S * chunk_total_decay[:, :, ci] + kv_chunk
 
         out = torch.stack(o_chunks, dim=2).view(B, H, Tp, D).transpose(1, 2).contiguous().view(B, Tp, C)
