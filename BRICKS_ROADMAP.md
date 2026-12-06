@@ -52,4 +52,4 @@
 | 2026-12-06 | **Bricks `B12+B13+B14` v3 (no LM/PPMd!)** | `strat10` `V18` | **`3.3549`** | **`-4.84%`** | `0` *(no LM)* | O5+O8, 2-way Match (`40.1%`), `rate_lut`, L1 AdaGrad! |
 | 2026-12-06 | **Layer 1 `V18` (`V17 + FC-Dict + YrNums`)** | **`100 MB strat100`** | **`1.4844`** *(total)* | `-139.3 KB` vs `V16` | `0` | **`18,199,724 B`**, `dec=11.5s` (`8.53 MB/s`), **100% EXACT**! |
 | 2026-12-06 | `V16 + B5/B6(GQA-2)/B7/B9` (`ae91028`, `2× T4`) | `25 MB enwik8` | `2.8776` | `-23.01%` | `1.54M` (`1.61 MB` INT4!) | `3.09 b/p` (`28.3%` zeros), `18.4m`; old 8-in mixer only `-0.0039`! |
-| *Next* | **FULL STACK: `V18 + B5/B6(MHA+VE)/B7/B9 + B10/B11 + B12/B13/B14 v3`** | **`25 MB enwik8`** | *ready* | — | `1.79M` (INT4) | Full `0 B` Layer 3 + AVX2 Layer 4 v3 showdown! |
+| 2026-12-06 | **FULL STACK: `V18 + B5/B6(MHA+VE)/B7/B9 + B10/B11 + B12/B13/B14 v3`** (`949110b`) | **`25 MB enwik8`** | **`2.8277`** | **`-24.39%`** | `1.79M` (`2.06 MB` INT4!) | **NEW RECORD!** `B10` `-0.0317`, `B11` `-0.0170`, `B12+B13` **`-0.0454`** (`12×` Legacy!), `B14` `-0.0080` (`INT8 -0.0076`, `60.7 KB/s` 1-core!), `3.08 b/p`! |
