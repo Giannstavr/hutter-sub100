@@ -146,8 +146,9 @@ def score_side_streams(
     work_dir: Path | None = None,
     repo_root: Path | None = None,
     save_sides_dir: Path | None = None,
+    save_sides_raw_dir: Path | None = None,
 ) -> tuple[int, int, int, dict[str, dict]]:
-    """Score all V20 side-streams with LZMA-6, fast PPMd7 O12/O16, and optional Upgrade C B12v4+PPMdO25."""
+    """Score & save all V20 side-streams (raw + winning compressed file: LZMA-6, PPMd7 O12/O16, or real B12v4+PPMdO25 .b12!)."""
     lz_tot = 0
     imp3_tot = 0
     b12_tot = 0
@@ -157,6 +158,8 @@ def score_side_streams(
     t0 = time.time()
     if save_sides_dir is not None:
         save_sides_dir.mkdir(parents=True, exist_ok=True)
+    if save_sides_raw_dir is not None:
+        save_sides_raw_dir.mkdir(parents=True, exist_ok=True)
 
     run_layer4_b12_b13 = None
     if run_b12_sides and work_dir is not None and repo_root is not None:
@@ -165,8 +168,11 @@ def score_side_streams(
 
     for idx, (k, v) in enumerate(items, 1):
         if not v:
-            breakdown[k] = {"raw": 0, "lzma": 0, "ppmd": 0, "b12": 0, "best": 0, "winner": "empty"}
+            breakdown[k] = {"raw": 0, "lzma": 0, "ppmd": 0, "imp3": 0, "b12": 0, "best": 0, "winner": "empty", "file": ""}
             continue
+        if save_sides_raw_dir is not None:
+            (save_sides_raw_dir / f"{k}.bin").write_bytes(v)
+
         lz_blob = lzma.compress(v, preset=6)
         lz = len(lz_blob)
         pm_order = 16 if len(v) >= 2_000_000 else 12
@@ -175,19 +181,13 @@ def score_side_streams(
         imp3_b = min(lz, pm)
         winner = f"PPMdO{pm_order}" if pm < lz else "LZMA"
 
-        # Save lossless compressed side-stream blob offline so we can reconstruct raw stream anytime!
-        if save_sides_dir is not None:
-            if pm < lz:
-                (save_sides_dir / f"{k}.ppmd7_o{pm_order}_m{pm_mem}").write_bytes(pm_blob)
-            else:
-                (save_sides_dir / f"{k}.xz").write_bytes(lz_blob)
-        del lz_blob, pm_blob
-
         best_b = imp3_b
         b12_b = imp3_b
+        saved_file = ""
+        b12_tmp_path = (save_sides_dir / f"{k}.b12") if (save_sides_dir is not None and run_layer4_b12_b13 is not None and len(v) >= b12_side_min_bytes) else None
+
         if run_layer4_b12_b13 is not None and len(v) >= b12_side_min_bytes:
             arr_s = np.frombuffer(v, dtype=np.uint8)
-            # Scale side-stream PPMd RAM cleanly to stream size (256..b12_side_ppmd_mem MB)
             eff_side_mem = min(b12_side_ppmd_mem, max(256, int(len(v) // 100_000) * 16))
             r_s = run_layer4_b12_b13(
                 arr_s, table_bits=b12_side_table_bits, adaptive_tau=7.5, trace_n_bytes=0,
@@ -195,18 +195,33 @@ def score_side_streams(
                 stream_ppmd_order=b12_side_ppmd_order,
                 stream_ppmd_mem_mb=eff_side_mem,
                 stream_ppmd_use_disk=False,
+                out_ac_path=b12_tmp_path,
             )
-            b12_b = int(round(r_s.sse2_bpb * len(v) / 8.0)) + 16
+            b12_b = r_s.ac_bytes if (r_s.ac_bytes > 0) else (int(round(r_s.sse2_bpb * len(v) / 8.0)) + 16)
             if b12_b < best_b:
                 best_b = b12_b
                 winner = f"B12v4+O{b12_side_ppmd_order}"
+                saved_file = b12_tmp_path.name if b12_tmp_path is not None else ""
+            elif b12_tmp_path is not None and b12_tmp_path.exists():
+                b12_tmp_path.unlink()
+
+        if save_sides_dir is not None and not saved_file:
+            if pm < lz:
+                fname = f"{k}.ppmd7_o{pm_order}_m{pm_mem}"
+                (save_sides_dir / fname).write_bytes(pm_blob)
+                saved_file = fname
+            else:
+                fname = f"{k}.xz"
+                (save_sides_dir / fname).write_bytes(lz_blob)
+                saved_file = fname
+        del lz_blob, pm_blob
 
         lz_tot += lz
         imp3_tot += imp3_b
         b12_tot += best_b
         breakdown[k] = {
             "raw": len(v), "lzma": lz, "ppmd": pm, "imp3": imp3_b,
-            "b12": b12_b, "best": best_b, "winner": winner,
+            "b12": b12_b, "best": best_b, "winner": winner, "file": saved_file,
         }
         if len(v) >= b12_side_min_bytes or idx == n_tot:
             pct = 100.0 * idx / max(n_tot, 1)
@@ -252,7 +267,8 @@ def run_one_version(
     cache_dir = (persist_root / f"cache_{ver}_{n_bytes // 1_000_000}mb") if persist_root else None
     cache_bodies = (cache_dir / "bodies.bin") if cache_dir else None
     cache_meta = (cache_dir / "meta.json") if cache_dir else None
-    sides_dir = (cache_dir / "sides_packed") if cache_dir else None
+    sides_dir = (cache_dir / "sides_compressed") if cache_dir else None
+    sides_raw_dir = (cache_dir / "sides_raw") if cache_dir else None
 
     cache_hit = False
     side_imp3 = 0
@@ -332,6 +348,7 @@ def run_one_version(
             work_dir=work_dir,
             repo_root=repo_root,
             save_sides_dir=sides_dir,
+            save_sides_raw_dir=sides_raw_dir,
         )
         print(
             f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3={side_imp3:,d} B -> Best={side_best:,d} B "
@@ -389,28 +406,70 @@ def run_one_version(
         from src.layer4_b12_b14 import run_layer4_b12_b13
         arr_b = np.frombuffer(bodies, dtype=np.uint8)
         tag = f"64L(tb={b12_table_bits})+PPMdO{b12_ppmd_order}({b12_ppmd_mem}MB)" if b12_ppmd_order > 0 else f"64L(tb={b12_table_bits})-Standalone"
-        print(f"  [B12+B13 v4 {tag}] Running C++17 AVX2 on {n_b/1e6:.2f} MB bodies (RSS {rss_gb():.1f}G)...", flush=True)
+        out_ac = (cache_dir / f"bodies_b12v4_o{b12_ppmd_order}.b12") if cache_dir else None
+        out_pb = (cache_dir / "prelm_byte_bits_u8.bin") if cache_dir else None
+        out_pd = (cache_dir / "ppmd_byte_diag_u8.bin") if cache_dir else None
+        print(f"  [B12+B13 v4 {tag}] Running C++17 AVX2 + REAL Arithmetic Coder on {n_b/1e6:.2f} MB bodies (RSS {rss_gb():.1f}G)...", flush=True)
         r4 = run_layer4_b12_b13(
             arr_b, table_bits=b12_table_bits, adaptive_tau=7.5, trace_n_bytes=0,
             work_dir=work_dir, repo_root=repo_root,
             stream_ppmd_order=b12_ppmd_order,
             stream_ppmd_mem_mb=b12_ppmd_mem,
             stream_ppmd_use_disk=b12_ppmd_disk,
+            out_ac_path=out_ac,
+            out_prelm_bits_path=out_pb,
+            out_ppmd_diag_path=out_pd,
         )
-        b12_bytes = int(round(r4.sse2_bpb * n_b / 8.0))
+        b12_bytes = r4.ac_bytes if r4.ac_bytes > 0 else int(round(r4.sse2_bpb * n_b / 8.0))
         b12_tot = b12_bytes + side_best
+
+        # Compute exact per-byte Pre-LM & PPMd O25 easy-vs-hard diagnostic histogram!
+        diag_summary = {}
+        if out_pb and out_pb.exists() and out_pd and out_pd.exists():
+            pb_arr = np.fromfile(out_pb, dtype=np.uint8)
+            pd_arr = np.fromfile(out_pd, dtype=np.uint8)
+            ppmd_top1_rate = float(np.mean((pd_arr & 0x80) != 0))
+            ppmd_bits_f = (pd_arr & 0x7F).astype(np.float32) * (1.0 / 16.0)
+            prelm_bits_f = pb_arr.astype(np.float32) * (1.0 / 32.0)
+            diag_summary = {
+                "ppmd_top1_hit_rate": ppmd_top1_rate,
+                "ppmd_mean_bpb_s": float(ppmd_bits_f.mean()),
+                "prelm_mean_bpb_s": float(prelm_bits_f.mean()),
+                "frac_prelm_lt_0.25b": float(np.mean(prelm_bits_f < 0.25)),
+                "frac_prelm_lt_0.50b": float(np.mean(prelm_bits_f < 0.50)),
+                "frac_prelm_lt_1.00b": float(np.mean(prelm_bits_f < 1.00)),
+                "frac_prelm_gt_2.00b": float(np.mean(prelm_bits_f > 2.00)),
+                "frac_prelm_gt_4.00b": float(np.mean(prelm_bits_f > 4.00)),
+                "bits_share_where_prelm_gt_1.00b": float(prelm_bits_f[prelm_bits_f > 1.00].sum() / max(float(prelm_bits_f.sum()), 1e-6)),
+                "bits_share_where_ppmd_miss": float(prelm_bits_f[(pd_arr & 0x80) == 0].sum() / max(float(prelm_bits_f.sum()), 1e-6)),
+            }
+            print(
+                f"  ==> [Pre-LM Per-Byte Map] PPMd O{b12_ppmd_order} Top-1={ppmd_top1_rate*100:.2f}% | "
+                f"Pre-LM <0.5b={diag_summary['frac_prelm_lt_0.50b']*100:.1f}% | <1.0b={diag_summary['frac_prelm_lt_1.00b']*100:.1f}% | "
+                f">2.0b={diag_summary['frac_prelm_gt_2.00b']*100:.1f}% | "
+                f"Total bits on PPMd-miss={diag_summary['bits_share_where_ppmd_miss']*100:.1f}%",
+                flush=True,
+            )
+            del pb_arr, pd_arr, ppmd_bits_f, prelm_bits_f
+            trim_ram()
+
         b12_res = {
             "backend": r4.backend,
             "sse2_bpb_s": r4.sse2_bpb,
-            "bodies_bytes": b12_bytes,
+            "bodies_shannon_bytes": int(round(r4.sse2_bpb * n_b / 8.0)),
+            "bodies_real_ac_bytes": b12_bytes,
+            "ac_file": str(out_ac) if out_ac else "",
+            "prelm_bits_file": str(out_pb) if out_pb else "",
+            "ppmd_diag_file": str(out_pd) if out_pd else "",
             "side_imp3_bytes": side_imp3,
             "side_best_bytes": side_best,
             "total_bytes": b12_tot,
             "bpb_raw": b12_tot * 8.0 / n_bytes,
             "sec": r4.elapsed_sec,
+            "diag_summary": diag_summary,
         }
         print(
-            f"  ==> [B12v4 {r4.backend}] bodies={b12_bytes:11,d} B ({r4.sse2_bpb:.4f} bpb_s) + side={side_best:10,d} B "
+            f"  ==> [B12v4 {r4.backend}] REAL AC bodies={b12_bytes:11,d} B ({r4.sse2_bpb:.4f} bpb_s) + side={side_best:10,d} B "
             f"= {b12_tot:11,d} B ({b12_tot/1e6:7.3f} MB | {b12_tot*8/n_bytes:.4f} bpb_raw) [{r4.elapsed_sec:.1f}s]",
             flush=True,
         )

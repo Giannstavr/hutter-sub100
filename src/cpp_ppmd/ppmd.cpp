@@ -1177,34 +1177,27 @@ uint trF[256];
 uint trT[256];
 
 void ConvertSQ( void ) {
-  uint i,c,j,b,freq,total,prob,cnum;
+  uint i,c,freq,total,prob;
   uint cum = 0xFFFFFF00;
 
-  cnum=256;
   memset(sqp, 0, sizeof(sqp));
-  memset(trF, 0, sizeof(trF));
-  memset(trT, 0, sizeof(trT));
-  // for( i=0; i<256; i++ ) sqp[i]=0,trF[i]=0,trT[i]=0;
 
+  uint prev_total = 0, prev_cum = 0;
+  double inv_tot = 0.0;
   for( i=0; i<SQ_ptr; i++ ) {
     c = SQ[i].sym; freq = SQ[i].freq; total = SQ[i].total;
-    prob = qword(qword(cum)*freq)/total;
+    if (total != prev_total || cum != prev_cum) {
+      prev_total = total;
+      prev_cum = cum;
+      inv_tot = (double)cum / (double)total;
+    }
+    prob = (uint)(inv_tot * (double)freq);
     if( c<256 ) {
-      sqp[c] = prob+1; cnum--;
+      sqp[c] = prob+1;
     } else {
       cum = prob;
     }
   }
-
-  for( c=0; c<256; c++ ) {
-    for( i=8; i!=0; i-- ) {
-      j = (256+c)>>i;
-      b = (c>>(i-1))&1;
-      trF[j]+= (b == 0) *sqp[c];
-      trT[j]+=sqp[c];
-    }
-  }
-
 }
 
 void processBinSymbol_T( PPM_CONTEXT& q, int ) {

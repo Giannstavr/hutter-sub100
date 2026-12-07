@@ -41,7 +41,7 @@
 #include <memory>
 #include <vector>
 
-#if defined(__AVX2__)
+#if defined(__SSE2__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -298,11 +298,11 @@ struct StateAutomaton {
     }
 };
 
-// Pre-stretched per-model StateMap with ZERO-branch rate_lut (22 models x 256 states -> L1/L2 hot!)
+// Pre-stretched per-model StateMap with interleaved {p, l} (1 cache line!) & ZERO-branch rate_lut
 template <int N_MODELS>
 struct StateMapBank {
-    float prob[N_MODELS][256];
-    float logit[N_MODELS][256];
+    struct Entry { float p; float l; };
+    Entry tab[N_MODELS][256];
     uint16_t cnt[N_MODELS][256];
     float rate_lut[513];
 
@@ -312,26 +312,156 @@ struct StateMapBank {
         }
         for (int m = 0; m < N_MODELS; ++m) {
             for (int s = 0; s < 256; ++s) {
-                prob[m][s] = sa.init_p[s];
-                logit[m][s] = lut.stretch(sa.init_p[s]);
+                tab[m][s].p = sa.init_p[s];
+                tab[m][s].l = lut.stretch(sa.init_p[s]);
                 cnt[m][s] = 4;
             }
         }
     }
 
     inline float predict_logit(int m, uint8_t s) const {
-        return logit[m][s];
+        return tab[m][s].l;
     }
 
     inline void update(int m, uint8_t s, int bit, const MathLUT& lut) {
         uint16_t c = cnt[m][s];
         cnt[m][s] = (uint16_t)(c + (c < 512));
-        float p = prob[m][s];
-        p = clampf(p + ((float)bit - p) * rate_lut[c], 1e-4f, 1.0f - 1e-4f);
-        prob[m][s] = p;
-        logit[m][s] = lut.stretch(p);
+        Entry& e = tab[m][s];
+        float p = clampf(e.p + ((float)bit - e.p) * rate_lut[c], 1e-4f, 1.0f - 1e-4f);
+        e.p = p;
+        e.l = lut.stretch(p);
     }
 };
+
+// ---------------------------------------------------------------------------
+// 32-Bit PAQ/cmix Binary Arithmetic Range Coder (1 MB buffered FILE* writer!)
+// ---------------------------------------------------------------------------
+struct BufferedFileWriter {
+    FILE* fp = nullptr;
+    std::vector<uint8_t> buf;
+    int64_t total_written = 0;
+
+    bool open(const char* path, size_t buf_sz = 1u << 20) {
+        if (!path || path[0] == '\0') return false;
+        fp = std::fopen(path, "wb");
+        if (!fp) return false;
+        buf.reserve(buf_sz);
+        return true;
+    }
+
+    inline void put_byte(uint8_t b) {
+        buf.push_back(b);
+        total_written++;
+        if (__builtin_expect(buf.size() >= (1u << 20), 0)) flush();
+    }
+
+    inline void put_bytes(const void* data, size_t len) {
+        const uint8_t* p = (const uint8_t*)data;
+        for (size_t i = 0; i < len; ++i) put_byte(p[i]);
+    }
+
+    void flush() {
+        if (fp && !buf.empty()) {
+            std::fwrite(buf.data(), 1, buf.size(), fp);
+            buf.clear();
+        }
+    }
+
+    void close() {
+        flush();
+        if (fp) { std::fclose(fp); fp = nullptr; }
+    }
+
+    ~BufferedFileWriter() { close(); }
+};
+
+struct BinRangeEncoder {
+    uint32_t x1 = 0u;
+    uint32_t x2 = 0xFFFFFFFFu;
+    BufferedFileWriter writer;
+    bool active = false;
+
+    bool open(const char* path, int64_t raw_n) {
+        if (!writer.open(path)) return false;
+        const char magic[8] = {'B', '1', '2', 'V', '4', 0, 0, 0};
+        writer.put_bytes(magic, 8);
+        uint64_t rn = (uint64_t)raw_n;
+        writer.put_bytes(&rn, 8);
+        active = true;
+        return true;
+    }
+
+    inline void encode_bit(float p1_f, int bit) {
+        uint32_t p = (uint32_t)(p1_f * 4096.0f + 0.5f);
+        if (p < 1u) p = 1u;
+        if (p > 4095u) p = 4095u;
+        uint32_t xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint64_t)p) >> 12);
+        if (bit) {
+            x2 = xmid;
+        } else {
+            x1 = xmid + 1u;
+        }
+        while (((x1 ^ x2) & 0xFF000000u) == 0u) {
+            writer.put_byte((uint8_t)(x2 >> 24));
+            x1 <<= 8;
+            x2 = (x2 << 8) | 0xFFu;
+        }
+    }
+
+    int64_t finish_and_close() {
+        if (!active) return 0;
+        writer.put_byte((uint8_t)(x1 >> 24));
+        writer.put_byte((uint8_t)(x1 >> 16));
+        writer.put_byte((uint8_t)(x1 >> 8));
+        writer.put_byte((uint8_t)(x1));
+        writer.close();
+        active = false;
+        return writer.total_written;
+    }
+};
+
+struct BinRangeDecoderMem {
+    uint32_t x1 = 0u;
+    uint32_t x2 = 0xFFFFFFFFu;
+    uint32_t x = 0u;
+    const uint8_t* ptr = nullptr;
+    const uint8_t* end = nullptr;
+
+    inline uint8_t next_byte() { return (ptr < end) ? *ptr++ : 0u; }
+
+    void init(const uint8_t* data, size_t len) {
+        ptr = data; end = data + len; x = 0u;
+        for (int i = 0; i < 4; ++i) x = (x << 8) | (uint32_t)next_byte();
+    }
+
+    inline int decode_bit(float p1_f) {
+        uint32_t p = (uint32_t)(p1_f * 4096.0f + 0.5f);
+        if (p < 1u) p = 1u;
+        if (p > 4095u) p = 4095u;
+        uint32_t xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint64_t)p) >> 12);
+        int bit = (x <= xmid) ? 1 : 0;
+        if (bit) {
+            x2 = xmid;
+        } else {
+            x1 = xmid + 1u;
+        }
+        while (((x1 ^ x2) & 0xFF000000u) == 0u) {
+            x1 <<= 8;
+            x2 = (x2 << 8) | 0xFFu;
+            x = (x << 8) | (uint32_t)next_byte();
+        }
+        return bit;
+    }
+};
+
+static inline void reset_nc_block16(uint8_t* ptr, uint8_t tag) {
+#if defined(__SSE2__)
+    _mm_storeu_si128((__m128i*)ptr, _mm_cvtsi32_si128((int)tag));
+#else
+    std::memset(ptr + 1, 0, 15);
+    ptr[0] = tag;
+#endif
+}
 
 static inline int byte_class8(uint8_t b) {
     if (b == 32 || b == 10 || b == 9) return 0;
@@ -744,10 +874,23 @@ static void run_layer4_b12_b13_impl(
     int64_t trace_n_bytes,
     float* out_bit_feats,
     uint8_t* out_bit_targets,
-    uint8_t* out_bit_skipped
+    uint8_t* out_bit_skipped,
+    const char* out_ac_path = nullptr,
+    const char* out_prelm_bits_path = nullptr,
+    const char* out_ppmd_diag_path = nullptr,
+    int64_t* out_ac_bytes = nullptr
 ) {
     static const MathLUT lut;
     static const StateAutomaton sa;
+
+    BinRangeEncoder range_enc;
+    if (out_ac_path && out_ac_path[0] != '\0') {
+        range_enc.open(out_ac_path, n);
+    }
+    BufferedFileWriter prelm_bits_wr;
+    const bool write_prelm_bits = prelm_bits_wr.open(out_prelm_bits_path);
+    BufferedFileWriter ppmd_diag_wr;
+    const bool write_ppmd_diag = ppmd_diag_wr.open(out_ppmd_diag_path);
 
     const bool has_lm = (lm_probs_u16 != nullptr);
     const bool has_stream_ppmd = (stream_ppmd_order > 0 && stream_ppmd_mem_mb > 0);
@@ -864,6 +1007,7 @@ static void run_layer4_b12_b13_impl(
     for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
     build_bit_tree(ppmd_p, ppmd_tree);
     float live_ppmd_pmax = 1.0f / 256.0f;
+    int live_ppmd_top1 = 0;
 
     double lm_bits = 0.0, l0_bits = 0.0, l1_bits = 0.0, sse1_bits = 0.0, sse2_bits = 0.0;
     int64_t match_hits = 0, total_bits_cnt = 0, skipped_bits_cnt = 0, gram_active_cnt = 0;
@@ -871,7 +1015,7 @@ static void run_layer4_b12_b13_impl(
     uint64_t active_steps = 0;
 
     uint64_t h_nc[N_NC];
-    uint32_t blk_base[N_NC];
+    uint8_t* blk_ptr[N_NC];
     uint8_t s_nc[N_NC];
 
     auto t_start = std::chrono::steady_clock::now();
@@ -919,7 +1063,7 @@ static void run_layer4_b12_b13_impl(
             for (int j = 0; j < 256; ++j) {
                 float pv = lut.exp_u8[prow[j]];
                 ppmd_p[j] = pv; psum += pv;
-                if (pv > pmax) pmax = pv;
+                if (pv > pmax) { pmax = pv; live_ppmd_top1 = j; }
             }
             float inv_ps = 1.0f / psum;
             pmax *= inv_ps;
@@ -1040,20 +1184,20 @@ static void run_layer4_b12_b13_impl(
         h_nc[50] = hash_mix(wh[0], ((uint64_t)br.top_type() << 8) | br.depth_bin());
         h_nc[51] = splitmix64(((uint64_t)prev1 << 8) | ((uint64_t)prev_cls2 << 3) | (uint64_t)prev_cls3 | 0xF5000000ULL);
 
-        // High-nibble 16-byte cache-block bases + PARALLEL PREFETCH (Memory-Level Parallelism!)
+        // High-nibble 16-byte cache-block pointers + PARALLEL PREFETCH (hoisted once per nibble!)
         uint8_t tag_nc[N_NC];
         for (int j = 0; j < N_NC; ++j) {
             uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
-            blk_base[j] = b0;
+            uint8_t* ptr = nc_tab[j].data() + b0;
+            blk_ptr[j] = ptr;
             uint8_t tag = (uint8_t)((h_nc[j] >> 32) & 0xFFu);
             tag_nc[j] = (tag == 0) ? 1 : tag;
-            __builtin_prefetch(&nc_tab[j][b0], 1, 1);
+            __builtin_prefetch(ptr, 1, 1);
         }
         for (int j = 0; j < N_NC; ++j) {
-            uint8_t* ptr = &nc_tab[j][blk_base[j]];
+            uint8_t* ptr = blk_ptr[j];
             if (__builtin_expect(ptr[0] != tag_nc[j], 0)) {
-                std::memset(ptr + 1, 0, 15);
-                ptr[0] = tag_nc[j];
+                reset_nc_block16(ptr, tag_nc[j]);
             }
         }
 
@@ -1070,6 +1214,16 @@ static void run_layer4_b12_b13_impl(
 
         int node = 1;
         int sub_node = 1;
+        float byte_sse2_bits = 0.0f;
+        if (write_ppmd_diag) {
+            float p_true_pp = has_ppmd ? ppmd_tree[256 + true_b] : (1.0f / 256.0f);
+            float pp_b = lut.neg_log2(clampf(p_true_pp, 1e-7f, 1.0f));
+            int q_pp = (int)(pp_b * 16.0f + 0.5f);
+            if (q_pp < 0) q_pp = 0;
+            if (q_pp > 127) q_pp = 127;
+            uint8_t hit_flag = (has_ppmd && live_ppmd_top1 == (int)true_b) ? 0x80u : 0x00u;
+            ppmd_diag_wr.put_byte((uint8_t)(hit_flag | (uint8_t)q_pp));
+        }
 
         for (int k = 0; k < 8; ++k) {
             if (k == 4) {
@@ -1077,16 +1231,16 @@ static void run_layer4_b12_b13_impl(
                 for (int j = 0; j < N_NC; ++j) {
                     uint64_t hl = hash_mix(h_nc[j], hi_nib);
                     uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 4;
-                    blk_base[j] = b0;
+                    uint8_t* ptr = nc_tab[j].data() + b0;
+                    blk_ptr[j] = ptr;
                     uint8_t tag = (uint8_t)((hl >> 32) & 0xFFu);
                     tag_nc[j] = (tag == 0) ? 1 : tag;
-                    __builtin_prefetch(&nc_tab[j][b0], 1, 1);
+                    __builtin_prefetch(ptr, 1, 1);
                 }
                 for (int j = 0; j < N_NC; ++j) {
-                    uint8_t* ptr = &nc_tab[j][blk_base[j]];
+                    uint8_t* ptr = blk_ptr[j];
                     if (__builtin_expect(ptr[0] != tag_nc[j], 0)) {
-                        std::memset(ptr + 1, 0, 15);
-                        ptr[0] = tag_nc[j];
+                        reset_nc_block16(ptr, tag_nc[j]);
                     }
                 }
                 sub_node = 1;
@@ -1095,15 +1249,16 @@ static void run_layer4_b12_b13_impl(
             const int bit = (true_b >> (7 - k)) & 1;
             total_bits_cnt++;
 
-            // --- B12 v4: Assemble 64-wide AVX2 Input Vector ---
+            // --- B12 v4: Two-Phase 64-wide AVX2 Input Vector Assembly ---
             alignas(32) float x[64];
 
             for (int j = 0; j < N_NC; ++j) {
-                s_nc[j] = nc_tab[j][blk_base[j] | (uint32_t)sub_node];
+                s_nc[j] = blk_ptr[j][sub_node];
             }
             const uint32_t i_o1 = ((uint32_t)prev1 << 8) | (uint32_t)node;
             const uint8_t s_o1 = t_o1[i_o1];
 
+            // Phase A: Assemble ONLY the 14 lanes read by AdaptiveDepthGate16!
             float p_lm = 0.5f;
             if (has_lm) {
                 p_lm = clampf(lm_tree[2 * node + 1] / std::max(lm_tree[node], 1e-9f), 1e-6f, 1.0f - 1e-6f);
@@ -1150,32 +1305,17 @@ static void run_layer4_b12_b13_impl(
             } else if (mat[4].bit_alive && mat[4].len > second_mlen) {
                 second_mlen = mat[4].len; second_mlog = wm_log;
             }
-            x[6]  = sm.predict_logit(20, s_nc[19]);  // Order-5
-            x[7]  = short_mlog;
-            x[8]  = long_mlog;
-            x[9]  = sm.predict_logit(21, s_nc[20]);  // Order-8
             x[10] = best_mlog;
-            x[19] = wm_log;
-
-            for (int j = 0; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
-            x[20] = sm.predict_logit(8,  s_nc[8]);
-            x[21] = sm.predict_logit(9,  s_o1);
+            x[11] = sm.predict_logit(0, s_nc[0]);
+            x[12] = sm.predict_logit(1, s_nc[1]);
+            x[13] = sm.predict_logit(2, s_nc[2]);
+            x[14] = sm.predict_logit(3, s_nc[3]);
+            x[21] = sm.predict_logit(9, s_o1);
             x[22] = sm.predict_logit(10, s_nc[9]);
             x[23] = sm.predict_logit(11, s_nc[10]);
             x[24] = sm.predict_logit(12, s_nc[11]);
-            x[25] = sm.predict_logit(13, s_nc[12]);
-            x[26] = sm.predict_logit(14, s_nc[13]);
             x[27] = sm.predict_logit(15, s_nc[14]);
-            x[28] = sm.predict_logit(16, s_nc[15]);
             x[29] = gram.predict_bit_logit(k, lut);
-            x[30] = sm.predict_logit(17, s_nc[16]);
-            x[31] = sm.predict_logit(18, s_nc[17]);
-
-            // NEW 32 lanes [32..63]!
-            for (int j = 21; j < N_NC; ++j) {
-                x[11 + j] = sm.predict_logit(j + 1, s_nc[j]);  // j=21..51 -> x[32..62], sm 22..52!
-            }
-            x[63] = second_mlog;
 
             // --- B13: 16-Feature Warmed-Up Adaptive Depth Fast-Path Gate ---
             const bool skip_bit = adepth.evaluate(x, adaptive_tau, lut);
@@ -1190,7 +1330,8 @@ static void run_layer4_b12_b13_impl(
                     int64_t bidx = trace_byte_off * 8 + k;
                     float* tf = out_bit_feats + bidx * 32;
                     for (int m = 0; m < 20; ++m) tf[m] = adepth.z;
-                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29]; tf[24] = x[28];
+                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29];
+                    tf[24] = sm.predict_logit(16, s_nc[15]);
                     tf[25] = (float)k * (1.0f / 7.0f); tf[26] = prev_bit_f;
                     tf[27] = prev_surprise; tf[28] = lmax; tf[29] = lent * 0.125f;
                     tf[30] = (float)best_mlen_bit * (1.0f / 16.0f);
@@ -1199,6 +1340,23 @@ static void run_layer4_b12_b13_impl(
                     if (out_bit_skipped) out_bit_skipped[bidx] = 1;
                 }
             } else {
+                // Phase B: Assemble remaining 49 lanes ONLY on non-skipped bits!
+                x[6]  = sm.predict_logit(20, s_nc[19]);  // Order-5
+                x[7]  = short_mlog;
+                x[8]  = long_mlog;
+                x[9]  = sm.predict_logit(21, s_nc[20]);  // Order-8
+                for (int j = 4; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
+                x[19] = wm_log;
+                x[20] = sm.predict_logit(8,  s_nc[8]);
+                x[25] = sm.predict_logit(13, s_nc[12]);
+                x[26] = sm.predict_logit(14, s_nc[13]);
+                x[28] = sm.predict_logit(16, s_nc[15]);
+                x[30] = sm.predict_logit(17, s_nc[16]);
+                x[31] = sm.predict_logit(18, s_nc[17]);
+                for (int j = 21; j < N_NC; ++j) {
+                    x[11 + j] = sm.predict_logit(j + 1, s_nc[j]);
+                }
+                x[63] = second_mlog;
                 alignas(32) float xt[64];
                 precond.apply(x, xt);
 
@@ -1328,6 +1486,9 @@ static void run_layer4_b12_b13_impl(
                 sse2.update(s2_ctx, bu2, bit);
             }
 
+            if (range_enc.active) {
+                range_enc.encode_bit(p_s2_eval, bit);
+            }
             float pt_lm = bit ? p_lm : (1.0f - p_lm);
             float pt_l0 = bit ? p_l0_eval : (1.0f - p_l0_eval);
             float pt_l1 = bit ? p_l1_eval : (1.0f - p_l1_eval);
@@ -1339,6 +1500,7 @@ static void run_layer4_b12_b13_impl(
             sse1_bits += (double)lut.neg_log2(pt_s1);
             float b_final = lut.neg_log2(pt_s2);
             sse2_bits += (double)b_final;
+            byte_sse2_bits += b_final;
 
             adepth.update(bit);
             for (int m = 0; m < 5; ++m) mat[m].bit_update(k, bit);
@@ -1349,7 +1511,7 @@ static void run_layer4_b12_b13_impl(
             for (int j = 0; j < N_NC; ++j) {
                 int sm_id = (j < 9) ? j : (j + 1);
                 sm.update(sm_id, s_nc[j], bit, lut);
-                nc_tab[j][blk_base[j] | (uint32_t)sub_node] = sa.next[s_nc[j]][bit];
+                blk_ptr[j][sub_node] = sa.next[s_nc[j]][bit];
             }
 
             node = (node << 1) | bit;
@@ -1359,6 +1521,13 @@ static void run_layer4_b12_b13_impl(
             prev_surprise = clampf(b_final * 0.125f, 0.0f, 1.5f);
         }
 
+        if (write_prelm_bits) {
+            int qb = (int)(byte_sse2_bits * 32.0f + 0.5f);
+            if (qb < 0) qb = 0;
+            if (qb > 255) qb = 255;
+            prelm_bits_wr.put_byte((uint8_t)qb);
+        }
+
         // End-of-Byte Updates
 #ifdef ENABLE_STREAM_PPMD
         if (ppmd_live) {
@@ -1366,13 +1535,15 @@ static void run_layer4_b12_b13_impl(
             ppmd_live->Perceive(true_b);
             ppmd_live->ByteUpdate();
             const auto& pr = ppmd_live->BytePredict();
-            float mx = 0.0f;
+            float mx = -1.0f;
+            int top1 = 0;
             for (int j = 0; j < 256; ++j) {
                 float pv = pr[j];
                 ppmd_tree[256 + j] = pv;
-                if (pv > mx) mx = pv;
+                if (pv > mx) { mx = pv; top1 = j; }
             }
             live_ppmd_pmax = mx;
+            live_ppmd_top1 = top1;
             for (int j = 255; j >= 1; --j) {
                 ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
             }
@@ -1471,6 +1642,11 @@ static void run_layer4_b12_b13_impl(
         }
     }
 
+    int64_t ac_written = range_enc.finish_and_close();
+    if (out_ac_bytes) *out_ac_bytes = ac_written;
+    prelm_bits_wr.close();
+    ppmd_diag_wr.close();
+
     out_results[0] = lm_bits;
     out_results[1] = l0_bits;
     out_results[2] = l1_bits;
@@ -1479,6 +1655,72 @@ static void run_layer4_b12_b13_impl(
     out_results[5] = (double)match_hits / (double)(n > 0 ? n : 1);
     out_results[6] = (double)skipped_bits_cnt / (double)(total_bits_cnt > 0 ? total_bits_cnt : 1);
     out_results[7] = (double)gram_active_cnt / (double)(n > 0 ? n : 1);
+}
+
+int verify_range_coder_self_test() {
+    // 100% deterministic self-test: encode 65,536 pseudo-random bits with skewed probs -> decode -> compare!
+    const int N_BITS = 65536;
+    std::vector<int> bits(N_BITS);
+    std::vector<float> probs(N_BITS);
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (int i = 0; i < N_BITS; ++i) {
+        rng = splitmix64(rng);
+        float p = 0.001f + 0.998f * (float)(rng & 0xFFFFu) / 65535.0f;
+        probs[i] = p;
+        bits[i] = (((rng >> 16) & 0xFFFFu) < (uint64_t)(p * 65535.0f)) ? 1 : 0;
+    }
+    uint32_t x1 = 0u, x2 = 0xFFFFFFFFu;
+    std::vector<uint8_t> enc;
+    for (int i = 0; i < N_BITS; ++i) {
+        uint32_t p = (uint32_t)(probs[i] * 4096.0f + 0.5f);
+        if (p < 1u) p = 1u;
+        if (p > 4095u) p = 4095u;
+        uint32_t xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint64_t)p) >> 12);
+        if (bits[i]) x2 = xmid; else x1 = xmid + 1u;
+        while (((x1 ^ x2) & 0xFF000000u) == 0u) {
+            enc.push_back((uint8_t)(x2 >> 24));
+            x1 <<= 8; x2 = (x2 << 8) | 0xFFu;
+        }
+    }
+    enc.push_back((uint8_t)(x1 >> 24)); enc.push_back((uint8_t)(x1 >> 16));
+    enc.push_back((uint8_t)(x1 >> 8));  enc.push_back((uint8_t)(x1));
+
+    BinRangeDecoderMem dec;
+    dec.init(enc.data(), enc.size());
+    for (int i = 0; i < N_BITS; ++i) {
+        if (dec.decode_bit(probs[i]) != bits[i]) return 0;
+    }
+    return 1;
+}
+
+void run_layer4_b12_b13_stream_ppmd_ex(
+    const uint8_t* data,
+    int64_t n,
+    const uint16_t* lm_probs_u16,
+    const uint16_t* fw_probs_u16,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    double* out_results,
+    int64_t trace_start_byte,
+    int64_t trace_n_bytes,
+    float* out_bit_feats,
+    uint8_t* out_bit_targets,
+    uint8_t* out_bit_skipped,
+    const char* out_ac_path,
+    const char* out_prelm_bits_path,
+    const char* out_ppmd_diag_path,
+    int64_t* out_ac_bytes
+) {
+    run_layer4_b12_b13_impl(
+        data, n, lm_probs_u16, nullptr, fw_probs_u16,
+        stream_ppmd_order, stream_ppmd_mem_mb, stream_ppmd_use_disk,
+        adaptive_tau, table_bits, out_results,
+        trace_start_byte, trace_n_bytes, out_bit_feats, out_bit_targets, out_bit_skipped,
+        out_ac_path, out_prelm_bits_path, out_ppmd_diag_path, out_ac_bytes
+    );
 }
 
 void run_layer4_b12_b13(

@@ -55,6 +55,7 @@ class Layer4Result:
     bit_feats: Optional[np.ndarray] = None      # [trace_n * 8, 32] float32
     bit_targets: Optional[np.ndarray] = None    # [trace_n * 8] uint8
     bit_skipped: Optional[np.ndarray] = None    # [trace_n * 8] uint8
+    ac_bytes: int = 0                           # Real arithmetic-coded file bytes written (if out_ac_path set)
 
 
 # ---------------------------------------------------------------------------
@@ -100,12 +101,16 @@ def _run_cpp_b12_b13(
     stream_ppmd_order: int = 0,
     stream_ppmd_mem_mb: int = 0,
     stream_ppmd_use_disk: bool = False,
+    out_ac_path: Optional[Path] = None,
+    out_prelm_bits_path: Optional[Path] = None,
+    out_ppmd_diag_path: Optional[Path] = None,
 ) -> Layer4Result:
     lib = ctypes.CDLL(str(so_path))
     u8_p = ctypes.POINTER(ctypes.c_uint8)
     u16_p = ctypes.POINTER(ctypes.c_uint16)
     f32_p = ctypes.POINTER(ctypes.c_float)
     f64_p = ctypes.POINTER(ctypes.c_double)
+    i64_p = ctypes.POINTER(ctypes.c_int64)
 
     lib.run_layer4_b12_b13.argtypes = [
         u8_p, ctypes.c_int64,
@@ -117,7 +122,7 @@ def _run_cpp_b12_b13(
     ]
     lib.run_layer4_b12_b13.restype = None
 
-    lib.run_layer4_b12_b13_stream_ppmd.argtypes = [
+    lib.run_layer4_b12_b13_stream_ppmd_ex.argtypes = [
         u8_p, ctypes.c_int64,
         u16_p, u16_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -125,8 +130,15 @@ def _run_cpp_b12_b13(
         f64_p,
         ctypes.c_int64, ctypes.c_int64,
         f32_p, u8_p, u8_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        i64_p,
     ]
-    lib.run_layer4_b12_b13_stream_ppmd.restype = None
+    lib.run_layer4_b12_b13_stream_ppmd_ex.restype = None
+
+    if out_ac_path is not None and hasattr(lib, "verify_range_coder_self_test"):
+        lib.verify_range_coder_self_test.argtypes = []
+        lib.verify_range_coder_self_test.restype = ctypes.c_int
+        assert lib.verify_range_coder_self_test() == 1, "C++ Binary Arithmetic Range Coder self-test FAILED!"
 
     b_arr = np.ascontiguousarray(bodies, dtype=np.uint8)
     n = len(b_arr)
@@ -145,6 +157,7 @@ def _run_cpp_b12_b13(
         fw_ptr = fw_c.ctypes.data_as(u16_p)
 
     out_res = np.zeros(8, dtype=np.float64)
+    ac_written = ctypes.c_int64(0)
     if trace_n_bytes > 0:
         bit_feats = np.empty((trace_n_bytes * 8, 32), dtype=np.float32)
         bit_targets = np.empty((trace_n_bytes * 8,), dtype=np.uint8)
@@ -156,9 +169,13 @@ def _run_cpp_b12_b13(
         bit_feats = bit_targets = bit_skipped = None
         bf_ptr = bt_ptr = bs_ptr = None
 
+    ac_p = str(out_ac_path).encode("utf-8") if out_ac_path is not None else None
+    pb_p = str(out_prelm_bits_path).encode("utf-8") if out_prelm_bits_path is not None else None
+    pd_p = str(out_ppmd_diag_path).encode("utf-8") if out_ppmd_diag_path is not None else None
+
     t0 = time.time()
-    if stream_ppmd_order > 0 and stream_ppmd_mem_mb > 0 and pp_ptr is None:
-        lib.run_layer4_b12_b13_stream_ppmd(
+    if (stream_ppmd_order > 0 and stream_ppmd_mem_mb > 0 and pp_ptr is None) or ac_p or pb_p or pd_p:
+        lib.run_layer4_b12_b13_stream_ppmd_ex(
             b_arr.ctypes.data_as(u8_p), n,
             lm_ptr, fw_ptr,
             ctypes.c_int(stream_ppmd_order), ctypes.c_int(stream_ppmd_mem_mb),
@@ -167,8 +184,10 @@ def _run_cpp_b12_b13(
             out_res.ctypes.data_as(f64_p),
             ctypes.c_int64(trace_start_byte), ctypes.c_int64(trace_n_bytes),
             bf_ptr, bt_ptr, bs_ptr,
+            ac_p, pb_p, pd_p,
+            ctypes.byref(ac_written),
         )
-        backend_tag = f"C++17-AVX2-64L+PPMdO{stream_ppmd_order}({stream_ppmd_mem_mb}MB)"
+        backend_tag = f"C++17-AVX2-64L+PPMdO{stream_ppmd_order}({stream_ppmd_mem_mb}MB)" if stream_ppmd_order > 0 else "C++17-AVX2-64L"
     else:
         lib.run_layer4_b12_b13(
             b_arr.ctypes.data_as(u8_p), n,
@@ -196,6 +215,7 @@ def _run_cpp_b12_b13(
         bit_feats=bit_feats,
         bit_targets=bit_targets,
         bit_skipped=bit_skipped,
+        ac_bytes=int(ac_written.value),
     )
 
 
@@ -1306,6 +1326,9 @@ def run_layer4_b12_b13(
     stream_ppmd_order: int = 0,
     stream_ppmd_mem_mb: int = 0,
     stream_ppmd_use_disk: bool = False,
+    out_ac_path: Optional[Path] = None,
+    out_prelm_bits_path: Optional[Path] = None,
+    out_ppmd_diag_path: Optional[Path] = None,
 ) -> Layer4Result:
     """Run Bricks B12 + B13 using C++17 AVX2 (64-lane v4 + optional streaming PPMd O25) when available."""
     n = len(bodies)
@@ -1323,6 +1346,9 @@ def run_layer4_b12_b13(
                 stream_ppmd_order=stream_ppmd_order,
                 stream_ppmd_mem_mb=stream_ppmd_mem_mb,
                 stream_ppmd_use_disk=stream_ppmd_use_disk,
+                out_ac_path=out_ac_path,
+                out_prelm_bits_path=out_prelm_bits_path,
+                out_ppmd_diag_path=out_ppmd_diag_path,
             )
 
     if not _HAS_NUMBA:
