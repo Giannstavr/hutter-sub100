@@ -188,9 +188,10 @@ def score_side_streams(
 
         if run_layer4_b12_b13 is not None and len(v) >= b12_side_min_bytes:
             arr_s = np.frombuffer(v, dtype=np.uint8)
-            eff_side_mem = min(b12_side_ppmd_mem, max(256, int(len(v) // 100_000) * 16))
+            eff_side_mem = min(b12_side_ppmd_mem, max(64, int(len(v) // 100_000) * 16))
+            eff_tb = 18 if len(v) < 200_000 else (20 if len(v) < 1_000_000 else b12_side_table_bits)
             r_s = run_layer4_b12_b13(
-                arr_s, table_bits=b12_side_table_bits, adaptive_tau=7.5, trace_n_bytes=0,
+                arr_s, table_bits=eff_tb, adaptive_tau=7.5, trace_n_bytes=0,
                 work_dir=work_dir, repo_root=repo_root,
                 stream_ppmd_order=b12_side_ppmd_order,
                 stream_ppmd_mem_mb=eff_side_mem,
@@ -498,11 +499,13 @@ def main() -> None:
     ap.add_argument("--orders", type=str, default="12:256,12:1024,16:1024", help="Fast C PPMd7 order:mem_mb list")
     ap.add_argument("--no-verify", action="store_true", help="Skip bit-exact decode check (saves ~3 min/version)")
     ap.add_argument("--run-b12", action="store_true", help="Run C++17 AVX2 64-lane B12+B13 v4 on bodies (NO LM)")
-    ap.add_argument("--b12-table-bits", type=int, default=24, help="B12v4 CM hash table bits on bodies (24 = 520 MB RAM, 4x fewer collisions!)")
-    ap.add_argument("--b12-sides", action="store_true", help="Upgrade C: Compress large side-streams with B12v4-64L + PPMd O25!")
-    ap.add_argument("--b12-side-min-kb", type=int, default=500, help="Minimum raw KB for B12v4 side-stream compression (default 500)")
+    ap.add_argument("--b12-table-bits", type=int, default=22, help="B12v4 CM hash table bits on bodies (22 = optimal on 352MB bodies)")
+    ap.add_argument("--b12-sides", action="store_true", help="Upgrade C: Compress side-streams with B12v4-64L + PPMd O25!")
+    ap.add_argument("--b12-side-min-kb", type=int, default=20, help="Minimum raw KB for B12v4 side-stream compression (default 20)")
     ap.add_argument("--b12-side-ppmd-order", type=int, default=25, help="In-stream PPMd order for side-streams (default 25)")
     ap.add_argument("--b12-side-ppmd-mem", type=int, default=1024, help="Max PPMd RAM (MB) per side-stream (default 1024)")
+    ap.add_argument("--side-squeeze-v2", action="store_true", help="Apply 13 bit-exact Side-Stream Squeeze v2 transforms (0 body impact!)")
+    ap.add_argument("--sides-only-dir", type=str, default=None, help="Fast offline mode: load saved sides_raw/*.bin directly & run Squeeze v2 + B12v4-O25 (skips V20 & bodies!)")
     ap.add_argument("--b12-ppmd-order", type=int, default=25, help="In-stream PPMd order fed into B12 Lane 1 (0=off, default 25)")
     ap.add_argument("--b12-ppmd-mem", type=int, default=14000, help="In-stream PPMd memory in MB (default 14000 = 14 GB; fits in Kaggle 30 GB RAM!)")
     ap.add_argument("--b12-ppmd-disk", action="store_true", help="Use mmap_to_disk for huge 14 GB PPMd O25")
@@ -523,6 +526,50 @@ def main() -> None:
         save_dir = repo_root / "saved_enwik9_cpu"
     save_dir.mkdir(parents=True, exist_ok=True)
     print(f"[Output] Persistent Save Dir: {save_dir}", flush=True)
+
+    # Fast Offline Sides-Only Mode: runs Side-Stream Squeeze v2 + B12v4-O25 directly on saved sides_raw/!
+    if args.sides_only_dir:
+        from src.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+
+        sraw_dir = Path(args.sides_only_dir)
+        orig_sides = {p.stem: p.read_bytes() for p in sorted(sraw_dir.glob("*.bin"))}
+        print(f"[Sides-Only Mode] Loaded {len(orig_sides)} raw side-streams ({sum(len(v) for v in orig_sides.values())/1e6:.2f} MB) from {sraw_dir}", flush=True)
+        if args.side_squeeze_v2:
+            t_sq = time.time()
+            sq_sides = encode_side_streams_v2(orig_sides)
+            rec_sides = decode_side_streams_v2(sq_sides)
+            assert set(rec_sides.keys()) == set(orig_sides.keys()) and all(rec_sides[k] == orig_sides[k] for k in orig_sides), "Side Squeeze v2 BIT-EXACT CHECK FAILED!"
+            del rec_sides
+            print(f"[Side Squeeze v2] 100% BIT-EXACT VERIFIED! {len(orig_sides)} -> {len(sq_sides)} streams in {time.time()-t_sq:.1f}s", flush=True)
+            target_sides = sq_sides
+        else:
+            target_sides = orig_sides
+
+        out_comp_dir = save_dir / "sides_v2_compressed"
+        out_raw_dir = save_dir / "sides_v2_raw"
+        t_sc = time.time()
+        lz_t, imp3_t, best_t, brk = score_side_streams(
+            target_sides,
+            run_b12_sides=args.b12_sides,
+            b12_side_min_bytes=args.b12_side_min_kb * 1000,
+            b12_side_ppmd_order=args.b12_side_ppmd_order,
+            b12_side_ppmd_mem=args.b12_side_ppmd_mem,
+            work_dir=work_dir,
+            repo_root=repo_root,
+            save_sides_dir=out_comp_dir,
+            save_sides_raw_dir=out_raw_dir if args.side_squeeze_v2 else None,
+        )
+        print(
+            f"\n==> [Sides-Only FINAL] LZMA-6={lz_t:,d} B | Imp#3={imp3_t:,d} B | "
+            f"REAL Best={best_t:,d} B ({best_t/1e6:.3f} MB) | vs prev 16,696,639 B: {best_t - 16696639:+,d} B [{time.time()-t_sc:.1f}s]",
+            flush=True,
+        )
+        top12 = sorted(brk.items(), key=lambda x: -x[1]["best"])[:12]
+        print("  Top 12: " + " | ".join(f"{k}={v['best']:,d}({v['winner']})" for k, v in top12), flush=True)
+        out_j = save_dir / "sides_v2_results.json"
+        out_j.write_text(json.dumps({"lzma": lz_t, "imp3": imp3_t, "best": best_t, "breakdown": brk}, indent=2), encoding="utf-8")
+        print(f"[Saved compressed v2 side-streams & results -> {save_dir}]", flush=True)
+        return
 
     enwik9_path = find_or_download_enwik9(repo_root, work_dir)
     n_bytes = min(args.mb * 1_000_000, enwik9_path.stat().st_size)
