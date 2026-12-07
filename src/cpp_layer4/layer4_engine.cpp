@@ -573,24 +573,19 @@ struct ColPrecond64 {
 };
 
 // ---------------------------------------------------------------------------
-// B13: Bayesian 4-Expert Fixed-Share Combiner (final_mix.cpp)
+// B13: Bayesian 4-Expert Fixed-Share Combiner (zero exp/log! 100% exact!)
 // ---------------------------------------------------------------------------
 struct Bayes4 {
-    double lw[4] = {0.0, 0.0, 0.0, 0.0};
+    double bw[4] = {0.25, 0.25, 0.25, 0.25};
     double pk[4] = {0.5, 0.5, 0.5, 0.5};
     float w_bay = 0.25f;
     float s_bay = 0.0f;
 
     inline float predict(const float s4[4], const MathLUT& lut) {
-        double mx = lw[0];
-        for (int k = 1; k < 4; ++k) if (lw[k] > mx) mx = lw[k];
-        double v[4], sum = 0.0;
-        for (int k = 0; k < 4; ++k) { v[k] = std::exp(lw[k] - mx); sum += v[k]; }
-        double inv_s = 1.0 / sum;
         double pm = 0.0;
         for (int k = 0; k < 4; ++k) {
             pk[k] = (double)clampf(lut.squash(s4[k]), 1e-6f, 1.0f - 1e-6f);
-            pm += (v[k] * inv_s) * pk[k];
+            pm += bw[k] * pk[k];
         }
         s_bay = lut.stretch(clampf((float)pm, 1e-6f, 1.0f - 1e-6f));
         return s_bay;
@@ -598,17 +593,15 @@ struct Bayes4 {
 
     inline void update(int bit, float err_final, float lr) {
         w_bay = clampf(w_bay - lr * 0.6f * err_final * s_bay, -2.0f, 4.0f);
+        double sum = 0.0;
         for (int k = 0; k < 4; ++k) {
             double pt = bit ? pk[k] : (1.0 - pk[k]);
-            lw[k] += std::log(pt < 1e-7 ? 1e-7 : pt);
+            bw[k] *= (pt < 1e-7 ? 1e-7 : pt);
+            sum += bw[k];
         }
-        double mx = lw[0];
-        for (int k = 1; k < 4; ++k) if (lw[k] > mx) mx = lw[k];
-        double v[4], sum = 0.0;
-        for (int k = 0; k < 4; ++k) { v[k] = std::exp(lw[k] - mx); sum += v[k]; }
         constexpr double alpha = 0.01;
-        double inv_s = (1.0 - alpha) / sum;
-        for (int k = 0; k < 4; ++k) lw[k] = std::log(v[k] * inv_s + alpha * 0.25);
+        double inv_s = (1.0 - alpha) / (sum > 1e-30 ? sum : 1e-30);
+        for (int k = 0; k < 4; ++k) bw[k] = bw[k] * inv_s + alpha * 0.25;
     }
 };
 
@@ -660,12 +653,31 @@ struct AdaptiveDepthGate16 {
 
     inline void update(int bit) {
         float e = p - (float)bit;
+        if (std::fabs(e) < 0.002f) return;  // Confident correct bit: zero effective grad!
         constexpr float lr = 0.015f;
+#if defined(__AVX2__)
+        __m256 ve = _mm256_set1_ps(e);
+        __m256 vlr = _mm256_set1_ps(lr);
+        __m256 veps = _mm256_set1_ps(1e-4f);
+        __m256 vhi = _mm256_set1_ps(8.0f);
+        __m256 vlo = _mm256_set1_ps(-8.0f);
+        for (int i = 0; i < 16; i += 8) {
+            __m256 vf = _mm256_load_ps(f + i);
+            __m256 vgi = _mm256_mul_ps(ve, vf);
+            __m256 vg = _mm256_fmadd_ps(vgi, vgi, _mm256_load_ps(g + i));
+            _mm256_store_ps(g + i, vg);
+            __m256 denom = _mm256_add_ps(_mm256_sqrt_ps(vg), veps);
+            __m256 vw = _mm256_sub_ps(_mm256_load_ps(w + i), _mm256_div_ps(_mm256_mul_ps(vlr, vgi), denom));
+            vw = _mm256_min_ps(_mm256_max_ps(vw, vlo), vhi);
+            _mm256_store_ps(w + i, vw);
+        }
+#else
         for (int i = 0; i < 16; ++i) {
             float gi = e * f[i];
             g[i] += gi * gi;
             w[i] = clampf(w[i] - lr * gi / (std::sqrt(g[i]) + 1e-4f), -8.0f, 8.0f);
         }
+#endif
     }
 };
 
@@ -781,9 +793,9 @@ static void run_layer4_b12_b13_impl(
     std::vector<uint8_t> last_byte_after(M_LASTB + 1, 0);
     std::vector<uint8_t> last_byte_after2(M_LASTB + 1, 0);
 
-    // 5-Order Match Bank
+    // 5-Order Match Bank (scales up to 2^23 = 160 MB at table_bits=24!)
     MatchSlot mat[5];
-    int mbits = std::min(table_bits + 1, 22);
+    int mbits = std::min(table_bits, 23);
     mat[0].init(mbits, 4);
     mat[1].init(mbits, 6);
     mat[2].init(mbits, 9);
@@ -848,8 +860,10 @@ static void run_layer4_b12_b13_impl(
     int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0, prev_cls4 = 0, prev_cls5 = 0, prev_cls6 = 0;
 
     float lm_p[256], ppmd_p[256], fw_p[256];
-    for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
     float lm_tree[512], ppmd_tree[512], fw_tree[512];
+    for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
+    build_bit_tree(ppmd_p, ppmd_tree);
+    float live_ppmd_pmax = 1.0f / 256.0f;
 
     double lm_bits = 0.0, l0_bits = 0.0, l1_bits = 0.0, sse1_bits = 0.0, sse2_bits = 0.0;
     int64_t match_hits = 0, total_bits_cnt = 0, skipped_bits_cnt = 0, gram_active_cnt = 0;
@@ -914,14 +928,7 @@ static void run_layer4_b12_b13_impl(
         }
 #ifdef ENABLE_STREAM_PPMD
         else if (ppmd_live) {
-            for (int j = 0; j < 256; ++j) {
-                float pv = ppmd_p[j];
-                ppmd_tree[256 + j] = pv;
-                if (pv > pmax) pmax = pv;
-            }
-            for (int j = 255; j >= 1; --j) {
-                ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
-            }
+            pmax = live_ppmd_pmax;
         }
 #endif
         if (has_fw) {
@@ -1219,6 +1226,9 @@ static void run_layer4_b12_b13_impl(
                 alignas(32) float z1_in[32] = {0.0f};
                 float l0_sum = 0.0f, best_l0_abs = -1.0f, best_l0_z = 0.0f;
                 for (int m = 0; m < M0; ++m) {
+                    __builtin_prefetch(&W0[(size_t)(row_off[m] + c0[m]) * 64], 0, 1);
+                }
+                for (int m = 0; m < M0; ++m) {
                     const float* wm = &W0[(size_t)(row_off[m] + c0[m]) * 64];
                     float zm = clampf(dot64(wm, xt), -12.0f, 12.0f);
                     z1_in[m] = zm;
@@ -1279,11 +1289,28 @@ static void run_layer4_b12_b13_impl(
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.005f) {
                     const float lr1_ada = 0.018f * decay;
+#if defined(__AVX2__)
+                    __m256 veb = _mm256_set1_ps(e_bay);
+                    __m256 vlr1 = _mm256_set1_ps(lr1_ada);
+                    __m256 vone = _mm256_set1_ps(1.0f);
+                    __m256 vhi3 = _mm256_set1_ps(3.0f);
+                    __m256 vlo3 = _mm256_set1_ps(-3.0f);
+                    for (int j = 0; j < 24; j += 8) {
+                        __m256 vz = _mm256_load_ps(z1_in + j);
+                        __m256 vgj = _mm256_mul_ps(veb, vz);
+                        __m256 vg = _mm256_fmadd_ps(vgj, vgj, _mm256_load_ps(G1_base + j));
+                        _mm256_store_ps(G1_base + j, vg);
+                        __m256 vw = _mm256_sub_ps(_mm256_load_ps(W1_base + j), _mm256_div_ps(_mm256_mul_ps(vlr1, vgj), _mm256_add_ps(_mm256_sqrt_ps(vg), vone)));
+                        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo3), vhi3);
+                        _mm256_store_ps(W1_base + j, vw);
+                    }
+#else
                     for (int j = 0; j < 24; ++j) {
                         float gj = e_bay * z1_in[j];
                         G1_base[j] += gj * gj;
                         W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
                     }
+#endif
                     axpy32_clamp(w1a, z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                 }
 
@@ -1292,7 +1319,7 @@ static void run_layer4_b12_b13_impl(
                     float w_eff = clampf(W1_base[m] + w1a[m], 0.05f, 1.5f);
                     float e_e2e = 0.50f * e_local + 0.50f * e_bay * (w_eff * (float)M0 * 0.5f);
                     float step = -kLr0[m] * decay * e_e2e;
-                    if (std::fabs(step) > 4e-5f) {
+                    if (std::fabs(step) > 6e-5f) {
                         axpy64_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 64], xt, step, 4.0f);
                     }
                 }
@@ -1339,7 +1366,16 @@ static void run_layer4_b12_b13_impl(
             ppmd_live->Perceive(true_b);
             ppmd_live->ByteUpdate();
             const auto& pr = ppmd_live->BytePredict();
-            for (int j = 0; j < 256; ++j) ppmd_p[j] = pr[j];
+            float mx = 0.0f;
+            for (int j = 0; j < 256; ++j) {
+                float pv = pr[j];
+                ppmd_tree[256 + j] = pv;
+                if (pv > mx) mx = pv;
+            }
+            live_ppmd_pmax = mx;
+            for (int j = 255; j >= 1; --j) {
+                ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
+            }
         }
 #endif
         last_byte_after[lb_idx] = true_b;

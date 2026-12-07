@@ -188,8 +188,15 @@ qword GetUsedMemory() {
 }
 
 void StopSubAllocator() {
-  if( SubAllocatorSize ) SubAllocatorSize=0, delete[] HeapStart;
-
+  if( SubAllocatorSize && HeapStart ) {
+    if (mmap_to_disk) {
+      munmap(HeapStart, mmap_size);
+    } else {
+      delete[] HeapStart;
+    }
+    HeapStart = NULL;
+    SubAllocatorSize = 0;
+  }
 }
 
 void GlueFreeBlocks() {
@@ -1296,7 +1303,7 @@ void processSymbol2_T( PPM_CONTEXT& q, int ) {
   }
 
   ~ppmd_Model() {
-    //StopSubAllocator();
+    StopSubAllocator();
   }
 
 void ppmd_PrepareByte( void ) {
@@ -1382,13 +1389,19 @@ void PPMD::ByteUpdate() {
   ++counter_;
   ppmd_model_->ppmd_UpdateByte(byte_);
   ppmd_model_->ppmd_PrepareByte();
+  float s = 0.0f;
   for (int i = 0; i < 256; ++i) {
-    probs_[i] = ppmd_model_->sqp[i];
-    if (probs_[i] < 1) probs_[i] = 1;
+    float v = (float)ppmd_model_->sqp[i];
+    if (v < 1.0f) v = 1.0f;
+    probs_[i] = v;
+    s += v;
+  }
+  const float inv_s = 1.0f / s;
+  for (int i = 0; i < 256; ++i) {
+    probs_[i] *= inv_s;
   }
   ByteModel::ByteUpdate();
-  probs_ /= probs_.sum();
-  if (mmap_to_disk && counter_ % 20000 == 0) {
+  if (mmap_to_disk && counter_ % 200000 == 0) {
     // The suballocator keeps absolute pointers into the heap (pText,
     // UnitsStart, LoUnit, HiUnit, AuxUnit, MinContext, MaxContext,
     // FoundState), and none of them are rebased here -- so the remap has to

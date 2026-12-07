@@ -140,13 +140,14 @@ def score_side_streams(
     streams: dict[str, bytes],
     run_b12_sides: bool = False,
     b12_side_min_bytes: int = 500_000,
-    b12_side_ppmd_order: int = 20,
-    b12_side_ppmd_mem: int = 512,
+    b12_side_ppmd_order: int = 25,
+    b12_side_ppmd_mem: int = 1024,
+    b12_side_table_bits: int = 21,
     work_dir: Path | None = None,
     repo_root: Path | None = None,
     save_sides_dir: Path | None = None,
 ) -> tuple[int, int, int, dict[str, dict]]:
-    """Score all V20 side-streams with LZMA-6, fast PPMd7 O12/O16, and optional Upgrade C B12v4+PPMdO20."""
+    """Score all V20 side-streams with LZMA-6, fast PPMd7 O12/O16, and optional Upgrade C B12v4+PPMdO25."""
     lz_tot = 0
     imp3_tot = 0
     b12_tot = 0
@@ -186,11 +187,13 @@ def score_side_streams(
         b12_b = imp3_b
         if run_layer4_b12_b13 is not None and len(v) >= b12_side_min_bytes:
             arr_s = np.frombuffer(v, dtype=np.uint8)
+            # Scale side-stream PPMd RAM cleanly to stream size (256..b12_side_ppmd_mem MB)
+            eff_side_mem = min(b12_side_ppmd_mem, max(256, int(len(v) // 100_000) * 16))
             r_s = run_layer4_b12_b13(
-                arr_s, table_bits=20, adaptive_tau=7.5, trace_n_bytes=0,
+                arr_s, table_bits=b12_side_table_bits, adaptive_tau=7.5, trace_n_bytes=0,
                 work_dir=work_dir, repo_root=repo_root,
                 stream_ppmd_order=b12_side_ppmd_order,
-                stream_ppmd_mem_mb=b12_side_ppmd_mem,
+                stream_ppmd_mem_mb=eff_side_mem,
                 stream_ppmd_use_disk=False,
             )
             b12_b = int(round(r_s.sse2_bpb * len(v) / 8.0)) + 16
@@ -226,8 +229,11 @@ def run_one_version(
     run_b12: bool = False,
     run_b12_sides: bool = False,
     b12_side_min_bytes: int = 500_000,
+    b12_side_ppmd_order: int = 25,
+    b12_side_ppmd_mem: int = 1024,
+    b12_table_bits: int = 24,
     b12_ppmd_order: int = 0,
-    b12_ppmd_mem: int = 4096,
+    b12_ppmd_mem: int = 8192,
     b12_ppmd_disk: bool = False,
     skip_pyppmd: bool = False,
     work_dir: Path | None = None,
@@ -314,13 +320,15 @@ def run_one_version(
             flush=True,
         )
 
-        side_mode = f"LZMA-6 vs PPMd7 O12/O16 vs B12v4+PPMdO20 (>= {b12_side_min_bytes//1000} KB)" if run_b12_sides else "LZMA-6 vs PPMd7 O12/O16"
+        side_mode = f"LZMA-6 vs PPMd7 O12/O16 vs B12v4+PPMdO{b12_side_ppmd_order} (>= {b12_side_min_bytes//1000} KB)" if run_b12_sides else "LZMA-6 vs PPMd7 O12/O16"
         print(f"  [3/4] Scoring & saving side-streams ({side_mode})...", flush=True)
         t_s = time.time()
         side_lz, side_imp3, side_best, side_breakdown = score_side_streams(
             streams,
             run_b12_sides=run_b12_sides,
             b12_side_min_bytes=b12_side_min_bytes,
+            b12_side_ppmd_order=b12_side_ppmd_order,
+            b12_side_ppmd_mem=b12_side_ppmd_mem,
             work_dir=work_dir,
             repo_root=repo_root,
             save_sides_dir=sides_dir,
@@ -380,10 +388,10 @@ def run_one_version(
     if run_b12 and work_dir is not None and repo_root is not None:
         from src.layer4_b12_b14 import run_layer4_b12_b13
         arr_b = np.frombuffer(bodies, dtype=np.uint8)
-        tag = f"64L+PPMdO{b12_ppmd_order}({b12_ppmd_mem}MB)" if b12_ppmd_order > 0 else "64L-Standalone"
+        tag = f"64L(tb={b12_table_bits})+PPMdO{b12_ppmd_order}({b12_ppmd_mem}MB)" if b12_ppmd_order > 0 else f"64L(tb={b12_table_bits})-Standalone"
         print(f"  [B12+B13 v4 {tag}] Running C++17 AVX2 on {n_b/1e6:.2f} MB bodies (RSS {rss_gb():.1f}G)...", flush=True)
         r4 = run_layer4_b12_b13(
-            arr_b, table_bits=22, adaptive_tau=7.5, trace_n_bytes=0,
+            arr_b, table_bits=b12_table_bits, adaptive_tau=7.5, trace_n_bytes=0,
             work_dir=work_dir, repo_root=repo_root,
             stream_ppmd_order=b12_ppmd_order,
             stream_ppmd_mem_mb=b12_ppmd_mem,
@@ -431,10 +439,13 @@ def main() -> None:
     ap.add_argument("--orders", type=str, default="12:256,12:1024,16:1024", help="Fast C PPMd7 order:mem_mb list")
     ap.add_argument("--no-verify", action="store_true", help="Skip bit-exact decode check (saves ~3 min/version)")
     ap.add_argument("--run-b12", action="store_true", help="Run C++17 AVX2 64-lane B12+B13 v4 on bodies (NO LM)")
-    ap.add_argument("--b12-sides", action="store_true", help="Upgrade C: Compress large side-streams with B12v4-64L + PPMd O20!")
+    ap.add_argument("--b12-table-bits", type=int, default=24, help="B12v4 CM hash table bits on bodies (24 = 520 MB RAM, 4x fewer collisions!)")
+    ap.add_argument("--b12-sides", action="store_true", help="Upgrade C: Compress large side-streams with B12v4-64L + PPMd O25!")
     ap.add_argument("--b12-side-min-kb", type=int, default=500, help="Minimum raw KB for B12v4 side-stream compression (default 500)")
+    ap.add_argument("--b12-side-ppmd-order", type=int, default=25, help="In-stream PPMd order for side-streams (default 25)")
+    ap.add_argument("--b12-side-ppmd-mem", type=int, default=1024, help="Max PPMd RAM (MB) per side-stream (default 1024)")
     ap.add_argument("--b12-ppmd-order", type=int, default=25, help="In-stream PPMd order fed into B12 Lane 1 (0=off, default 25)")
-    ap.add_argument("--b12-ppmd-mem", type=int, default=8192, help="In-stream PPMd memory in MB (default 8192; up to 14000 w/ --b12-ppmd-disk)")
+    ap.add_argument("--b12-ppmd-mem", type=int, default=14000, help="In-stream PPMd memory in MB (default 14000 = 14 GB; fits in Kaggle 30 GB RAM!)")
     ap.add_argument("--b12-ppmd-disk", action="store_true", help="Use mmap_to_disk for huge 14 GB PPMd O25")
     ap.add_argument("--skip-pyppmd", action="store_true", help="Skip pyppmd sweep when only running B12+PPMdO25")
     ap.add_argument("--save-dir", type=str, default=None, help="Persistent output dir (default /kaggle/working/saved_enwik9_cpu)")
@@ -483,6 +494,9 @@ def main() -> None:
             run_b12=args.run_b12,
             run_b12_sides=args.b12_sides,
             b12_side_min_bytes=args.b12_side_min_kb * 1000,
+            b12_side_ppmd_order=args.b12_side_ppmd_order,
+            b12_side_ppmd_mem=args.b12_side_ppmd_mem,
+            b12_table_bits=args.b12_table_bits,
             b12_ppmd_order=args.b12_ppmd_order,
             b12_ppmd_mem=args.b12_ppmd_mem,
             b12_ppmd_disk=args.b12_ppmd_disk,
