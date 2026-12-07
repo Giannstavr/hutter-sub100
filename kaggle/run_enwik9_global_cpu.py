@@ -87,22 +87,33 @@ def find_or_download_enwik9(repo_root: Path, work_dir: Path) -> Path:
     return out_path
 
 
-def ppmd7_compress_streaming(data: bytes, order: int, mem_mb: int, label: str = "", verbose: bool = True) -> int:
+def ppmd7_compress_streaming(
+    data: bytes,
+    order: int,
+    mem_mb: int,
+    label: str = "",
+    verbose: bool = True,
+    return_blob: bool = False,
+) -> int | tuple[int, bytes]:
     """Fast C 7-Zip Ppmd7Encoder (~2-4 MB/s) with live progress bar every 5%."""
     import pyppmd
 
     n = len(data)
     if n == 0:
-        return 0
+        return (0, b"") if return_blob else 0
     order = min(order, 16)
     enc = pyppmd.Ppmd7Encoder(max_order=order, mem_size=mem_mb << 20)
     chunk = max(1 << 20, n // 20)  # ~5% chunks (at least 1 MB)
     out_bytes = 0
+    blobs: list[bytes] = [] if return_blob else []
     t0 = time.time()
     pos = 0
     while pos < n:
         end = min(pos + chunk, n)
-        out_bytes += len(enc.encode(data[pos:end]))
+        c_out = enc.encode(data[pos:end])
+        out_bytes += len(c_out)
+        if return_blob:
+            blobs.append(c_out)
         pos = end
         if verbose and n >= 5_000_000:
             dt = max(time.time() - t0, 1e-6)
@@ -117,36 +128,92 @@ def ppmd7_compress_streaming(data: bytes, order: int, mem_mb: int, label: str = 
                 f"~{bpb_est:.4f} bpb_s | {mb_s:.2f} MB/s | ETA {eta_s:.0f}s | RSS {rss_gb():.1f}G",
                 flush=True,
             )
-    out_bytes += len(enc.flush())
+    f_out = enc.flush()
+    out_bytes += len(f_out)
+    if return_blob:
+        blobs.append(f_out)
+        return out_bytes + 8, b"".join(blobs)
     return out_bytes + 8
 
 
-def score_side_streams(streams: dict[str, bytes]) -> tuple[int, int, dict[str, int]]:
+def score_side_streams(
+    streams: dict[str, bytes],
+    run_b12_sides: bool = False,
+    b12_side_min_bytes: int = 500_000,
+    b12_side_ppmd_order: int = 20,
+    b12_side_ppmd_mem: int = 512,
+    work_dir: Path | None = None,
+    repo_root: Path | None = None,
+    save_sides_dir: Path | None = None,
+) -> tuple[int, int, int, dict[str, dict]]:
+    """Score all V20 side-streams with LZMA-6, fast PPMd7 O12/O16, and optional Upgrade C B12v4+PPMdO20."""
     lz_tot = 0
-    best_tot = 0
-    breakdown: dict[str, int] = {}
+    imp3_tot = 0
+    b12_tot = 0
+    breakdown: dict[str, dict] = {}
     items = [(k, v) for k, v in sorted(streams.items()) if k != "bodies"]
     n_tot = len(items)
     t0 = time.time()
+    if save_sides_dir is not None:
+        save_sides_dir.mkdir(parents=True, exist_ok=True)
+
+    run_layer4_b12_b13 = None
+    if run_b12_sides and work_dir is not None and repo_root is not None:
+        from src.layer4_b12_b14 import run_layer4_b12_b13 as _rl4
+        run_layer4_b12_b13 = _rl4
+
     for idx, (k, v) in enumerate(items, 1):
         if not v:
-            breakdown[k] = 0
+            breakdown[k] = {"raw": 0, "lzma": 0, "ppmd": 0, "b12": 0, "best": 0, "winner": "empty"}
             continue
-        lz = len(lzma.compress(v, preset=6))
-        pm = ppmd7_compress_streaming(v, order=12, mem_mb=64, verbose=False)
-        b = min(lz, pm)
-        winner = "PPMd" if pm < lz else "LZMA"
+        lz_blob = lzma.compress(v, preset=6)
+        lz = len(lz_blob)
+        pm_order = 16 if len(v) >= 2_000_000 else 12
+        pm_mem = 256 if len(v) >= 2_000_000 else 64
+        pm, pm_blob = ppmd7_compress_streaming(v, order=pm_order, mem_mb=pm_mem, verbose=False, return_blob=True)
+        imp3_b = min(lz, pm)
+        winner = f"PPMdO{pm_order}" if pm < lz else "LZMA"
+
+        # Save lossless compressed side-stream blob offline so we can reconstruct raw stream anytime!
+        if save_sides_dir is not None:
+            if pm < lz:
+                (save_sides_dir / f"{k}.ppmd7_o{pm_order}_m{pm_mem}").write_bytes(pm_blob)
+            else:
+                (save_sides_dir / f"{k}.xz").write_bytes(lz_blob)
+        del lz_blob, pm_blob
+
+        best_b = imp3_b
+        b12_b = imp3_b
+        if run_layer4_b12_b13 is not None and len(v) >= b12_side_min_bytes:
+            arr_s = np.frombuffer(v, dtype=np.uint8)
+            r_s = run_layer4_b12_b13(
+                arr_s, table_bits=20, adaptive_tau=7.5, trace_n_bytes=0,
+                work_dir=work_dir, repo_root=repo_root,
+                stream_ppmd_order=b12_side_ppmd_order,
+                stream_ppmd_mem_mb=b12_side_ppmd_mem,
+                stream_ppmd_use_disk=False,
+            )
+            b12_b = int(round(r_s.sse2_bpb * len(v) / 8.0)) + 16
+            if b12_b < best_b:
+                best_b = b12_b
+                winner = f"B12v4+O{b12_side_ppmd_order}"
+
         lz_tot += lz
-        best_tot += b
-        breakdown[k] = b
-        if len(v) >= 500_000 or idx == n_tot:
+        imp3_tot += imp3_b
+        b12_tot += best_b
+        breakdown[k] = {
+            "raw": len(v), "lzma": lz, "ppmd": pm, "imp3": imp3_b,
+            "b12": b12_b, "best": best_b, "winner": winner,
+        }
+        if len(v) >= b12_side_min_bytes or idx == n_tot:
             pct = 100.0 * idx / max(n_tot, 1)
             bar = "#" * int(pct // 5) + "." * (20 - int(pct // 5))
+            d_str = f" (B12 {best_b - imp3_b:+,d} B)" if best_b < imp3_b else ""
             print(
-                f"    [Side {idx:2d}/{n_tot:2d}] [{bar}] {k:<16s} raw={len(v)/1e6:6.2f}MB -> {b/1e6:5.2f}MB ({winner}) [{time.time()-t0:.1f}s | RSS {rss_gb():.1f}G]",
+                f"    [Side {idx:2d}/{n_tot:2d}] [{bar}] {k:<16s} raw={len(v)/1e6:6.2f}MB -> {best_b/1e6:5.2f}MB ({winner}){d_str} [{time.time()-t0:.1f}s | RSS {rss_gb():.1f}G]",
                 flush=True,
             )
-    return lz_tot, best_tot, breakdown
+    return lz_tot, imp3_tot, b12_tot, breakdown
 
 
 def run_one_version(
@@ -157,11 +224,14 @@ def run_one_version(
     ppmd_configs: list[tuple[int, int]],
     verify_exact: bool = True,
     run_b12: bool = False,
+    run_b12_sides: bool = False,
+    b12_side_min_bytes: int = 500_000,
     b12_ppmd_order: int = 0,
     b12_ppmd_mem: int = 4096,
     b12_ppmd_disk: bool = False,
     skip_pyppmd: bool = False,
     work_dir: Path | None = None,
+    save_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> dict:
     from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
@@ -172,25 +242,32 @@ def run_one_version(
     print(f"  RUNNING GLOBAL 1x{n_bytes/1e6:.0f} MB — LAYER 1 {ver.upper()} (CPU ONLY, NO LM) | RSS {rss_gb():.1f}G", flush=True)
     print(f"==========================================================================", flush=True)
 
-    cache_dir = (work_dir / f"cache_{ver}_{n_bytes // 1_000_000}mb") if work_dir else None
+    persist_root = save_dir if save_dir is not None else work_dir
+    cache_dir = (persist_root / f"cache_{ver}_{n_bytes // 1_000_000}mb") if persist_root else None
     cache_bodies = (cache_dir / "bodies.bin") if cache_dir else None
     cache_meta = (cache_dir / "meta.json") if cache_dir else None
+    sides_dir = (cache_dir / "sides_packed") if cache_dir else None
 
+    cache_hit = False
+    side_imp3 = 0
+    side_breakdown: dict[str, dict] = {}
     if cache_bodies and cache_meta and cache_bodies.exists() and cache_meta.exists():
         meta = json.loads(cache_meta.read_text(encoding="utf-8"))
-        if meta.get("sha256") == raw_sha256.hex():
+        # Only reuse cache if b12_sides requirement is already satisfied in cache!
+        if meta.get("sha256") == raw_sha256.hex() and (not run_b12_sides or meta.get("has_b12_sides", False)):
             bodies = cache_bodies.read_bytes()
             n_b = len(bodies)
             enc_s = meta["enc_sec"]
             dec_s = meta["dec_sec"]
             side_lz = meta["side_lzma"]
+            side_imp3 = meta.get("side_imp3", meta["side_best"])
             side_best = meta["side_best"]
+            side_breakdown = meta.get("side_breakdown", {})
             streams = {"bodies": bodies}
-            print(f"  [Cache HIT!] Loaded cached {ver.upper()} bodies ({n_b/1e6:.2f} MB) & side ({side_best/1e6:.2f} MB) in 0.1s!", flush=True)
-        else:
-            cache_bodies = None
+            cache_hit = True
+            print(f"  [Cache HIT!] Loaded cached {ver.upper()} bodies ({n_b/1e6:.2f} MB) & side ({side_best/1e6:.2f} MB) from {cache_dir}!", flush=True)
 
-    if not (cache_bodies and cache_meta and cache_bodies.exists() and cache_meta.exists()):
+    if not cache_hit:
         with open(enwik9_path, "rb") as f:
             raw = f.read(n_bytes)
 
@@ -237,24 +314,34 @@ def run_one_version(
             flush=True,
         )
 
-        print(f"  [3/4] Scoring side-streams (Imp #3: best of LZMA-6 vs fast PPMd7 O12)...", flush=True)
+        side_mode = f"LZMA-6 vs PPMd7 O12/O16 vs B12v4+PPMdO20 (>= {b12_side_min_bytes//1000} KB)" if run_b12_sides else "LZMA-6 vs PPMd7 O12/O16"
+        print(f"  [3/4] Scoring & saving side-streams ({side_mode})...", flush=True)
         t_s = time.time()
-        side_lz, side_best, breakdown = score_side_streams(streams)
+        side_lz, side_imp3, side_best, side_breakdown = score_side_streams(
+            streams,
+            run_b12_sides=run_b12_sides,
+            b12_side_min_bytes=b12_side_min_bytes,
+            work_dir=work_dir,
+            repo_root=repo_root,
+            save_sides_dir=sides_dir,
+        )
         print(
-            f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3 Best={side_best:,d} B "
-            f"({side_best - side_lz:+,d} B) [{time.time()-t_s:.1f}s | RSS {rss_gb():.1f}G]",
+            f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3={side_imp3:,d} B -> Best={side_best:,d} B "
+            f"(B12v4 gain: {side_best - side_imp3:+,d} B, total vs LZMA: {side_best - side_lz:+,d} B) [{time.time()-t_s:.1f}s | RSS {rss_gb():.1f}G]",
             flush=True,
         )
-        top_sides = sorted(breakdown.items(), key=lambda x: -x[1])[:12]
-        print("  Top 12 side-streams: " + " | ".join(f"{k}={v:,d}" for k, v in top_sides), flush=True)
+        top_sides = sorted(side_breakdown.items(), key=lambda x: -x[1]["best"])[:12]
+        print("  Top 12 side-streams: " + " | ".join(f"{k}={v['best']:,d}({v['winner']})" for k, v in top_sides), flush=True)
 
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
             (cache_dir / "bodies.bin").write_bytes(bodies)
             (cache_dir / "meta.json").write_text(json.dumps({
                 "sha256": raw_sha256.hex(), "enc_sec": enc_s, "dec_sec": dec_s,
-                "side_lzma": side_lz, "side_best": side_best,
-            }), encoding="utf-8")
+                "side_lzma": side_lz, "side_imp3": side_imp3, "side_best": side_best,
+                "has_b12_sides": run_b12_sides, "side_breakdown": side_breakdown,
+            }, indent=2), encoding="utf-8")
+            print(f"  [Saved V20 bodies + packed side-streams -> {cache_dir}]", flush=True)
 
         for k in list(streams.keys()):
             if k != "bodies":
@@ -263,11 +350,14 @@ def run_one_version(
 
     ppmd_results: dict[str, dict] = {}
     if not skip_pyppmd:
-        print(f"  [4/4] Scoring {n_b/1e6:.2f} MB global bodies with fast C PPMd7...", flush=True)
+        print(f"  [4/4] Scoring & saving {n_b/1e6:.2f} MB global bodies with fast C PPMd7...", flush=True)
         for order, mem_mb in ppmd_configs:
             key = f"O{order}_{mem_mb}MB"
             tp = time.time()
-            pb = ppmd7_compress_streaming(bodies, order=order, mem_mb=mem_mb, label=f"PPMd {key}", verbose=True)
+            pb, pb_blob = ppmd7_compress_streaming(bodies, order=order, mem_mb=mem_mb, label=f"PPMd {key}", verbose=True, return_blob=True)
+            if cache_dir:
+                (cache_dir / f"bodies_ppmd_{key}.ppmd7").write_bytes(pb_blob)
+            del pb_blob
             dt = time.time() - tp
             tot = pb + side_best
             bpb_s = pb * 8.0 / max(n_b, 1)
@@ -305,6 +395,8 @@ def run_one_version(
             "backend": r4.backend,
             "sse2_bpb_s": r4.sse2_bpb,
             "bodies_bytes": b12_bytes,
+            "side_imp3_bytes": side_imp3,
+            "side_best_bytes": side_best,
             "total_bytes": b12_tot,
             "bpb_raw": b12_tot * 8.0 / n_bytes,
             "sec": r4.elapsed_sec,
@@ -324,7 +416,9 @@ def run_one_version(
         "enc_sec": enc_s,
         "dec_sec": dec_s,
         "side_lzma": side_lz,
+        "side_imp3": side_imp3,
         "side_best": side_best,
+        "side_breakdown": side_breakdown,
         "ppmd": ppmd_results,
         "b12_standalone": b12_res,
     }
@@ -333,14 +427,17 @@ def run_one_version(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mb", type=int, default=1000, help="MB of enwik9 as ONE global pass (default 1000 = full 1 GB)")
-    ap.add_argument("--versions", type=str, default="v18,v19,v20", help="Comma-separated Layer 1 versions")
+    ap.add_argument("--versions", type=str, default="v20", help="Comma-separated Layer 1 versions")
     ap.add_argument("--orders", type=str, default="12:256,12:1024,16:1024", help="Fast C PPMd7 order:mem_mb list")
     ap.add_argument("--no-verify", action="store_true", help="Skip bit-exact decode check (saves ~3 min/version)")
-    ap.add_argument("--run-b12", action="store_true", help="Run C++17 AVX2 64-lane B12+B13 v4 (NO LM)")
+    ap.add_argument("--run-b12", action="store_true", help="Run C++17 AVX2 64-lane B12+B13 v4 on bodies (NO LM)")
+    ap.add_argument("--b12-sides", action="store_true", help="Upgrade C: Compress large side-streams with B12v4-64L + PPMd O20!")
+    ap.add_argument("--b12-side-min-kb", type=int, default=500, help="Minimum raw KB for B12v4 side-stream compression (default 500)")
     ap.add_argument("--b12-ppmd-order", type=int, default=25, help="In-stream PPMd order fed into B12 Lane 1 (0=off, default 25)")
-    ap.add_argument("--b12-ppmd-mem", type=int, default=4096, help="In-stream PPMd memory in MB (default 4096; up to 14000 w/ --b12-ppmd-disk)")
+    ap.add_argument("--b12-ppmd-mem", type=int, default=8192, help="In-stream PPMd memory in MB (default 8192; up to 14000 w/ --b12-ppmd-disk)")
     ap.add_argument("--b12-ppmd-disk", action="store_true", help="Use mmap_to_disk for huge 14 GB PPMd O25")
     ap.add_argument("--skip-pyppmd", action="store_true", help="Skip pyppmd sweep when only running B12+PPMdO25")
+    ap.add_argument("--save-dir", type=str, default=None, help="Persistent output dir (default /kaggle/working/saved_enwik9_cpu)")
     args = ap.parse_args()
 
     ensure_pyppmd()
@@ -348,6 +445,14 @@ def main() -> None:
     sys.path.insert(0, str(repo_root))
     work_dir = Path("/tmp/enwik9_global_cpu") if Path("/tmp").exists() else repo_root / "tmp_cpu_bench"
     work_dir.mkdir(parents=True, exist_ok=True)
+    if args.save_dir:
+        save_dir = Path(args.save_dir)
+    elif Path("/kaggle/working").exists():
+        save_dir = Path("/kaggle/working/saved_enwik9_cpu")
+    else:
+        save_dir = repo_root / "saved_enwik9_cpu"
+    save_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Output] Persistent Save Dir: {save_dir}", flush=True)
 
     enwik9_path = find_or_download_enwik9(repo_root, work_dir)
     n_bytes = min(args.mb * 1_000_000, enwik9_path.stat().st_size)
@@ -376,11 +481,14 @@ def main() -> None:
             ver, enwik9_path, n_bytes, raw_sha256, ppmd_configs,
             verify_exact=not args.no_verify,
             run_b12=args.run_b12,
+            run_b12_sides=args.b12_sides,
+            b12_side_min_bytes=args.b12_side_min_kb * 1000,
             b12_ppmd_order=args.b12_ppmd_order,
             b12_ppmd_mem=args.b12_ppmd_mem,
             b12_ppmd_disk=args.b12_ppmd_disk,
             skip_pyppmd=args.skip_pyppmd,
             work_dir=work_dir,
+            save_dir=save_dir,
             repo_root=repo_root,
         )
         all_res.append(res)
@@ -389,7 +497,7 @@ def main() -> None:
     print(f"  FINAL GLOBAL 1x{n_bytes/1e6:.0f} MB enwik9 PRE-LLM SCOREBOARD (NO LM!)", flush=True)
     print("==========================================================================", flush=True)
     for r in all_res:
-        parts = [f"  {r['version'].upper():<4s} | bodies={r['bodies_raw']/1e6:6.2f} MB | side={r['side_best']/1e6:6.2f} MB"]
+        parts = [f"  {r['version'].upper():<4s} | bodies={r['bodies_raw']/1e6:6.2f} MB | side={r['side_best']/1e6:6.2f} MB (Imp3={r['side_imp3']/1e6:6.2f} MB)"]
         if r["ppmd"]:
             best_k, best_v = min(r["ppmd"].items(), key=lambda kv: kv[1]["total_bytes"])
             parts.append(f"PPMd({best_k})={best_v['total_bytes']/1e6:7.3f} MB ({best_v['bpb_raw']:.4f} bpb)")
@@ -397,9 +505,9 @@ def main() -> None:
             b4 = r["b12_standalone"]
             parts.append(f"B12v4={b4['total_bytes']/1e6:7.3f} MB ({b4['bpb_raw']:.4f} bpb)")
         print(" | ".join(parts), flush=True)
-    out_json = work_dir / "enwik9_global_cpu_results.json"
+    out_json = save_dir / "enwik9_global_cpu_results.json"
     out_json.write_text(json.dumps(all_res, indent=2), encoding="utf-8")
-    print(f"[Saved] {out_json}", flush=True)
+    print(f"[Saved ALL offline artifacts + results -> {save_dir}]", flush=True)
 
 
 if __name__ == "__main__":

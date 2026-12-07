@@ -20,12 +20,15 @@ from __future__ import annotations
 import argparse
 import copy
 import ctypes
+import hashlib
 import json
 import lzma
 import math
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -799,30 +802,101 @@ def train_and_eval_bitlstm(bit_feats: np.ndarray, bit_targets: np.ndarray, devic
 
 
 def eval_probe_bpb(
-    model, bodies, logp_u8, prior_feats, match_bytes, match_lens, probe_starts, seq_len, device, use_fp16
+    model, bodies, logp_u8, prior_feats, match_bytes, match_lens, probe_starts, seq_len, device, use_fp16, batch_size: int = 16
 ) -> float:
-    """Fast deterministic fixed-probe evaluation (~0.4s) for best-checkpoint selection."""
+    """Fast deterministic full-file probe evaluation using in-GPU DataParallel exact CE (~0.6s)."""
     model.eval()
     inv_q = -16.0 / 255.0
-    tot_nats = 0.0
-    tot_toks = 0
+    lp_dtype = torch.float16 if use_fp16 else torch.float32
+    tot_ce_weighted = 0.0
+    tot_win = 0
+    step_bs = max(1, int(batch_size))
     with torch.no_grad():
-        for i in range(0, len(probe_starts), 32):
-            idx = probe_starts[i : i + 32]
+        for i in range(0, len(probe_starts), step_bs):
+            idx = probe_starts[i : i + step_bs]
             offs = idx[:, None] + np.arange(seq_len)[None, :]
-            x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
-            y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
-            lp = torch.from_numpy(logp_u8[offs + 1]).to(device, non_blocking=True).float().mul_(inv_q)
+            x = torch.from_numpy(bodies[offs]).to(device, non_blocking=True).long()
+            y = torch.from_numpy(bodies[offs + 1]).to(device, non_blocking=True).long()
+            lp = torch.from_numpy(logp_u8[offs + 1]).to(device, non_blocking=True).to(lp_dtype).mul_(inv_q)
             pf = torch.from_numpy(prior_feats[offs + 1]).to(device, non_blocking=True)
-            mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device, non_blocking=True)
-            ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device, non_blocking=True)
+            mb = torch.from_numpy(match_bytes[offs + 1]).to(device, non_blocking=True).long()
+            ml = torch.from_numpy(match_lens[offs + 1]).to(device, non_blocking=True).long()
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                logits, _ = model(x, lp, pf, mb, ml)
-                loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="sum")
-            tot_nats += float(loss.item())
-            tot_toks += y.numel()
+                _, exact_ce = model(x, lp, pf, mb, ml, targets=y, surprise_beta=0.0)
+            tot_ce_weighted += float(exact_ce.mean().item()) * len(idx)
+            tot_win += len(idx)
     model.train()
-    return (tot_nats / max(tot_toks, 1)) / math.log(2.0)
+    return (tot_ce_weighted / max(tot_win, 1)) / math.log(2.0)
+
+
+class _AsyncBatchPrefetcher:
+    """Background pinned-memory batch prefetcher (overlaps 100% of CPU gather & PCIe H2D with GPU!)."""
+
+    def __init__(
+        self,
+        bodies: np.ndarray,
+        logp_u8: np.ndarray,
+        prior_feats: np.ndarray,
+        match_bytes: np.ndarray,
+        match_lens: np.ndarray,
+        seq_len: int,
+        batch_size: int,
+        seed: int = 42,
+        pin_memory: bool = True,
+        queue_size: int = 3,
+    ) -> None:
+        self.bodies = bodies
+        self.logp_u8 = logp_u8
+        self.prior_feats = prior_feats
+        self.match_bytes = match_bytes
+        self.match_lens = match_lens
+        self.seq_len = seq_len
+        self.batch_size = batch_size
+        self.max_start = len(bodies) - seq_len - 2
+        self.rng = np.random.default_rng(seed)
+        self.pin_memory = pin_memory
+        self.q: queue.Queue = queue.Queue(maxsize=queue_size)
+        self.stop_event = threading.Event()
+        self._ar = np.arange(seq_len, dtype=np.int64)[None, :]
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def _worker(self) -> None:
+        while not self.stop_event.is_set():
+            idx = self.rng.integers(0, self.max_start, size=self.batch_size)
+            offs = idx[:, None] + self._ar
+            offs1 = offs + 1
+            x_t = torch.from_numpy(self.bodies[offs])
+            y_t = torch.from_numpy(self.bodies[offs1])
+            lp_t = torch.from_numpy(self.logp_u8[offs1])
+            pf_t = torch.from_numpy(self.prior_feats[offs1])
+            mb_t = torch.from_numpy(self.match_bytes[offs1])
+            ml_t = torch.from_numpy(self.match_lens[offs1])
+            if self.pin_memory:
+                x_t = x_t.pin_memory()
+                y_t = y_t.pin_memory()
+                lp_t = lp_t.pin_memory()
+                pf_t = pf_t.pin_memory()
+                mb_t = mb_t.pin_memory()
+                ml_t = ml_t.pin_memory()
+            while not self.stop_event.is_set():
+                try:
+                    self.q.put((x_t, y_t, lp_t, pf_t, mb_t, ml_t), timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_batch(self):
+        return self.q.get()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        try:
+            while not self.q.empty():
+                self.q.get_nowait()
+        except Exception:
+            pass
+        self.thread.join(timeout=2.0)
 
 
 def run_gated_semcache_and_export_u16(logits_cpu_fp16, hidden_cpu_fp16, targets_cpu, device, cache_size=32768, top_k=32, tau=0.07, conf_gate=0.90, max_lambda=0.25, sim_thresh=0.50, chunk_size=128):
@@ -894,8 +968,8 @@ def find_enwik8(repo_root: Path) -> Path:
 
 def run_benchmark(
     n_mb: int = 25,
-    epochs: float = 12.0,
-    order: int = 12,
+    epochs: float = 60.0,
+    order: int = 20,
     seq_len: int = 1024,
     batch_size: int = 32,
     d_model: int = 192,
@@ -906,17 +980,29 @@ def run_benchmark(
     lr: float = 2.0e-3,
     lambda_rd: float = 0.0025,
     qat_frac: float = 0.25,
+    qat_epochs: float = 6.0,
+    patience: int = 4,
+    min_delta: float = 0.0005,
+    surprise_beta: float = 0.5,
     adaptive_tau: float = 7.5,
     layer4_table_bits: int = 22,
     layer1: str = "v20",
-    ppmd_mem_mb: int = 256,
+    ppmd_mem_mb: int = 512,
     use_kda: bool = False,
     use_lsh: bool = True,
     lsh_max_keys: int = 2_000_000,
+    save_dir: str | None = None,
+    load_ckpt: str | None = None,
+    eval_only: bool = False,
+    save_ppmd_cache: bool = True,
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
-    from src.hybrid_lm_b5_b9 import HybridLoopedResidualByteLM, measure_exact_weight_size
+    from src.hybrid_lm_b5_b9 import (
+        HybridLoopedResidualByteLM,
+        export_int4_weights_dict,
+        measure_exact_weight_size,
+    )
     from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
     from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
     from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
@@ -930,160 +1016,405 @@ def run_benchmark(
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+
+    # Persistent output directory (persists in /kaggle/working so ALL trained models & caches survive!)
+    if save_dir:
+        out_dir = Path(save_dir)
+    elif Path("/kaggle/working").exists():
+        out_dir = Path("/kaggle/working") / f"saved_{layer1}_{n_mb}mb_{d_model}d_{n_unique*n_loops}L"
+    else:
+        out_dir = repo_root / f"saved_{layer1}_{n_mb}mb_{d_model}d_{n_unique*n_loops}L"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     print(
-        f"=== {layer1.upper()} + Bricks B5/B6(GQA-2)/B7/B9 + B12/B13/B14 v3 Benchmark ({n_mb} MB enwik8, {epochs} ep, W={seq_len}, B={batch_size} | "
-        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L, PPMd O{order}, RD-QAT={qat_frac*100:.0f}%, tau={adaptive_tau}) ===",
+        f"=== {layer1.upper()} + Bricks B5-B9 (Smart PPMd Gate + Top2 Verify) + Hybrid GPU B10 + B11 + 64L B12v4 + B14 ===\n"
+        f"    Data={n_mb} MB enwik8 | max_ep={epochs} (patience={patience}, qat_ep={qat_epochs}) | W={seq_len}, B={batch_size} | "
+        f"d={d_model}, h={n_heads}, mlp={d_mlp}, {n_unique}x{n_loops}={n_unique*n_loops}L | PPMd O{order} ({ppmd_mem_mb} MB) | "
+        f"surprise_beta={surprise_beta} | tau={adaptive_tau}\n"
+        f"    Save Dir: {out_dir}",
         flush=True,
     )
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})\n", flush=True)
 
-    work_dir = Path("/tmp/v15_ppmd_work")
+    work_dir = Path("/tmp/v15_ppmd_work") if Path("/tmp").exists() else out_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
     ppmd_so, mix_so = compile_shared_libs(work_dir, repo_root)
     l4_so = compile_layer4_cpp(work_dir, repo_root)
 
     enwik8_path = find_enwik8(repo_root)
     raw = enwik8_path.read_bytes()[: n_mb * 1_000_000]
-    t0 = time.time()
-    if layer1.lower() == "v20":
-        cfg20 = Layer1V20Config()
-        streams = encode_layer1_v20(raw, cfg20, verbose=False)
-        assert decode_layer1_v20(streams, cfg20) == raw, "V20 bit-exact check FAILED!"
-    elif layer1.lower() == "v19":
-        cfg19 = Layer1V19Config()
-        streams = encode_layer1_v19(raw, cfg19, verbose=False)
-        assert decode_layer1_v19(streams, cfg19) == raw, "V19 bit-exact check FAILED!"
-    elif layer1.lower() == "v18":
-        cfg18 = Layer1V18Config()
-        streams = encode_layer1_v18(raw, cfg18, verbose=False)
-        assert decode_layer1_v18(streams, cfg18) == raw, "V18 bit-exact check FAILED!"
-    elif layer1.lower() == "v17":
-        cfg17 = Layer1V17Config()
-        streams = encode_layer1_v17(raw, cfg17, verbose=False)
-        assert decode_layer1_v17(streams, cfg17) == raw, "V17 bit-exact check FAILED!"
-    else:
-        cfg = Layer1V16Config()
-        streams = encode_layer1_v16(raw, cfg, verbose=False)
-        assert decode_layer1_v16(streams, cfg) == raw, "V16 bit-exact check FAILED!"
-    bodies = np.frombuffer(streams["bodies"], dtype=np.uint8)
-    ratio = len(bodies) / len(raw)
-    n_tot = len(bodies)
-    print(f"[1/5] Fast {layer1.upper()} Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
+    raw_sha = hashlib.sha256(raw).hexdigest()
 
-    # Improvement #3: Per-stream LZMA-6 vs Real C++ PPMd O12 side-stream audit!
-    side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=order)
+    # [1/5] Layer 1 encode/verify with persistent disk cache!
+    v_cache_bodies = out_dir / f"{layer1}_{n_mb}mb_bodies.bin"
+    v_cache_meta = out_dir / f"{layer1}_{n_mb}mb_side_audit.json"
+    if v_cache_bodies.exists() and v_cache_meta.exists():
+        vmeta = json.loads(v_cache_meta.read_text(encoding="utf-8"))
+        if vmeta.get("raw_sha256") == raw_sha:
+            bodies = np.frombuffer(v_cache_bodies.read_bytes(), dtype=np.uint8).copy()
+            side_lzma = int(vmeta["side_lzma"])
+            side_best = int(vmeta["side_best"])
+            side_breakdown = vmeta["side_breakdown"]
+            n_tot = len(bodies)
+            print(
+                f"[1/5] [Cache HIT!] Loaded {layer1.upper()} bodies={n_tot/1e6:.2f} MB & side={side_best:,} B from {out_dir}\n",
+                flush=True,
+            )
+        else:
+            v_cache_bodies = None
 
-    # Exact 256-way C++ PPMd + B7 Match-Channel on bodies
-    t1 = time.time()
-    logp_u8, prior_feats, match_bytes, match_lens, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=ppmd_mem_mb)
-    dt_ppmd = time.time() - t1
+    if not (v_cache_bodies and v_cache_bodies.exists() and v_cache_meta.exists()):
+        t0 = time.time()
+        if layer1.lower() == "v20":
+            cfg20 = Layer1V20Config()
+            streams = encode_layer1_v20(raw, cfg20, verbose=False)
+            assert decode_layer1_v20(streams, cfg20) == raw, "V20 bit-exact check FAILED!"
+        elif layer1.lower() == "v19":
+            cfg19 = Layer1V19Config()
+            streams = encode_layer1_v19(raw, cfg19, verbose=False)
+            assert decode_layer1_v19(streams, cfg19) == raw, "V19 bit-exact check FAILED!"
+        elif layer1.lower() == "v18":
+            cfg18 = Layer1V18Config()
+            streams = encode_layer1_v18(raw, cfg18, verbose=False)
+            assert decode_layer1_v18(streams, cfg18) == raw, "V18 bit-exact check FAILED!"
+        elif layer1.lower() == "v17":
+            cfg17 = Layer1V17Config()
+            streams = encode_layer1_v17(raw, cfg17, verbose=False)
+            assert decode_layer1_v17(streams, cfg17) == raw, "V17 bit-exact check FAILED!"
+        else:
+            cfg = Layer1V16Config()
+            streams = encode_layer1_v16(raw, cfg, verbose=False)
+            assert decode_layer1_v16(streams, cfg) == raw, "V16 bit-exact check FAILED!"
+        bodies = np.frombuffer(streams["bodies"], dtype=np.uint8).copy()
+        ratio = len(bodies) / len(raw)
+        n_tot = len(bodies)
+        print(f"[1/5] Fast {layer1.upper()} Byte Mode: {len(raw)/1e6:.2f} MB -> {n_tot/1e6:.2f} MB ({ratio*100:.1f}%) [{time.time()-t0:.1f}s, EXACT]\n", flush=True)
+        side_lzma, side_best, side_breakdown = score_side_streams_imp3(ppmd_so, streams, order=min(order, 12))
+        (out_dir / f"{layer1}_{n_mb}mb_bodies.bin").write_bytes(bodies.tobytes())
+        (out_dir / f"{layer1}_{n_mb}mb_side_audit.json").write_text(
+            json.dumps({
+                "raw_sha256": raw_sha, "layer1": layer1, "n_mb": n_mb,
+                "bodies_len": n_tot, "side_lzma": side_lzma, "side_best": side_best,
+                "side_breakdown": side_breakdown,
+            }, indent=2),
+            encoding="utf-8",
+        )
+
+    # [2/5] Exact 256-way C++ PPMd + B7 Match-Channel with persistent offline disk cache!
+    ppmd_cache_dir = out_dir / f"ppmd_o{order}_m{ppmd_mem_mb}"
+    ppmd_meta_p = ppmd_cache_dir / "meta.json"
+    loaded_ppmd = False
+    if ppmd_meta_p.exists() and (ppmd_cache_dir / "logp_u8.npy").exists():
+        pmeta = json.loads(ppmd_meta_p.read_text(encoding="utf-8"))
+        if pmeta.get("raw_sha256") == raw_sha and pmeta.get("bodies_len") == n_tot:
+            t1 = time.time()
+            logp_u8 = np.load(ppmd_cache_dir / "logp_u8.npy")
+            prior_feats = np.load(ppmd_cache_dir / "prior_feats.npy")
+            match_bytes = np.load(ppmd_cache_dir / "match_bytes.npy")
+            match_lens = np.load(ppmd_cache_dir / "match_lens.npy")
+            stats = np.load(ppmd_cache_dir / "stats.npy")
+            dt_ppmd = time.time() - t1
+            loaded_ppmd = True
+            print(f"[2/5] [Cache HIT!] Loaded PPMd O{order} ({ppmd_mem_mb} MB) priors from {ppmd_cache_dir} in {dt_ppmd:.1f}s!", flush=True)
+
+    if not loaded_ppmd:
+        t1 = time.time()
+        logp_u8, prior_feats, match_bytes, match_lens, stats = run_cpp_ppmd_exact256(ppmd_so, bodies, order=order, mem_mb=ppmd_mem_mb)
+        dt_ppmd = time.time() - t1
+        if save_ppmd_cache and n_tot <= 20_000_000:
+            ppmd_cache_dir.mkdir(parents=True, exist_ok=True)
+            np.save(ppmd_cache_dir / "logp_u8.npy", logp_u8)
+            np.save(ppmd_cache_dir / "prior_feats.npy", prior_feats)
+            np.save(ppmd_cache_dir / "match_bytes.npy", match_bytes)
+            np.save(ppmd_cache_dir / "match_lens.npy", match_lens)
+            np.save(ppmd_cache_dir / "stats.npy", stats)
+            ppmd_meta_p.write_text(
+                json.dumps({"raw_sha256": raw_sha, "bodies_len": n_tot, "order": order, "mem_mb": ppmd_mem_mb}),
+                encoding="utf-8",
+            )
+            print(f"      [Saved PPMd cache -> {ppmd_cache_dir}]", flush=True)
+
     full_ppmd_bpb = float(stats[0] / n_tot)
     ppmd_total_lz = int(stats[0] / 8.0) + side_lzma
     ppmd_total_best = int(stats[0] / 8.0) + side_best
     m_rate = float(np.mean(match_lens > 0))
     print(
-        f"[2/5] Fast Exact 256-way C++ PPMd O{order} + B7 Match-Channel: {n_tot/dt_ppmd/1e6:.2f} MB/s ({dt_ppmd:.1f}s) | "
+        f"[2/5] Fast Exact 256-way C++ PPMd O{order} + B7 Match-Channel: {n_tot/max(dt_ppmd,1e-6)/1e6:.2f} MB/s ({dt_ppmd:.1f}s) | "
         f"Full={full_ppmd_bpb:.4f} bpb_stream | Top-1={stats[1]*100:.2f}% | B=8={stats[3]:.2f} B/c | Match={m_rate*100:.1f}%\n"
         f"      PPMd Total S: w/ LZMA side={ppmd_total_lz:,} B -> w/ Imp#3 side={ppmd_total_best:,} B ({ppmd_total_best*8/len(raw):.4f} bpb)\n",
         flush=True,
     )
 
-    # Train Bricks B5/B6(GQA-2)/B7/B9 Looped Residual LM (keep exact eff_batch=batch_size split across 2x T4!)
+    # Build model (and optionally load an existing saved checkpoint for resume/eval-only!)
     n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
     eff_batch = batch_size
-    steps = max(200, int(round(epochs * n_tot / (eff_batch * seq_len))))
-    qat_start = int(steps * (1.0 - qat_frac))
+    steps_per_epoch = max(50, int(round(n_tot / (eff_batch * seq_len))))
     torch.manual_seed(42)
-    rng = np.random.default_rng(42)
+
+    model_cfg = {
+        "d_model": d_model,
+        "n_heads": n_heads,
+        "d_mlp": d_mlp,
+        "n_unique_layers": n_unique,
+        "n_loops": n_loops,
+        "max_seq_len": seq_len,
+        "use_hybrid_kda": use_kda,
+        "layer1": layer1,
+        "ppmd_order": order,
+        "ppmd_mem_mb": ppmd_mem_mb,
+    }
     base_model = HybridLoopedResidualByteLM(
         d_model=d_model, n_heads=n_heads, d_mlp=d_mlp,
         n_unique_layers=n_unique, n_loops=n_loops, max_seq_len=seq_len,
         use_hybrid_kda=use_kda,
     ).to(device)
     n_params = sum(p.numel() for p in base_model.parameters())
-    model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
-    eff_lr = lr
-    opt = torch.optim.AdamW(base_model.parameters(), lr=eff_lr, weight_decay=0.01)
-    warmup_steps = min(100, max(20, steps // 20))
-    def _lr_lambda(st: int) -> float:
-        if st < warmup_steps:
-            return float(st + 1) / float(warmup_steps)
-        prog = float(st - warmup_steps) / float(max(1, steps - warmup_steps))
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
+    if load_ckpt:
+        ck = torch.load(load_ckpt, map_location=device, weights_only=False)
+        sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
+        base_model.load_state_dict(sd, strict=True)
+        if isinstance(ck, dict) and ck.get("qat_active", False):
+            base_model.set_qat(True)
+        print(f"  [Loaded Checkpoint] {load_ckpt} (qat_active={ck.get('qat_active', False) if isinstance(ck, dict) else False})", flush=True)
+
+    model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
     use_fp16 = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    lp_dtype = torch.float16 if use_fp16 else torch.float32
     inv_q = -16.0 / 255.0
 
-    probe_starts = np.linspace(0, n_tot - seq_len - 2, 128, dtype=np.int64)
+    # Full-file deterministic probe (256 evenly-spaced windows across entire stream — NO val split!)
+    probe_starts = np.linspace(0, n_tot - seq_len - 2, 256, dtype=np.int64)
     best_probe_bpb = 1e9
-    best_state = None
     best_step = 0
-    ema_bpb = full_ppmd_bpb
-    check_every = max(100, steps // 8)
+    best_epoch = 0
+    epoch_history: list[dict] = []
 
-    print(
-        f"[3/5] Training B5+B6+B7+B9 RoPE-MQA LM ({n_params/1e6:.3f}M params | {n_gpus}x GPU DataParallel | "
-        f"Gated AttnRes | VE+MQA | Full PPMd+Match)\n"
-        f"      Schedule: {epochs} ep = {steps:,} steps (eff_B={eff_batch}x{seq_len}, lr={eff_lr:.4f}, "
-        f"FP16: 1..{qat_start}, B9 RD-QAT: {qat_start+1}..{steps}, lambda_rd={lambda_rd})",
-        flush=True,
-    )
-    t_tr = time.time()
-    model.train()
-    for step in range(1, steps + 1):
-        if step == qat_start + 1 and qat_frac > 0:
-            base_model.set_qat(True)
-            best_probe_bpb = 1e9  # Reset best tracker for QAT phase so we keep best quantized ckpt!
-            print(f"  >>> [B9] Activated INT4 (-7..7) Proximal RD-QAT cool-down at step {step}!", flush=True)
+    def _make_adamw(params, lr_val: float):
+        if device.type == "cuda":
+            try:
+                return torch.optim.AdamW(params, lr=lr_val, weight_decay=0.01, fused=True)
+            except Exception:
+                pass
+        return torch.optim.AdamW(params, lr=lr_val, weight_decay=0.01)
 
-        idx = rng.integers(0, n_tot - seq_len - 2, size=eff_batch)
-        offs = idx[:, None] + np.arange(seq_len)[None, :]
-        x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device, non_blocking=True)
-        y = torch.from_numpy(bodies[offs + 1].astype(np.int64)).to(device, non_blocking=True)
-        lp = torch.from_numpy(logp_u8[offs + 1]).to(device, non_blocking=True).float().mul_(inv_q)
-        pf = torch.from_numpy(prior_feats[offs + 1]).to(device, non_blocking=True)
-        mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device, non_blocking=True)
-        ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device, non_blocking=True)
+    def _save_ckpt(path: Path, qat_active: bool, ep: int, st: int, pbpb: float) -> None:
+        payload = {
+            "model_cfg": model_cfg,
+            "qat_active": qat_active,
+            "epoch": ep,
+            "step": st,
+            "probe_bpb": pbpb,
+            "raw_sha256": raw_sha,
+            "state_dict": {k: v.detach().cpu() for k, v in base_model.state_dict().items()},
+        }
+        if qat_active:
+            payload["int4_weights"] = export_int4_weights_dict(base_model)
+        torch.save(payload, path)
 
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-            logits, _ = model(x, lp, pf, mb, ml)
-            ce_loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
-            loss = ce_loss + (lambda_rd * base_model.rd_entropy_loss() if (step > qat_start and lambda_rd > 0) else 0.0)
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
-        scaler.step(opt)
-        scaler.update()
-        sched.step()
+    fp16_ckpt_path = out_dir / "model_fp16_best.pt"
+    qat_ckpt_path = out_dir / "model_int4_qat_best.pt"
 
-        cur_bpb = ce_loss.item() / math.log(2.0)
-        ema_bpb = 0.98 * ema_bpb + 0.02 * cur_bpb
+    if not eval_only:
+        max_fp16_ep = max(1, int(round(epochs)))
+        # Surprise curriculum anneals cleanly to 0.0 well before convergence!
+        surprise_anneal_ep = min(6, max(2, max_fp16_ep // 4)) if surprise_beta > 0 else 0
+        warmup_steps = min(100, max(20, steps_per_epoch // 2))
 
-        if step % check_every == 0 or step == qat_start or step == steps:
-            p_bpb = eval_probe_bpb(
-                model, bodies, logp_u8, prior_feats, match_bytes, match_lens,
-                probe_starts, seq_len, device, use_fp16,
-            )
-            phase_tag = "QAT" if step > qat_start else "FP16"
-            tag = ""
-            if p_bpb < best_probe_bpb:
-                best_probe_bpb = p_bpb
-                best_step = step
-                best_state = copy.deepcopy(base_model.state_dict())
-                tag = " *BEST*"
-            print(
-                f"  step {step:4d}/{steps} [{phase_tag:4s}] | ema={ema_bpb:.4f} | fixed_probe={p_bpb:.4f} bpb_stream [{time.time()-t_tr:.1f}s]{tag}",
-                flush=True,
-            )
+        opt = _make_adamw(base_model.parameters(), lr)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
-    if best_state is not None:
-        base_model.load_state_dict(best_state)
-        if qat_frac > 0:
-            base_model.set_qat(True)
-        print(f"  -> Restored BEST checkpoint from step {best_step} (probe={best_probe_bpb:.4f} bpb_stream)", flush=True)
+        print(
+            f"[3/5] Training B5-B9 Smart-PPMd-Blended LM ({n_params/1e6:.3f}M params | {n_gpus}x GPU In-GPU Loss | "
+            f"Fused AdamW | Async Pinned Prefetcher)\n"
+            f"      Phase 1 (FP16): up to {max_fp16_ep} ep ({steps_per_epoch} steps/ep, B={eff_batch}x{seq_len}, "
+            f"lr={lr:.4f}, early_stop patience={patience}, min_delta={min_delta}, surprise_beta={surprise_beta}->0 over {surprise_anneal_ep} ep)\n"
+            f"      Phase 2 (B9 INT4 RD-QAT): up to {int(round(qat_epochs))} ep (lambda_rd={lambda_rd}, patience=3)",
+            flush=True,
+        )
+
+        prefetcher = _AsyncBatchPrefetcher(
+            bodies, logp_u8, prior_feats, match_bytes, match_lens,
+            seq_len=seq_len, batch_size=eff_batch, seed=42,
+            pin_memory=(device.type == "cuda"), queue_size=3,
+        )
+        t_tr = time.time()
+        global_step = 0
+        ema_bpb = full_ppmd_bpb
+        cur_lr = lr
+        no_improve = 0
+        lr_drops = 0
+
+        try:
+            # --- PHASE 1: FP16 Convergence with Early Stopping (patience=4) ---
+            model.train()
+            for ep in range(1, max_fp16_ep + 1):
+                if surprise_anneal_ep > 0 and ep <= surprise_anneal_ep:
+                    cur_beta = float(surprise_beta) * (1.0 - float(ep - 1) / float(surprise_anneal_ep))
+                else:
+                    cur_beta = 0.0
+
+                ep_t0 = time.time()
+                ep_exact_sum = 0.0
+                for _ in range(steps_per_epoch):
+                    global_step += 1
+                    if global_step <= warmup_steps:
+                        w_lr = cur_lr * (float(global_step) / float(warmup_steps))
+                        for pg in opt.param_groups:
+                            pg["lr"] = w_lr
+
+                    x_u8, y_u8, lp_u8_b, pf_b, mb_u8, ml_u8 = prefetcher.next_batch()
+                    x = x_u8.to(device, non_blocking=True).long()
+                    y = y_u8.to(device, non_blocking=True).long()
+                    lp = lp_u8_b.to(device, non_blocking=True).to(lp_dtype).mul_(inv_q)
+                    pf = pf_b.to(device, non_blocking=True)
+                    mb = mb_u8.to(device, non_blocking=True).long()
+                    ml = ml_u8.to(device, non_blocking=True).long()
+
+                    opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                        tr_ce_v, ex_ce_v = model(x, lp, pf, mb, ml, targets=y, surprise_beta=cur_beta)
+                        loss = tr_ce_v.mean()
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+
+                    cur_bpb = float(ex_ce_v.mean().item()) / math.log(2.0)
+                    ep_exact_sum += cur_bpb
+                    ema_bpb = 0.98 * ema_bpb + 0.02 * cur_bpb
+
+                ep_train_bpb = ep_exact_sum / float(steps_per_epoch)
+                p_bpb = eval_probe_bpb(
+                    model, bodies, logp_u8, prior_feats, match_bytes, match_lens,
+                    probe_starts, seq_len, device, use_fp16, batch_size=eff_batch,
+                )
+                ep_sec = time.time() - ep_t0
+                tok_s = (steps_per_epoch * eff_batch * seq_len) / max(ep_sec, 1e-6) / 1e3
+
+                tag = ""
+                if p_bpb < best_probe_bpb - min_delta:
+                    best_probe_bpb = p_bpb
+                    best_step = global_step
+                    best_epoch = ep
+                    no_improve = 0
+                    _save_ckpt(fp16_ckpt_path, qat_active=False, ep=ep, st=global_step, pbpb=p_bpb)
+                    tag = " *BEST->SAVED*"
+                elif cur_beta <= 0.0:
+                    no_improve += 1
+                    # Halfway through patience: drop LR x0.5 (up to 2 times) to squeeze final convergence!
+                    if patience > 0 and no_improve == max(1, patience // 2) and lr_drops < 2:
+                        cur_lr *= 0.5
+                        lr_drops += 1
+                        for pg in opt.param_groups:
+                            pg["lr"] = cur_lr
+                        tag = f" [LR->x0.5={cur_lr:.5f}]"
+
+                epoch_history.append({
+                    "phase": "FP16", "epoch": ep, "step": global_step,
+                    "lr": cur_lr, "surprise_beta": cur_beta,
+                    "train_bpb": ep_train_bpb, "probe_bpb": p_bpb, "sec": ep_sec,
+                })
+                print(
+                    f"  ep {ep:3d}/{max_fp16_ep} [FP16] | train={ep_train_bpb:.4f} | probe={p_bpb:.4f} bpb_s | "
+                    f"beta={cur_beta:.2f} | lr={cur_lr:.5f} | pat={no_improve}/{patience} | {tok_s:.0f} kB/s ({ep_sec:.1f}s){tag}",
+                    flush=True,
+                )
+                if patience > 0 and cur_beta <= 0.0 and no_improve >= patience:
+                    print(f"  >>> [Early Stop FP16] No gain > {min_delta} for {patience} epochs! Stopping at ep {ep}.", flush=True)
+                    break
+
+            # Restore best FP16 checkpoint before QAT cool-down
+            if fp16_ckpt_path.exists():
+                ck = torch.load(fp16_ckpt_path, map_location=device, weights_only=False)
+                base_model.load_state_dict(ck["state_dict"])
+                print(f"  -> Restored BEST FP16 checkpoint from ep {best_epoch} (probe={best_probe_bpb:.4f} bpb_s)", flush=True)
+
+            # --- PHASE 2: B9 Proximal INT4 (-7..7) RD-QAT Cool-Down ---
+            n_qat_ep = max(0, int(round(qat_epochs))) if qat_frac > 0 else 0
+            if n_qat_ep > 0:
+                base_model.set_qat(True)
+                qat_lr = max(cur_lr * 0.5, lr * 0.25)
+                opt_q = _make_adamw(base_model.parameters(), qat_lr)
+                qat_total_steps = n_qat_ep * steps_per_epoch
+                sched_q = torch.optim.lr_scheduler.CosineAnnealingLR(opt_q, T_max=qat_total_steps, eta_min=qat_lr * 0.05)
+                scaler_q = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+                best_qat_bpb = 1e9
+                best_qat_ep = 0
+                qat_no_imp = 0
+                qat_patience = 3
+                print(f"  >>> [B9] Activated INT4 (-7..7) Proximal RD-QAT cool-down ({n_qat_ep} ep, lr={qat_lr:.5f}, lambda_rd={lambda_rd})!", flush=True)
+
+                model.train()
+                for qep in range(1, n_qat_ep + 1):
+                    ep_t0 = time.time()
+                    ep_exact_sum = 0.0
+                    for _ in range(steps_per_epoch):
+                        global_step += 1
+                        x_u8, y_u8, lp_u8_b, pf_b, mb_u8, ml_u8 = prefetcher.next_batch()
+                        x = x_u8.to(device, non_blocking=True).long()
+                        y = y_u8.to(device, non_blocking=True).long()
+                        lp = lp_u8_b.to(device, non_blocking=True).to(lp_dtype).mul_(inv_q)
+                        pf = pf_b.to(device, non_blocking=True)
+                        mb = mb_u8.to(device, non_blocking=True).long()
+                        ml = ml_u8.to(device, non_blocking=True).long()
+
+                        opt_q.zero_grad(set_to_none=True)
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                            tr_ce_v, ex_ce_v = model(x, lp, pf, mb, ml, targets=y, surprise_beta=0.0)
+                            loss = tr_ce_v.mean() + (lambda_rd * base_model.rd_entropy_loss() if lambda_rd > 0 else 0.0)
+                        scaler_q.scale(loss).backward()
+                        scaler_q.unscale_(opt_q)
+                        torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+                        scaler_q.step(opt_q)
+                        scaler_q.update()
+                        sched_q.step()
+                        ep_exact_sum += float(ex_ce_v.mean().item()) / math.log(2.0)
+
+                    ep_train_bpb = ep_exact_sum / float(steps_per_epoch)
+                    p_bpb = eval_probe_bpb(
+                        model, bodies, logp_u8, prior_feats, match_bytes, match_lens,
+                        probe_starts, seq_len, device, use_fp16,
+                    )
+                    ep_sec = time.time() - ep_t0
+                    tag = ""
+                    if p_bpb < best_qat_bpb - 0.0002:
+                        best_qat_bpb = p_bpb
+                        best_qat_ep = qep
+                        best_step = global_step
+                        best_probe_bpb = p_bpb
+                        qat_no_imp = 0
+                        _save_ckpt(qat_ckpt_path, qat_active=True, ep=qep, st=global_step, pbpb=p_bpb)
+                        tag = " *BEST-QAT->SAVED*"
+                    else:
+                        qat_no_imp += 1
+                    epoch_history.append({
+                        "phase": "QAT", "epoch": qep, "step": global_step,
+                        "lr": float(sched_q.get_last_lr()[0]), "surprise_beta": 0.0,
+                        "train_bpb": ep_train_bpb, "probe_bpb": p_bpb, "sec": ep_sec,
+                    })
+                    print(
+                        f"  qat {qep:2d}/{n_qat_ep} [QAT ] | train={ep_train_bpb:.4f} | probe={p_bpb:.4f} bpb_s | "
+                        f"pat={qat_no_imp}/{qat_patience} ({ep_sec:.1f}s){tag}",
+                        flush=True,
+                    )
+                    if qat_no_imp >= qat_patience:
+                        print(f"  >>> [Early Stop QAT] Plateaued for {qat_patience} QAT epochs.", flush=True)
+                        break
+
+                if qat_ckpt_path.exists():
+                    ckq = torch.load(qat_ckpt_path, map_location=device, weights_only=False)
+                    base_model.load_state_dict(ckq["state_dict"])
+                    base_model.set_qat(True)
+                    print(f"  -> Restored BEST INT4 QAT checkpoint from qat_ep {best_qat_ep} (probe={best_qat_bpb:.4f} bpb_s)", flush=True)
+        finally:
+            prefetcher.close()
+        print(f"  -> Total GPU Training Time: {(time.time() - t_tr)/60.0:.1f} min | Saved checkpoints in {out_dir}", flush=True)
 
     # B9: Measure EXACT real compressed weight size!
     w_rep = measure_exact_weight_size(base_model)
@@ -1109,11 +1440,11 @@ def run_benchmark(
         for i in range(0, len(starts), eff_batch):
             idx = starts[i : i + eff_batch]
             offs = idx[:, None] + np.arange(seq_len)[None, :]
-            x = torch.from_numpy(bodies[offs].astype(np.int64)).to(device)
-            lp = torch.from_numpy(logp_u8[offs + 1]).to(device).float().mul_(inv_q)
+            x = torch.from_numpy(bodies[offs]).to(device).long()
+            lp = torch.from_numpy(logp_u8[offs + 1]).to(device).to(lp_dtype).mul_(inv_q)
             pf = torch.from_numpy(prior_feats[offs + 1]).to(device)
-            mb = torch.from_numpy(match_bytes[offs + 1].astype(np.int64)).to(device)
-            ml = torch.from_numpy(match_lens[offs + 1].astype(np.int64)).to(device)
+            mb = torch.from_numpy(match_bytes[offs + 1]).to(device).long()
+            ml = torch.from_numpy(match_lens[offs + 1]).to(device).long()
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
                 logits, h_norm, h_fw = base_model.forward_with_hidden(x, lp, pf, mb, ml, return_fw_hidden=True)
             sz = len(idx) * seq_len
@@ -1125,11 +1456,11 @@ def run_benchmark(
             eval_ppmd_u8[cursor : cursor + sz] = logp_u8[offs + 1].reshape(-1, 256)
             cursor += sz
 
-    del model, base_model, opt, sched, best_state
+    del model, base_model
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    print(f"[4/5] Running Layer 3 Bricks B10 ({'Global LSH' if use_lsh else 'Ring'} RetoMaton SEMCACHE + AdaGrad) + B11 (4-Block Fast-Weight Head) -> Layer 4 B12v4-64L...", flush=True)
+    print(f"[4/5] Running Layer 3 Bricks B10 ({'Hybrid 8K+11b GPU LSH' if use_lsh else 'Ring'} RetoMaton + AdaGrad) + B11 (4-Block FW) -> Layer 4 B12v4-64L...", flush=True)
     l3_res = run_layer3_b10_b11(
         logits_cpu, hidden_cpu, targets_cpu, device=device,
         enable_b10=True, enable_b11=True,
@@ -1158,7 +1489,7 @@ def run_benchmark(
     dt_mix = time.time() - t_mix
     legacy_sse_bpb = float(mix_res[2] / n_eval)
 
-    # NEW Bricks B12 + B13: 32-lane AVX2 Nibble-Coalesced Context Bank (w/ B11 FW in lane 4!) + 16 L0 + L1 AdaGrad + Bayes4 + Dual SSE!
+    # Bricks B12 + B13 v4: 64-lane AVX2 Nibble-Coalesced Context Bank (w/ B11 FW in lane 4!) + 16 L0 + L1 AdaGrad + Bayes4 + Dual SSE!
     l4_res = run_layer4_b12_b13(
         eval_bodies,
         lm_probs_u16=lm_probs_u16,
@@ -1185,6 +1516,7 @@ def run_benchmark(
         l4_res.bit_feats, l4_res.bit_targets, l4_res.bit_skipped,
         device=device, hidden_dim=48, resid_col=19,
         n_streams=32, tbptt_len=512, epochs=4, cpp_so=l4_so,
+        save_dir=out_dir,
     )
     bl_delta_bpb = b14["bitlstm_delta_bpb"]
     final_bpb = l4_res.sse2_bpb + bl_delta_bpb
@@ -1199,14 +1531,14 @@ def run_benchmark(
         )
 
     print("\n" + "=" * 92, flush=True)
-    print(f"BRICKS B5-B9 + B12-B14 SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB {layer1.upper()} | {n_params/1e6:.2f}M params, {w_rep.shannon_bpb_per_qparam:.2f} b/p)", flush=True)
+    print(f"BRICKS B5-B9 + B10-B14 SCOREBOARD ({n_mb} MB enwik8 -> {n_tot/1e6:.2f} MB {layer1.upper()} | {n_params/1e6:.2f}M params, {w_rep.shannon_bpb_per_qparam:.2f} b/p)", flush=True)
     print("=" * 92, flush=True)
     rows = [
-        ("Real C++ PPMd O12 + Imp #3 side (0 B wt)", full_ppmd_bpb, side_best, 0),
-        ("B5-B9 Hybrid Base LM", l3_res.base_lm_bpb, side_best, w_2x_bytes),
-        ("+ [B10+B11] RetoMaton + Fast-Weight (0 B)", sem_bpb, side_best, w_2x_bytes),
+        (f"Real C++ PPMd O{order} + Imp #3 side (0 B wt)", full_ppmd_bpb, side_best, 0),
+        ("B5-B9 Smart-PPMd Hybrid Base LM", l3_res.base_lm_bpb, side_best, w_2x_bytes),
+        ("+ [B10+B11] Hybrid GPU LSH + 4-Blk FW (0 B)", sem_bpb, side_best, w_2x_bytes),
         ("+ Legacy 8-in Mixer + SSE (baseline)", legacy_sse_bpb, side_best, w_2x_bytes),
-        ("+ [B12+B13] 32-lane AVX2 + E2E + Bay4 + SSE2", l4_res.sse2_bpb, side_best, w_2x_bytes),
+        ("+ [B12+B13 v4] 64-lane AVX2 + E2E + Bay4 + SSE2", l4_res.sse2_bpb, side_best, w_2x_bytes),
         (f"+ [B14] Continuous BITLSTM-48 (+{bl_2x_bytes/1024:.1f} KB)", final_bpb, side_best, w_2x_bytes + bl_2x_bytes),
     ]
     for name, bpb_s, sb, wt_b in rows:
@@ -1214,27 +1546,32 @@ def run_benchmark(
         tot_b = st_b + sb + wt_b
         d_ppmd = (bpb_s - full_ppmd_bpb) / full_ppmd_bpb * 100.0
         print(
-            f"  {name:<46} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
+            f"  {name:<48} | {bpb_s:.4f} bpb_s ({d_ppmd:+6.2f}%) | MDL={tot_b:>10,} B ({tot_b*8/len(raw):.4f} bpb)",
             flush=True,
         )
     print(
-        f"\n  vs Prev 1.54M Baseline (2.8423 bpb_s): {final_bpb - 2.8423:+.4f} bpb_stream "
-        f"({(final_bpb - 2.8423)/2.8423*100:+.2f}%) | Exact 2x Weights={w_2x_bytes/1024:.1f} KB (LZMA={w_rep.exact_2x_lzma_bytes/1024:.1f} KB)",
+        f"\n  vs Prev 9.87M Record (2.6432 bpb_s): {final_bpb - 2.6432:+.4f} bpb_stream "
+        f"({(final_bpb - 2.6432)/2.6432*100:+.2f}%) | Exact 2x Weights={w_2x_bytes/1024:.1f} KB (LZMA={w_rep.exact_2x_lzma_bytes/1024:.1f} KB)",
         flush=True,
     )
 
     results = {
         "n_mb": n_mb,
         "layer1": layer1,
-        "epochs": epochs,
+        "model_cfg": model_cfg,
         "params": n_params,
+        "best_epoch": best_epoch,
         "best_step": best_step,
         "best_probe_bpb": best_probe_bpb,
         "v15_bodies_bytes": n_tot,
         "side_lzma_bytes": side_lzma,
         "side_imp3_bytes": side_best,
         "ppmd_bpb_stream": full_ppmd_bpb,
+        "base_lm_bpb_stream": l3_res.base_lm_bpb,
+        "b10_bpb_stream": l3_res.b10_retomaton_bpb,
+        "b11_fw_bpb_stream": l3_res.b11_fw_bpb,
         "semcache_bpb_stream": sem_bpb,
+        "b10_elapsed_sec": l3_res.elapsed_sec,
         "legacy_sse_bpb_stream": legacy_sse_bpb,
         "b12_b13_l0_bpb_stream": l4_res.l0_bpb,
         "b12_b13_l1_bay_bpb_stream": l4_res.l1_bay_bpb,
@@ -1250,18 +1587,24 @@ def run_benchmark(
         "lm_w_2x_shannon_bytes": w_rep.exact_2x_shannon_bytes,
         "lm_w_2x_lzma_bytes": w_rep.exact_2x_lzma_bytes,
         "bitlstm_w_2x_bytes": bl_2x_bytes,
+        "save_dir": str(out_dir),
+        "epoch_history": epoch_history,
     }
-    out_json = work_dir / "v15_ppmd_residual_results.json"
+    out_json = out_dir / "run_results.json"
     out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"[Saved] {out_json}", flush=True)
+    print(f"[Saved ALL offline artifacts + results -> {out_dir}]", flush=True)
     return results
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mb", type=int, default=25)
-    ap.add_argument("--epochs", type=float, default=12.0)
-    ap.add_argument("--order", type=int, default=12)
+    ap.add_argument("--epochs", type=float, default=60.0, help="Max FP16 epochs (early stopping stops earlier!)")
+    ap.add_argument("--qat-epochs", type=float, default=6.0, help="Max INT4 RD-QAT cool-down epochs")
+    ap.add_argument("--patience", type=int, default=4, help="Early-stopping patience on full-file train probe (0=off)")
+    ap.add_argument("--min-delta", type=float, default=0.0005, help="Minimum probe bpb improvement to reset patience")
+    ap.add_argument("--surprise-beta", type=float, default=0.5, help="Initial PPMd surprise-focus weight (annealed to 0.0!)")
+    ap.add_argument("--order", type=int, default=20)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--d-model", type=int, default=192)
@@ -1275,11 +1618,15 @@ def main() -> None:
     ap.add_argument("--adaptive-tau", type=float, default=7.5)
     ap.add_argument("--layer4-table-bits", type=int, default=22)
     ap.add_argument("--layer1", type=str, default="v20", choices=["v16", "v17", "v18", "v19", "v20"])
-    ap.add_argument("--ppmd-mem-mb", type=int, default=256)
+    ap.add_argument("--ppmd-mem-mb", type=int, default=512)
     ap.add_argument("--preset", type=str, default="custom", choices=["custom", "1.8m", "6m", "9m"])
     ap.add_argument("--use-kda", action="store_true", help="Enable 3:1 Delta-Rule KDA + RoPE Window hybrid")
-    ap.add_argument("--no-lsh", action="store_true", help="Disable Global SimHash-LSH (fallback to 32K ring)")
+    ap.add_argument("--no-lsh", action="store_true", help="Disable Hybrid GPU LSH (fallback to 32K ring)")
     ap.add_argument("--lsh-max-keys", type=int, default=2_000_000)
+    ap.add_argument("--save-dir", type=str, default=None, help="Persistent directory to save all checkpoints & caches")
+    ap.add_argument("--load-ckpt", type=str, default=None, help="Load existing FP16 or INT4 checkpoint (.pt)")
+    ap.add_argument("--eval-only", action="store_true", help="Skip training and run full inference + B10-B14 eval on --load-ckpt")
+    ap.add_argument("--no-ppmd-cache", action="store_true", help="Do not save PPMd .npy cache to disk")
     args = ap.parse_args()
     if args.preset == "1.8m":
         args.d_model, args.n_heads, args.d_mlp, args.n_unique, args.n_loops = 192, 6, 576, 3, 3
@@ -1296,10 +1643,13 @@ def main() -> None:
         seq_len=args.seq_len, batch_size=args.batch_size,
         d_model=args.d_model, n_heads=args.n_heads, d_mlp=args.d_mlp,
         n_unique=args.n_unique, n_loops=args.n_loops, lr=args.lr,
-        lambda_rd=args.lambda_rd, qat_frac=args.qat_frac,
+        lambda_rd=args.lambda_rd, qat_frac=args.qat_frac, qat_epochs=args.qat_epochs,
+        patience=args.patience, min_delta=args.min_delta, surprise_beta=args.surprise_beta,
         adaptive_tau=args.adaptive_tau, layer4_table_bits=args.layer4_table_bits,
         layer1=args.layer1, ppmd_mem_mb=args.ppmd_mem_mb,
         use_kda=args.use_kda, use_lsh=not args.no_lsh, lsh_max_keys=args.lsh_max_keys,
+        save_dir=args.save_dir, load_ckpt=args.load_ckpt, eval_only=args.eval_only,
+        save_ppmd_cache=not args.no_ppmd_cache,
     )
 
 

@@ -54,19 +54,26 @@ class QATLinear(nn.Linear):
 # B5: Attention Residuals (AttnRes)
 # ---------------------------------------------------------------------------
 class DepthQuery(nn.Module):
-    """Learned softmax mixture over earlier sublayer outputs (zero-init -> uniform start)."""
+    """Learned softmax mixture over earlier sublayer outputs (zero-init -> uniform start).
+
+    Uses pre-normalized `sources_normed` so RMS normalization is O(L) instead of O(L^2).
+    """
 
     def __init__(self, d_model: int) -> None:
         super().__init__()
         self.w = nn.Parameter(torch.zeros(d_model))
 
-    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+    def forward(self, sources: list[torch.Tensor], sources_normed: list[torch.Tensor] | None = None) -> torch.Tensor:
         # sources: list of K tensors each [B, T, D]
         if len(sources) == 1:
             return sources[0]
         V = torch.stack(sources, dim=0)  # [K, B, T, D]
-        inv_rms = torch.rsqrt(V.float().pow(2).mean(dim=-1) + 1e-6)  # [K, B, T]
-        scores = torch.einsum("kbtd,d->kbt", V.float(), self.w.float()) * inv_rms  # [K, B, T]
+        if sources_normed is not None:
+            V_norm = torch.stack(sources_normed, dim=0)  # [K, B, T, D]
+            scores = torch.matmul(V_norm.float(), self.w.float())  # [K, B, T]
+        else:
+            inv_rms = torch.rsqrt(V.float().pow(2).mean(dim=-1) + 1e-6)  # [K, B, T]
+            scores = torch.matmul(V.float(), self.w.float()) * inv_rms  # [K, B, T]
         attn = F.softmax(scores, dim=0).to(V.dtype)  # [K, B, T]
         return (attn.unsqueeze(-1) * V).sum(dim=0)
 
@@ -171,6 +178,11 @@ class ChunkedGatedLinearMixer(nn.Module):
             self.gate_proj.bias[n_heads:].fill_(-0.5)  # beta ~ 0.38
         self.out_norm = RMSNorm(d_model)
         self.out_proj = QATLinear(d_model, d_model, bias=False)
+        self.register_buffer(
+            "_causal_mask",
+            torch.tril(torch.ones(chunk_size, chunk_size, dtype=torch.bool)),
+            persistent=False,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
@@ -211,34 +223,29 @@ class ChunkedGatedLinearMixer(nn.Module):
         cum = torch.cumsum(la_c, dim=-1)  # [B, H, n_chunks, cs]
 
         # Intra-chunk causal decay matrix: D[i, j] = exp(cum[i] - cum[j]) for i >= j else 0
-        causal_mask = torch.tril(torch.ones(cs, cs, device=x.device, dtype=torch.bool))
         diff = (cum.unsqueeze(-1) - cum.unsqueeze(-2)).clamp(min=-20.0, max=0.0)
-        decay_intra = torch.where(causal_mask, torch.exp(diff), torch.zeros_like(diff))
+        decay_intra = torch.where(self._causal_mask, torch.exp(diff), torch.zeros_like(diff))
 
-        # Intra-chunk causal attention weights: (q @ k_intra^T) * decay_intra
-        qk = torch.matmul(q_c, ki_c.transpose(-1, -2)) * decay_intra
+        # Intra-chunk causal attention weights on T4 FP16 Tensor Cores (q_c, ki_c are bounded in [-1, 1]!)
+        qk_raw = torch.matmul(q_c.to(orig_dtype), ki_c.transpose(-1, -2).to(orig_dtype)).float()
+        qk = qk_raw * decay_intra
 
-        # Precompute per-chunk total decay & decayed keys for fast inter-chunk recurrence
+        # Hoist ALL per-chunk decay multiplies outside the loop + fuse [q_decayed; k_decayed] into 1 matmul!
         chunk_total_decay = torch.exp(cum[..., -1].clamp(min=-20.0)).unsqueeze(-1).unsqueeze(-1)
         q_decay = torch.exp(cum.clamp(min=-20.0)).unsqueeze(-1)
         k_decay = torch.exp((cum[..., -1:] - cum).clamp(min=-20.0, max=0.0)).unsqueeze(-1)
+        qk_cat = torch.cat([q_c * q_decay, ku_c * q_decay], dim=-2)  # [B, H, n_chunks, 2*cs, D]
+        kw_dec_t = (kw_c * k_decay).transpose(-1, -2)                # [B, H, n_chunks, D, cs]
 
-        # Spectrally-stable inter-chunk Delta-Rule KDA loop (||kwc^T @ kuc||_2 <= 1 guaranteed!)
+        # Spectrally-stable inter-chunk Delta-Rule KDA loop (||kwc^T @ kuc||_2 <= 1 guaranteed, S stays FP32!)
         S = torch.zeros(B, H, D, D, device=x.device, dtype=torch.float32)
         o_chunks = []
         for ci in range(n_chunks):
-            qc = q_c[:, :, ci]
-            kuc = ku_c[:, :, ci]
-            kwc = kw_c[:, :, ci]
-            vc = v_c[:, :, ci]
-            qd = q_decay[:, :, ci]
-            kd = k_decay[:, :, ci]
-            v_pred = torch.matmul(kuc * qd, S)
-            v_delta = vc - v_pred
-            o_inter = torch.matmul(qc * qd, S)
+            o_inter, v_pred = torch.matmul(qk_cat[:, :, ci], S).chunk(2, dim=-2)
+            v_delta = v_c[:, :, ci] - v_pred
             o_intra_d = torch.matmul(qk[:, :, ci], v_delta)
             o_chunks.append(o_intra_d + o_inter)
-            kv_chunk = torch.matmul((kwc * kd).transpose(-1, -2), v_delta)
+            kv_chunk = torch.matmul(kw_dec_t[:, :, ci], v_delta)
             S = S * chunk_total_decay[:, :, ci] + kv_chunk
 
         out = torch.stack(o_chunks, dim=2).view(B, H, Tp, D).transpose(1, 2).contiguous().view(B, Tp, C)
@@ -293,7 +300,7 @@ class HybridLoopedResidualByteLM(nn.Module):
         self.n_loops = n_loops
         self.max_seq_len = max_seq_len
 
-        # B7: Rich Per-Byte Inputs (Token + Full 256-way PPMd + Match Byte + Match Len)
+        # B7: Rich Per-Byte Inputs (Token + Full 256-way PPMd + Match Byte + Match Len + Top-2 PPMd Verify)
         self.tok_emb = nn.Embedding(256, d_model)
         self.ppmd_proj = QATLinear(256, d_model, bias=False)
         self.prior_feat_proj = nn.Linear(3, d_model, bias=False)
@@ -301,6 +308,9 @@ class HybridLoopedResidualByteLM(nn.Module):
         self.match_len_emb = nn.Embedding(16, d_model)
         nn.init.normal_(self.match_byte_emb.weight, std=0.02)
         nn.init.normal_(self.match_len_emb.weight, std=0.02)
+        # Upgrade A: Shared-tok_emb PPMd Top-1/Top-2 Verification Scales (zero-init -> clean start, 0 vocab bloat!)
+        self.ppmd_top1_scale = nn.Parameter(torch.zeros(d_model))
+        self.ppmd_top2_scale = nn.Parameter(torch.zeros(d_model))
 
         # B8: True Delta-Rule KDA 3:1 hybrid (3 Delta-KDA layers : 1 RoPE Window layer, exact cmix-neif 2.0 ratio!)
         blocks = []
@@ -322,9 +332,13 @@ class HybridLoopedResidualByteLM(nn.Module):
 
         self.final_norm = RMSNorm(d_model)
         self.lm_head = QATLinear(d_model, 256, bias=True)
-        self.prior_alpha = nn.Parameter(torch.tensor(1.0))
+        # Upgrade A: Per-Byte Dynamic Trust Gate alpha_t (zero-init -> exact alpha_t = 1.0000 at step 0!)
+        self.prior_alpha_bias = nn.Parameter(torch.tensor(math.log(math.expm1(1.0))))
+        self.alpha_gate = nn.Linear(d_model + 6, 1, bias=True)
+        nn.init.zeros_(self.alpha_gate.weight)
+        nn.init.zeros_(self.alpha_gate.bias)
 
-        # Zero-init lm_head so step 0 == exact PPMd O12!
+        # Zero-init lm_head so step 0 == exact PPMd!
         nn.init.zeros_(self.lm_head.weight)
         nn.init.zeros_(self.lm_head.bias)
 
@@ -337,7 +351,7 @@ class HybridLoopedResidualByteLM(nn.Module):
                 m.qat_active = active
 
     def rd_entropy_loss(self) -> torch.Tensor:
-        loss = torch.tensor(0.0, device=self.prior_alpha.device)
+        loss = torch.tensor(0.0, device=self.prior_alpha_bias.device)
         for m in self.modules():
             if isinstance(m, QATLinear):
                 loss = loss + m.rd_entropy_loss()
@@ -360,25 +374,38 @@ class HybridLoopedResidualByteLM(nn.Module):
         """Forward pass returning (logits, h_final) or (logits, h_final, h_fw_4block)."""
         B, T = x.shape
         cos, sin = self._get_rope(T, x.device)
+        emb_dtype = self.tok_emb.weight.dtype
 
-        # B7: Normalized log-prior input in [-1, 0] projected into d_model + Match channel
-        lp_in = (log_p_prior.clamp(min=-8.0, max=0.0) * (1.0 / 8.0)).to(self.tok_emb.weight.dtype)
+        # Upgrade A: Strictly-causal PPMd Top-1 & Top-2 Verification Embeddings (shared tok_emb!)
+        top2_ids = torch.topk(log_p_prior, k=2, dim=-1, sorted=True).indices  # [B, T, 2]
+        e_top1 = self.tok_emb(top2_ids[..., 0])
+        e_top2 = self.tok_emb(top2_ids[..., 1])
+        p1 = prior_feats[..., 0:1].to(emb_dtype)
+        p2 = prior_feats[..., 1:2].to(emb_dtype)
+
+        # B7: Normalized log-prior input in [-1, 0] projected into d_model + Match channel + PPMd Top-2 Verify
+        lp_in = (log_p_prior.clamp(min=-8.0, max=0.0) * (1.0 / 8.0)).to(emb_dtype)
         h0 = (
             self.tok_emb(x)
             + self.ppmd_proj(lp_in)
-            + self.prior_feat_proj(prior_feats.to(self.tok_emb.weight.dtype))
+            + self.prior_feat_proj(prior_feats.to(emb_dtype))
             + self.match_byte_emb(match_bytes)
             + self.match_len_emb(match_lens)
+            + (p1 * self.ppmd_top1_scale.to(emb_dtype)) * e_top1
+            + (p2 * self.ppmd_top2_scale.to(emb_dtype)) * e_top2
         )
 
-        # B5: Gated Attention Residuals on top of standard identity skip stream h!
+        # B5: Gated Attention Residuals with O(L) cached RMS-normalized sources!
         h = h0
         sources: list[torch.Tensor] = [h0]
+        sources_normed: list[torch.Tensor] = [
+            h0 * torch.rsqrt(h0.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(h0.dtype)
+        ]
         eff_idx = 0
         for lp in range(self.n_loops):
             for blk in self.blocks:
                 if len(sources) > 1:
-                    h_in = h + self.g_mixer[eff_idx] * (self.q_mixer[eff_idx](sources) - h) + self.loop_emb[lp]
+                    h_in = h + self.g_mixer[eff_idx] * (self.q_mixer[eff_idx](sources, sources_normed) - h) + self.loop_emb[lp]
                 else:
                     h_in = h + self.loop_emb[lp]
                 if blk.is_linear:
@@ -389,11 +416,23 @@ class HybridLoopedResidualByteLM(nn.Module):
                 mlp_out = blk.mlp(h)
                 h = h + mlp_out
                 sources.append(h)
+                sources_normed.append(
+                    h * torch.rsqrt(h.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(h.dtype)
+                )
                 eff_idx += 1
 
-        h_out = h + self.g_final * (self.q_final(sources) - h)
+        h_out = h + self.g_final * (self.q_final(sources, sources_normed) - h)
         h_final = self.final_norm(h_out)
-        logits = self.prior_alpha * log_p_prior + self.lm_head(h_final).float()
+
+        # Upgrade A: Semantic agreement with PPMd Top-1/Top-2 + Per-Byte Dynamic Trust Gate alpha_t!
+        h_unit = F.normalize(h_final.float(), dim=-1)
+        agree1 = (h_unit * F.normalize(e_top1.float(), dim=-1)).sum(dim=-1, keepdim=True)
+        agree2 = (h_unit * F.normalize(e_top2.float(), dim=-1)).sum(dim=-1, keepdim=True)
+        ml_f = match_lens.float().unsqueeze(-1) * (1.0 / 15.0)
+        gate_in = torch.cat([h_final.float(), prior_feats.float(), agree1, agree2, ml_f], dim=-1)
+        alpha_t = F.softplus(self.prior_alpha_bias.float() + self.alpha_gate(gate_in).float()).clamp(min=0.05, max=3.0)
+
+        logits = alpha_t * log_p_prior.float() + self.lm_head(h_final).float()
         if return_fw_hidden:
             # Gap #5: 4-Block Multi-Layer Fast-Weight representation (last 4 blocks averaged & RMS-normed!)
             last4 = sources[-4:] if len(sources) >= 4 else sources
@@ -408,9 +447,24 @@ class HybridLoopedResidualByteLM(nn.Module):
         prior_feats: torch.Tensor,
         match_bytes: torch.Tensor,
         match_lens: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        surprise_beta: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Standard forward() alias so nn.DataParallel distributes seamlessly across 2x T4 GPUs!"""
-        return self.forward_with_hidden(x, log_p_prior, prior_feats, match_bytes, match_lens)
+        """Standard forward() supporting BOTH inference `(logits, h_final)` AND DataParallel
+        in-GPU loss `(train_ce_1d, exact_ce_1d)` (eliminates 40 MB/step GPU1<->GPU0 PCIe logits copy!).
+        """
+        logits, h_final = self.forward_with_hidden(x, log_p_prior, prior_feats, match_bytes, match_lens)
+        if targets is not None:
+            per_tok = F.cross_entropy(logits.reshape(-1, 256), targets.reshape(-1), reduction="none")
+            exact_ce = per_tok.mean()
+            if surprise_beta > 0.0:
+                p1_flat = prior_feats[..., 0].float().reshape(-1).clamp(0.0, 1.0)
+                w = 1.0 + float(surprise_beta) * (1.0 - p1_flat)
+                train_ce = (per_tok * w).sum() / w.sum().clamp(min=1.0)
+            else:
+                train_ce = exact_ce
+            return train_ce.unsqueeze(0), exact_ce.unsqueeze(0)
+        return logits, h_final
 
 
 # ---------------------------------------------------------------------------
@@ -486,3 +540,19 @@ def measure_exact_weight_size(model: HybridLoopedResidualByteLM) -> WeightSizeRe
         exact_1x_lzma_bytes=ex_1x_lz,
         exact_2x_lzma_bytes=2 * ex_1x_lz,
     )
+
+
+def export_int4_weights_dict(model: HybridLoopedResidualByteLM) -> dict[str, dict[str, np.ndarray]]:
+    """Export exact INT4 (-7..7) per-in-channel quantized weights & fp16 scales for offline C++/PyTorch reuse."""
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for name, m in model.named_modules():
+        if isinstance(m, QATLinear):
+            w_fp = m.weight.detach().float()
+            _, q_int = quantize_per_in_channel(w_fp)
+            # Recover per-in-channel scale s_j = max(|w[:, j]|) / Q_MAX
+            scale = w_fp.abs().amax(dim=0).clamp(min=1e-8) / float(Q_MAX)
+            out[name] = {
+                "q_int8": q_int.cpu().numpy().astype(np.int8),
+                "scale_fp16": scale.cpu().to(torch.float16).numpy(),
+            }
+    return out

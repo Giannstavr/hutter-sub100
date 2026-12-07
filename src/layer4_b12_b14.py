@@ -1444,6 +1444,7 @@ def train_and_eval_continuous_bitlstm(
     tbptt_len: int = 512,
     epochs: int = 4,
     cpp_so: Optional[Path] = None,
+    save_dir: Optional[Path] = None,
 ) -> dict:
     """Train RichContinuousBitLSTM with Stateful TBPTT & evaluate in a SINGLE
     CONTINUOUS PASS (never resetting (h, c)!) + optional C++ AVX2 speed bench.
@@ -1519,6 +1520,28 @@ def train_and_eval_continuous_bitlstm(
 
     # INT8 quantization + optional C++ AVX2 continuous-state 1-core speed & accuracy benchmark!
     qw, lz_wt_bytes = _quantize_bitlstm_int8(model)
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "in_dim": in_dim,
+                "hidden_dim": hidden_dim,
+                "resid_col": resid_col,
+                "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "base_bpb": base_bpb,
+                "fp32_bpb": fp32_bpb,
+                "wt_lzma_bytes": lz_wt_bytes,
+            },
+            save_dir / "b14_bitlstm_fp32.pt",
+        )
+        np.savez_compressed(
+            save_dir / "b14_bitlstm_int8.npz",
+            W_ih=qw["W_ih"],
+            W_hh=qw["W_hh"],
+            bias=qw["bias"],
+            W_out=qw["W_out"],
+            b_out=np.array([float(qw["b_out"])], dtype=np.float32),
+        )
     cpp_int8_bpb = None
     cpp_sec = None
     if cpp_so is not None and cpp_so.exists():
