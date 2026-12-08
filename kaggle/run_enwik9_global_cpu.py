@@ -235,6 +235,23 @@ def score_side_streams(
     return lz_tot, imp3_tot, b12_tot, breakdown
 
 
+def find_sides_raw_dir(repo_root: Path) -> Path | None:
+    """Auto-discover a populated `sides_raw` directory across Kaggle working/input and local data/."""
+    roots = [Path("/kaggle/working"), Path("/kaggle/input"), repo_root / "data"]
+    candidates: list[Path] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for p in root.rglob("sides_raw"):
+            if p.is_dir() and any(p.glob("*.bin")):
+                candidates.append(p)
+    if not candidates:
+        return None
+    # Prefer the candidate with the most .bin files (full V20 has 74 non-empty streams)
+    candidates.sort(key=lambda d: len(list(d.glob("*.bin"))), reverse=True)
+    return candidates[0]
+
+
 def run_one_version(
     ver: str,
     enwik9_path: Path,
@@ -247,6 +264,7 @@ def run_one_version(
     b12_side_min_bytes: int = 500_000,
     b12_side_ppmd_order: int = 25,
     b12_side_ppmd_mem: int = 1024,
+    side_squeeze_v2: bool = False,
     b12_table_bits: int = 24,
     b12_ppmd_order: int = 0,
     b12_ppmd_mem: int = 8192,
@@ -276,8 +294,12 @@ def run_one_version(
     side_breakdown: dict[str, dict] = {}
     if cache_bodies and cache_meta and cache_bodies.exists() and cache_meta.exists():
         meta = json.loads(cache_meta.read_text(encoding="utf-8"))
-        # Only reuse cache if b12_sides requirement is already satisfied in cache!
-        if meta.get("sha256") == raw_sha256.hex() and (not run_b12_sides or meta.get("has_b12_sides", False)):
+        # Only reuse cache if b12_sides & side_squeeze_v2 requirements are already satisfied in cache!
+        if (
+            meta.get("sha256") == raw_sha256.hex()
+            and (not run_b12_sides or meta.get("has_b12_sides", False))
+            and (not side_squeeze_v2 or meta.get("has_side_squeeze_v2", False))
+        ):
             bodies = cache_bodies.read_bytes()
             n_b = len(bodies)
             enc_s = meta["enc_sec"]
@@ -337,11 +359,35 @@ def run_one_version(
             flush=True,
         )
 
+        side_streams_to_score = streams
+        if side_squeeze_v2:
+            from src.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+
+            orig_sides = {k: v for k, v in streams.items() if k != "bodies" and len(v) > 0}
+            if sides_raw_dir is not None:
+                sides_raw_dir.mkdir(parents=True, exist_ok=True)
+                for k, v in orig_sides.items():
+                    (sides_raw_dir / f"{k}.bin").write_bytes(v)
+            t_sq = time.time()
+            sq_sides = encode_side_streams_v2(orig_sides)
+            rec_sides = decode_side_streams_v2(sq_sides)
+            assert set(rec_sides.keys()) == set(orig_sides.keys()) and all(
+                rec_sides[k] == orig_sides[k] for k in orig_sides
+            ), "Side Squeeze v2 BIT-EXACT CHECK FAILED!"
+            del rec_sides
+            print(
+                f"  [Side Squeeze v2] 100% BIT-EXACT VERIFIED! {len(orig_sides)} -> {len(sq_sides)} streams in {time.time()-t_sq:.1f}s",
+                flush=True,
+            )
+            side_streams_to_score = sq_sides
+
         side_mode = f"LZMA-6 vs PPMd7 O12/O16 vs B12v4+PPMdO{b12_side_ppmd_order} (>= {b12_side_min_bytes//1000} KB)" if run_b12_sides else "LZMA-6 vs PPMd7 O12/O16"
+        if side_squeeze_v2:
+            side_mode = "SqueezeV2 + " + side_mode
         print(f"  [3/4] Scoring & saving side-streams ({side_mode})...", flush=True)
         t_s = time.time()
         side_lz, side_imp3, side_best, side_breakdown = score_side_streams(
-            streams,
+            side_streams_to_score,
             run_b12_sides=run_b12_sides,
             b12_side_min_bytes=b12_side_min_bytes,
             b12_side_ppmd_order=b12_side_ppmd_order,
@@ -349,7 +395,7 @@ def run_one_version(
             work_dir=work_dir,
             repo_root=repo_root,
             save_sides_dir=sides_dir,
-            save_sides_raw_dir=sides_raw_dir,
+            save_sides_raw_dir=(cache_dir / "sides_v2_raw") if (side_squeeze_v2 and cache_dir) else sides_raw_dir,
         )
         print(
             f"[{ver.upper()} Side-Streams] LZMA-6={side_lz:,d} B -> Imp#3={side_imp3:,d} B -> Best={side_best:,d} B "
@@ -365,7 +411,7 @@ def run_one_version(
             (cache_dir / "meta.json").write_text(json.dumps({
                 "sha256": raw_sha256.hex(), "enc_sec": enc_s, "dec_sec": dec_s,
                 "side_lzma": side_lz, "side_imp3": side_imp3, "side_best": side_best,
-                "has_b12_sides": run_b12_sides, "side_breakdown": side_breakdown,
+                "has_b12_sides": run_b12_sides, "has_side_squeeze_v2": side_squeeze_v2, "side_breakdown": side_breakdown,
             }, indent=2), encoding="utf-8")
             print(f"  [Saved V20 bodies + packed side-streams -> {cache_dir}]", flush=True)
 
@@ -528,11 +574,34 @@ def main() -> None:
     print(f"[Output] Persistent Save Dir: {save_dir}", flush=True)
 
     # Fast Offline Sides-Only Mode: runs Side-Stream Squeeze v2 + B12v4-O25 directly on saved sides_raw/!
-    if args.sides_only_dir:
+    if args.sides_only_dir is not None:
         from src.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
 
-        sraw_dir = Path(args.sides_only_dir)
+        raw_arg = args.sides_only_dir.strip()
+        if raw_arg.lower() == "auto":
+            found = find_sides_raw_dir(repo_root)
+            if found is None:
+                sys.exit(
+                    "[ERROR] --sides-only-dir auto could not find any `sides_raw/` directory with *.bin files "
+                    "under /kaggle/working, /kaggle/input, or repo data/. "
+                    "Attach your saved Pre-LM notebook output (or dataset) as Input, or pass the explicit path. "
+                    "Refusing to silently fall back to full 1 GB enwik9 download!"
+                )
+            sraw_dir = found
+        elif not raw_arg:
+            sys.exit(
+                "[ERROR] --sides-only-dir was passed as an empty string! "
+                "(Your shell `find` returned nothing.) Pass `--sides-only-dir auto` or an explicit path to `sides_raw/`. "
+                "Refusing to silently fall back to full 1 GB enwik9 download!"
+            )
+        else:
+            sraw_dir = Path(raw_arg)
+            if not sraw_dir.is_dir():
+                sys.exit(f"[ERROR] --sides-only-dir does not exist or is not a directory: {sraw_dir}")
+
         orig_sides = {p.stem: p.read_bytes() for p in sorted(sraw_dir.glob("*.bin"))}
+        if not orig_sides:
+            sys.exit(f"[ERROR] --sides-only-dir has NO *.bin files: {sraw_dir}")
         print(f"[Sides-Only Mode] Loaded {len(orig_sides)} raw side-streams ({sum(len(v) for v in orig_sides.values())/1e6:.2f} MB) from {sraw_dir}", flush=True)
         if args.side_squeeze_v2:
             t_sq = time.time()
@@ -602,6 +671,7 @@ def main() -> None:
             b12_side_min_bytes=args.b12_side_min_kb * 1000,
             b12_side_ppmd_order=args.b12_side_ppmd_order,
             b12_side_ppmd_mem=args.b12_side_ppmd_mem,
+            side_squeeze_v2=args.side_squeeze_v2,
             b12_table_bits=args.b12_table_bits,
             b12_ppmd_order=args.b12_ppmd_order,
             b12_ppmd_mem=args.b12_ppmd_mem,
