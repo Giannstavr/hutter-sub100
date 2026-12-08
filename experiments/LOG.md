@@ -63,42 +63,39 @@ All variants verified **100% bit-exact lossless** on full 100,000,000 bytes of `
 | `FX2 Champion (phda9 + TSP + 45k WRT)` | `23,293,832` B | `23,609,584` B | `1.8888` | `55.87 MB` | `0.00%` | Includes `315,752 B` (`2×` static `english.dic`) |
 | **`Our V14d (V10 + P3 Case + 1× 48k Alpha-Sorted Dict)`** | **`22,881,964` B** | **`23,015,512` B** | **`1.8412`** | **`42.14 MB` (`-24.6%`!)** | **`-594,072` B (`-2.52%`!)** | **100,000,000 B bit-exact verified!** Beats FX2 archive-only by **`-1.77%`** (`-411.9 KB`), beats FX2 archive-only even *with* `1×` dict (`133.5 KB`) by **`-1.19%`** (`-278.3 KB`), and beats FX2 total by **`-2.52%`** (`-594.1 KB`)! |
 
-
 ---
 
-## Paradigm Shift 1: Prepended-Space Prefix-Closed Trie (`V=4096`) + Looped-Wide (`4×3 d=384`) + BitNet b1.58 Ternary vs. INT4 RD-QAT (`20 MB enwik8`, 4-ep MDL, 2×T4 DDP + Real x86-64 AVX2)
+## Full 1 GB `enwik9` (`1,000,000,000` B) Pre-LM & Speculative Codec Log (Dec 5–8, 2026)
 
-| Run | Precision / Arch | Unique → Eff Params | Bits/Param (`1×` / `2×` Wt) | Held-Out `val_bpb` (`nats/B`) | `100 MB` MDL | `1 GB enwik9` Stream+`2×`Wt | 1-Core AVX2 (`enwik9`) |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `Neif2_RD0030` (Byte ref) | INT4 RD-QAT, `16L d=192` | `9.21M → 9.21M` | `2.231 b/p` (`2.57` / `5.14 MB`) | `1.5471` (`1.0724`) | `24.48 MB` | `198.5 MB` | `~49.2h` (maxed) |
-| **`Shift 1 Ternary` (`V=4096`)** | **1.58-bit BitNet + SubLN, `4×3 d=384`** | **`9.19M → 27.6M`** | **`1.848 b/p` (`1.454` body; `2.12` / `4.27 MB`)** | `1.5531` (`1.0765`) | **`23.69 MB` (#1 at 100MB!)** | `198.4 MB` | **`25.2–25.9h` (`1.9×` faster!)** |
-| **`Shift 1 INT4` (`V=4096`)** | **INT4 RD-QAT, `4×3 d=384`** | **`9.18M → 27.5M`** | **`2.868 b/p` (`3.29` / `6.61 MB`)** | **`1.4683` (`1.0177`)** | `24.96 MB` | **`190.1 MB` (`-8.4 MB` vs Neif2!)** | **`33.2–35.0h` (`1.4×` faster!)** |
+All 1 GB runs executed on Kaggle CPU (`enwik9`, `sha256=159b85351e5f76e6...`). Frozen dataset saved to `stavrosgiannopoulos/enwik9-v20-prelm-1gb` (v3, 201 files) and locally at `data/prelm_1gb/`.
 
-**Key Takeaways (Verified):**
-- **Subword `V=4096` + Looped-Wide (`4×3 d=384`) is a verified breakthrough:** At identical `9.2M` stored params and 4-ep `20 MB` `enwik8` budget, **Shift 1 INT4 smashed `Neif2_RD0030` by `-0.0788 bpb` (`-5.1%` lower entropy, `1.4683` vs `1.5471 bpb`)** while running **`1.4×` faster on 1 CPU core** (`33–35h` vs `49.2h`) with `8.5 KB` LZMA vocab and 100% bit-exact lossless round-trip (`2.816 B/tok`).
-- **Rate-distortion crossover (Ternary vs. INT4):** Ternary (`1.848 b/p`, `4.27 MB` `2×`, `25.2h` AVX2) wins at `100 MB` (`23.69 MB`), while INT4 (`1.4683 bpb`, `6.61 MB` `2×`) wins decisively at `1 GB enwik9` (`-8.3 MB` over equal-param Ternary). At *equal* `6.6 MB` `2×` weight budget, Ternary would hold `~14.5M` unique (`~43.5M` eff.) params.
-- **Honest Online Trie-Byte caveat:** With a dumb static order-1 bigram boundary prior, standalone `TrieByteMarginalizer` had a `+0.37–0.39 bpb` gap vs. direct token coding (`1.7988` vs `1.4110 bpb`) on internal boundaries — proving that either `cmix` must supply the non-child boundary prior (where `cmix` is already near-optimal on spaces/punctuation) OR we should also evaluate direct subword-token mixing.
+### A. Full 1 GB Pre-LM Progression (ZERO Neural LM, Real Compressed Files!)
 
+| Run ID | Date | Description | Bodies Size (Real AC) | Sides Size (Real Files) | **Total 1 GB Size** | `bpb_raw` | Bit-Exact? | Runtime & RAM | Notes |
+|---|---|---|---:|---:|---:|---:|---|---|---|
+| `P1_V20_Imp3` | 2026-12-07 | `V20` (`352.00 MB` bodies) + `B12v4-64L (tb=24) + PPMd O25 (14 GB)` + Imp#3 sides (`LZMA/PPMd16`) | `121,693,705` B | `18,182,889` B | `139,876,594` B (`139.88 MB`) | `1.1190` | V20 1 GB SHA-256 ✅ | `V20` 12.8m enc / 3.2m dec; `B12` 2.68h (`36.5 KB/s`), 16 GB RSS | First real arithmetic-coded 1 GB baseline (`prelm_byte_bits_u8.bin` + `ppmd_byte_diag_u8.bin` generated). Note: `tb=22` scored `2.7616` vs `tb=24` `2.7659` (keep `tb=22`!). |
+| `P2_B12Sides_500K` | 2026-12-07 | Same frozen `bodies_b12v4_o25.b12` + `B12v4-O25` on sides `>= 500 KB` | `121,693,705` B | `16,696,639` B | `138,390,344` B (`138.39 MB`) | `1.1071` | V20 1 GB ✅ | Sides ~15m, RSS `1.9 GB` | **`-1.486 MB`** from `B12v4+O25` on big side-streams. |
+| `P3_B12Sides_20K` | 2026-12-08 | Same frozen bodies + `B12v4-O25` on raw `V20` sides `>= 20 KB` | `121,693,705` B | `16,420,588` B | `138,114,293` B (`138.11 MB`) | `1.1049` | V20 1 GB ✅ | Sides ~20m, RSS `1.6 GB` | **`-276.1 KB`** from lowering `B12v4` threshold `500 KB → 20 KB`. |
+| **`P4_SqueezeV2_B12`** | **2026-12-08** | **Same frozen bodies + Side-Stream Squeeze v2 (13 lossless transforms, 74→120 streams) + `B12v4-O25 >= 20 KB`** | **`121,693,705` B** | **`15,614,152` B** *(on disk; `15,614,264` w/ +8B hdr est)* | **`137,307,857` B (`137.308 MB`)** | **`1.0985`** | **V20 1 GB ✅ + Squeeze v2 74/74 100% ✅** | **Sides 21.8m (`1309s`), RSS `0.5 GB`** | **NEW FROZEN 1 GB NO-LM RECORD!** **`-1.082 MB`** vs `P2`, **`-2.569 MB`** vs `P1` with ZERO change to `bodies.bin`! *(Note: disabling `iw_targets` bucketing saves another free `-38.8 KB` → `137.269 MB`.)* |
 
----
+### B. Full 1 GB (`352,001,901` B) Per-Byte Difficulty & Causal `p_max` Analysis (`data/prelm_1gb/`)
+- **PPMd O25 Top-1 HIT:** `173,274,227 B` (`49.23%`) → **`13.77 MB` (`11.3%` of bits)**, mean `0.636 bpb`.
+- **PPMd O25 Top-1 MISS:** `178,727,674 B` (`50.77%`) → **`107.92 MB` (`88.7%` of bits)**, mean `~4.83 bpb`.
+- **Consecutive HIT streaks:** mean `2.81 B`, max `51,647 B`; `40.81%` of bytes in runs `≥ 2`, `27.10%` in runs `≥ 4`, `16.39%` in runs `≥ 8`.
+- **Causal `p_max(PPMd O25)` Gate Curve:**
+  - `p_max >= 0.92`: skips `16.2%` of bytes @ `98.08%` acc, holding `0.83%` (`1.01 MB`) of bits.
+  - `p_max >= 0.88`: skips `19.6%` of bytes @ `96.95%` acc, holding `1.60%` (`1.95 MB`) of bits.
+  - `p_max >= 0.50`: skips `45.3%` of bytes @ `85.1%` acc, holding `20.5%` (`24.96 MB`) of bits (too aggressive).
 
-## Paradigm Shift 2: `Qwen2.5-1.5B` Teacher Cache (`0.7721 bpb` ceiling) + Equal-Footprint (`~6.6 MB 2×`) INT4 vs. 1.58-bit Ternary Battle (`20 MB enwik8`, 4-ep MDL, 2×T4 DDP)
+### C. Pre-Training C++17 AVX2 Speculative Codec & Dummy-LM Verification (`kaggle/test_speculative_cpp_dummy.py`, Kaggle Xeon 1 CPU Thread)
+- **Setup:** Real compiled `liblayer4_b12_b14_v4_ppmd.so` (`B12V4CodecSession` + `PPMD::PeekDraftK` + strictly row-invariant `det_sgemm_nt`/`det_bmm_nt`, `-fno-fast-math -ffp-contract=off`) + untrained Hybrid `DummyByteLM` (`d=384, L=4, H=6, ctx=256`, `5.02M` FP32 params) on `8,192 B` of real `bodies.bin` (offset `1,000,000`), **ZERO padding (`fixed_pad_k=0`)**.
+- **TEST 0A (Pure C++ `B12v4 + PPMd O25`, NO LM):** **100% BIT-EXACT PASS** (`5,233 B`, `sse2_bits diff = 0.000e+00`).
+- **TEST 0B (Float32 Parity across `M=1` vs `M=8` vs 250 mixed odd/even rollbacks):** **LITERAL `0.000e+00` (`0` u16 diffs!)** — permanently solved MKL/Xeon BLAS row-tiling drift!
+- **TEST A (`tau=0.0`, 0 bits lost):** All 3 decoders (`naive`, `spec K=4`, `spec K=8`) decoded the exact same `5,238 B` `.b12` file to **100% SHA-256 bit-exact**:
+  - `encode(tile=8)`: `14.67s` (`0.56 KB/s`, **`3.31×`** vs naive, `8.00 B/call`)
+  - `decode_naive(M=1)`: `48.60s` (`0.17 KB/s`, `1.00×`, `1.00 B/call`)
+  - `decode_spec(K=4)` *(cold 8KB, blind always-on)*: `62.03s` (`0.13 KB/s`, `0.78×`, `1.34 B/call`) → **proved blind fixed-K drafting hurts on uncertain/cold bytes; need Confidence-Adaptive Drafting (`draft_min_conf = 0.45`)!**
+  - `decode_spec(K=8)` *(cold 8KB, blind always-on)*: `88.77s` (`0.09 KB/s`, `0.55×`, `1.37 B/call`)
+- **TEST B (Causal Confidence Gate `tau=0.90` + `spec K=6`):** **100% SHA-256 BIT-EXACT PASS**, exact encoder/decoder gate sync (`75/8,192` cold-start).
+- **Speed Takeaway:** Reaching `≥ 4 KB/s` on 1 CPU core (`≤ 25h` for `352 MB`, well under 50h Hutter limit) requires **Pure C++ INT4/INT8 `det_qgemm`** (`4–6×`) + **Subword Prefix-Trie stepping** (`~2.7×`) + **Confidence-Adaptive Speculative Drafting** (`~1.5×`).
 
-| Run (`~6.6 MB 2×` EQUAL Budget) | Precision / Arch | Unique Params | Bits/Param (`2×` Wt) | Held-Out `val_bpb` (`nats/B`) | `100 MB` MDL | `1 GB enwik9` Stream+`2×`Wt |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `Qwen/Qwen2.5-1.5B` (Teacher ceiling) | FP16 1.5B zero-shot | `1,540M` | — | **`0.7721`** (`0.5352`) | — | — |
-| **`Shift 1 INT4` (baseline)** | **INT4 RD-QAT, `4×3` uniform `d=384`, hard CE** | **`9.18M`** | `2.868 b/p` (`6.61 MB`) | **`1.4683`** (`1.0177`) | `24.96 MB` | **`190.10 MB` (#1!)** |
-| `Shift 2 INT4` (`int4_huginn`) | INT4 RD-QAT, `1+2×5+1` Huginn `d=384`, Qwen Top-8 renorm | `9.17M` | `2.844 b/p` (`6.55 MB`) | `1.4718` (`1.0202`) | `24.95 MB` | `190.52 MB` |
-| `Shift 2 Ternary` (`ternary_huginn_eq`) | 1.58-bit BitNet + SubLN, `1+2×5+1` Huginn `d=512`, Qwen Top-8 renorm | `15.59M` | `1.700 b/p` (`6.65 MB`) | `1.5027` (`1.0416`) | `25.43 MB` | `194.49 MB` |
-
-**Decisive Findings (Verified):**
-- **INT4 RD-QAT decisively beats 1.58-bit Ternary even at EQUAL `~6.6 MB 2×` weight footprint:** Giving Ternary `70%` more params (`15.59M d=512` vs `9.17M d=384`) still lost by `+0.0309 bpb` (`+3.97 MB` on `enwik9`) and trained `1.75×` slower. **Lock in INT4 RD-QAT (`{-7..7}` + decoupled proximal shrinkage)!**
-- **Two exact bugs identified in Shift 2 v1 (`1.4718` vs `1.4683 bpb`):** (1) Renormalizing truncated Top-8 Qwen probs to `1.0` injects tail-truncation bias into compression log-loss; must use unnormalized mass-weighted KD (`(1 - m)` on true target). (2) `1+2×5+1` Huginn at `n_unique=4` under-utilizes `50%` of unique weights (`Prelude` + `Coda` run `1×` instead of `3×`); `4×3` uniform looping maximizes effective params per stored byte.
-- **Reusable Teacher Cache Saved Locally:** `data/shift2_qwen_cache/shift2_qwen15b_v4096_cache.npz` (`71.29 MB` compressed, `3.64M` aligned positions).
-
-### Shift 2 v2 & Shift 3 Verified Follow-Ups (`2026-12-03`)
-- **`Shift 2 v2` (`4×3` uniform INT4 `d=384` + tail-safe annealed `Qwen2.5-1.5B` KD, `α: 0.35 → 0.0`):** **`1.4663 bpb`** (`1.0163 nats/B`, `2.871 b/p`, `6.62 MB` `2×`, **`189.90 MB`** `enwik9` Stream+`2×`Wt) — **NEW #1 MODEL OF ENTIRE PROJECT!** Beat identical hard-CE Shift 1 INT4 (`1.4683 bpb`) by **`-0.0020 bpb` FREE (`0` runtime bytes, `0` extra CPU time)**, confirming our Top-8 tail-truncation + `4×3` diagnosis.
-- **`Shift 3` (Strictly Causal Cross-Article RAG vs. Sequential Prev-Page Carry-Over on `327` held-out `enwik8` pages, `0` extra weight bytes):**
-  - Blank reset (`cmix-neif 2.0` default): `0.8597 bpb`
-  - **Sequential prev-page KV carry-over:** **`0.8449 bpb` (`-0.0148 bpb` / `-1.72%` FREE, `0` extra CPU time!)**
-  - Naive RAG prefill (`A_sim[:224]`): `0.8548 bpb` (loses to prev-page carry-over; threshold-gated `sim ≥ 20` on `0.6%` pages gives `0.8446 bpb`).
