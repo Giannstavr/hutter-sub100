@@ -62,14 +62,14 @@ class Layer4Result:
 # C++17 AVX2 Shared Library Compiler & Wrapper
 # ---------------------------------------------------------------------------
 def compile_layer4_cpp(work_dir: Path, repo_root: Path) -> Optional[Path]:
-    """Compile `src/cpp_layer4/layer4_engine.cpp` (v4 64-lane AVX2 + streaming PPMd O25)."""
+    """Compile `src/cpp/layer4/layer4_engine.cpp` (v4 64-lane AVX2 + streaming PPMd O25)."""
     cxx = shutil.which("g++") or shutil.which("clang++")
     if not cxx:
         return None
-    src = repo_root / "src" / "cpp_layer4" / "layer4_engine.cpp"
+    src = repo_root / "src" / "cpp" / "layer4" / "layer4_engine.cpp"
     if not src.exists():
         return None
-    ppmd_dir = repo_root / "src" / "cpp_ppmd"
+    ppmd_dir = repo_root / "src" / "cpp" / "ppmd"
     ppmd_cpp = ppmd_dir / "ppmd.cpp"
     has_ppmd_src = ppmd_cpp.exists()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1336,7 +1336,7 @@ def run_layer4_b12_b13(
     trace_start = max(0, n - trace_n)
 
     if not force_numba:
-        root = repo_root or Path(__file__).resolve().parent.parent
+        root = repo_root or Path(__file__).resolve().parent.parent.parent
         wdir = work_dir or (root / ".build_layer4")
         so_path = compile_layer4_cpp(wdir, root)
         if so_path is not None:

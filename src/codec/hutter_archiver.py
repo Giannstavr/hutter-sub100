@@ -36,9 +36,9 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
+from ..preproc.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
 from .layer4_b12_b14 import compile_layer4_cpp, run_layer4_b12_b13
-from .side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+from ..preproc.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
 
 H100_MAGIC = b"H100V01\x00"
 
@@ -586,7 +586,7 @@ def verify_saved_sides(prelm_dir: Path, repo_root: Path, max_b12_streams: int = 
 
 
 def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parent.parent.parent
     ap = argparse.ArgumentParser(description="Unified single-file .h100 archiver for hutter-sub100")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

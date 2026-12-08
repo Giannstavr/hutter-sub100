@@ -163,7 +163,7 @@ def score_side_streams(
 
     run_layer4_b12_b13 = None
     if run_b12_sides and work_dir is not None and repo_root is not None:
-        from src.layer4_b12_b14 import run_layer4_b12_b13 as _rl4
+        from src.codec.layer4_b12_b14 import run_layer4_b12_b13 as _rl4
         run_layer4_b12_b13 = _rl4
 
     for idx, (k, v) in enumerate(items, 1):
@@ -274,9 +274,9 @@ def run_one_version(
     save_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> dict:
-    from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
-    from src.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
-    from src.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
+    from src.preproc.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
+    from src.preproc.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
+    from src.preproc.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
 
     print(f"\n==========================================================================", flush=True)
     print(f"  RUNNING GLOBAL 1x{n_bytes/1e6:.0f} MB — LAYER 1 {ver.upper()} (CPU ONLY, NO LM) | RSS {rss_gb():.1f}G", flush=True)
@@ -361,7 +361,7 @@ def run_one_version(
 
         side_streams_to_score = streams
         if side_squeeze_v2:
-            from src.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+            from src.preproc.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
 
             orig_sides = {k: v for k, v in streams.items() if k != "bodies" and len(v) > 0}
             if sides_raw_dir is not None:
@@ -450,7 +450,7 @@ def run_one_version(
 
     b12_res = None
     if run_b12 and work_dir is not None and repo_root is not None:
-        from src.layer4_b12_b14 import run_layer4_b12_b13
+        from src.codec.layer4_b12_b14 import run_layer4_b12_b13
         arr_b = np.frombuffer(bodies, dtype=np.uint8)
         tag = f"64L(tb={b12_table_bits})+PPMdO{b12_ppmd_order}({b12_ppmd_mem}MB)" if b12_ppmd_order > 0 else f"64L(tb={b12_table_bits})-Standalone"
         out_ac = (cache_dir / f"bodies_b12v4_o{b12_ppmd_order}.b12") if cache_dir else None
@@ -575,7 +575,7 @@ def main() -> None:
 
     # Fast Offline Sides-Only Mode: runs Side-Stream Squeeze v2 + B12v4-O25 directly on saved sides_raw/!
     if args.sides_only_dir is not None:
-        from src.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+        from src.preproc.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
 
         raw_arg = args.sides_only_dir.strip()
         if raw_arg.lower() == "auto":

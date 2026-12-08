@@ -557,7 +557,7 @@ def compile_shared_libs(work_dir: Path, repo_root: Path) -> tuple[Path, Path]:
 
     ppmd_so = work_dir / "libppmd_fast256.so"
     if not ppmd_so.exists():
-        ppmd_dir = repo_root / "src" / "cpp_ppmd"
+        ppmd_dir = repo_root / "src" / "cpp" / "ppmd"
         if not (ppmd_dir / "ppmd.cpp").exists():
             ppmd_dir = repo_root / "external" / "fx2-cmix-transformer-v1" / "src" / "models"
         w_cpp = work_dir / "ppmd_fast256_wrapper.cpp"
@@ -998,18 +998,18 @@ def run_benchmark(
 ) -> dict:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
-    from src.hybrid_lm_b5_b9 import (
+    from src.lm.hybrid_lm_b5_b9 import (
         HybridLoopedResidualByteLM,
         export_int4_weights_dict,
         measure_exact_weight_size,
     )
-    from src.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
-    from src.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
-    from src.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
-    from src.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
-    from src.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
-    from src.layer3_b10_b11 import run_layer3_b10_b11
-    from src.layer4_b12_b14 import (
+    from src.preproc.layer1_v16 import Layer1V16Config, decode_layer1_v16, encode_layer1_v16
+    from src.preproc.layer1_v17 import Layer1V17Config, decode_layer1_v17, encode_layer1_v17
+    from src.preproc.layer1_v18 import Layer1V18Config, decode_layer1_v18, encode_layer1_v18
+    from src.preproc.layer1_v19 import Layer1V19Config, decode_layer1_v19, encode_layer1_v19
+    from src.preproc.layer1_v20 import Layer1V20Config, decode_layer1_v20, encode_layer1_v20
+    from src.lm.layer3_b10_b11 import run_layer3_b10_b11
+    from src.codec.layer4_b12_b14 import (
         compile_layer4_cpp,
         run_layer4_b12_b13,
         train_and_eval_continuous_bitlstm,

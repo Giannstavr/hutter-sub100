@@ -35,14 +35,14 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.hutter_archiver import (
+from src.codec.hutter_archiver import (
     _b12_decode_nolm_cpp,
     compress_file,
     decompress_file,
     pack_prelm_dir,
     verify_saved_sides,
 )
-from src.layer4_b12_b14 import compile_layer4_cpp, run_layer4_b12_b13
+from src.codec.layer4_b12_b14 import compile_layer4_cpp, run_layer4_b12_b13
 
 
 def ensure_pyppmd() -> None:

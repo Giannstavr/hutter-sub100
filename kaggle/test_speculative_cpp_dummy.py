@@ -29,8 +29,8 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.layer4_b12_b14 import compile_layer4_cpp
-from src.speculative_codec import (
+from src.codec.layer4_b12_b14 import compile_layer4_cpp
+from src.codec.speculative_codec import (
     CppB12V4Session,
     DummyByteLM,
     decode_naive_with_lm,

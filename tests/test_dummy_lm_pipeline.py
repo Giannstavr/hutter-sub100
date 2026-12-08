@@ -23,7 +23,7 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.speculative_codec import (
+from src.codec.speculative_codec import (
     CppB12V4Session,
     DummyByteLM,
     PyMirrorCodecSession,
@@ -234,7 +234,7 @@ def test_5_cpp_b12v4_speculative_if_available() -> None:
         print("  [SKIP] No local g++/clang++ on Windows — run `kaggle/test_speculative_cpp_dummy.py` on Kaggle CPU!")
         return
 
-    from src.layer4_b12_b14 import compile_layer4_cpp
+    from src.codec.layer4_b12_b14 import compile_layer4_cpp
 
     raw = load_real_bodies_slice(n_bytes=8192, offset=100_000)
     raw_sha = hashlib.sha256(raw).hexdigest()

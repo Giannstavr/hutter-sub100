@@ -24,7 +24,7 @@
 ```text
 enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
    │
-   ▼  [Stage 1] Layer 1 V20 Preprocessor (src/layer1_v20.py) — 100% SHA-256 BIT-EXACT VERIFIED on full 1 GB!
+   ▼  [Stage 1] Layer 1 V20 Preprocessor (src/preproc/layer1_v20.py) — 100% SHA-256 BIT-EXACT VERIFIED on full 1 GB!
       • Columnar XML + 32-knot rid→ts spline + user↔id bijection + redirects + URL/IW/nums splits
       • V19 B1+ Bot Template Stripping (79.99 MB stripped) + V20-A Taxobox & Succession Boxes (3.44 MB stripped)
       • Link-Graph + Category + Rare-Word Global Greedy TSP Reordering (172,343 articles, 242s)
@@ -33,7 +33,7 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
    ├──▶ bodies.bin (352,001,901 B = 35.20% of raw enwik9 — FROZEN!)
    │       │
    │       ▼  [Stage 4] C++17 AVX2 B12v4-64L + Streaming PPMd O25 + Real 32-bit PAQ Range Coder
-   │          (src/cpp_layer4/layer4_engine.cpp + src/cpp_ppmd/ppmd.cpp)
+   │          (src/cpp/layer4/layer4_engine.cpp + src/cpp/ppmd/ppmd.cpp)
    │          • 64 AVX2 lanes (PPMd O25 + 52 Nibble-Coalesced tables + 5-Order 2-Way Match + Wiki Grammar + SSE1/SSE2)
    │          • Runtime: 2.68h (36.5 KB/s), 14 GB PPMd O25 (NOTE: see Gap #3 for ≤10 GiB Hutter RAM rule!)
    │       └──▶ bodies_b12v4_o25.b12 = 121,693,705 B (121.694 MB | 2.7659 bpb_s)
@@ -43,7 +43,7 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
    │
    └──▶ sides_raw/ (74 raw streams, 74.02 MB)
            │
-           ▼  [Stage 2] Side-Stream Squeeze v2 (src/side_stream_squeeze.py) — 100% BIT-EXACT VERIFIED on all 74 1 GB streams!
+           ▼  [Stage 2] Side-Stream Squeeze v2 (src/preproc/side_stream_squeeze.py) — 100% BIT-EXACT VERIFIED on all 74 1 GB streams!
               • 13 pure-integer lossless transforms (0 body impact!): RID-sorted causal EMA ts_res (-279 KB),
                 columnar Census tables (-171 KB), redirect-split rids (-66 KB), nums_oth_lo bucketing (-65 KB),
                 MTF-host reversed-TLD url_paths bucketing (-58 KB), Fenwick circular-delta content_perm (-51 KB),
@@ -78,13 +78,13 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
 
 | # | Innovation | Layer | Verified Result | Code |
 |---|---|---|---|---|
-| **W1** | **Layer 1 `V20` Preprocessor** (Columnar XML + B1+ Bots + Taxobox/Succession + Link-Graph TSP + P3 Case + 1× 48k MDL Dict) | Layer 1 (Pre-LM) | **Full 1 GB `enwik9` 100% SHA-256 bit-exact!** Shrinks `1,000 MB → 352.00 MB` bodies (`-64.8%`!). `enc=12.8m`, `dec=3.2m`, `1.4 GB` RSS. | `src/layer1_v20.py`, `layer1_v19.py`, `brick_b1_bot_templates.py`, `brick_v20a_taxo_succ.py` |
-| **W2** | **Side-Stream Squeeze v2 + `B12v4-O25 >= 20 KB`** | Layer 1 (Sides) | **100% bit-exact on all 74 real 1 GB side-streams!** Crushed compressed sides `18.57 MB → 16.70 MB → 15.614 MB` (`-1.082 MB` in 21.8 min, `0.5 GB` RSS, 0 body impact!). | `src/side_stream_squeeze.py`, `kaggle/run_enwik9_global_cpu.py` |
-| **W3** | **C++17 AVX2 `B12v4-64L` + Streaming `PPMd O25` + Real 32-bit PAQ Range Coder** | Layer 4 (Mixer/AC) | **Full 1 GB `enwik9` real arithmetic-coded NO-LM = `137.308 MB`** (`121.694 MB` bodies + `15.614 MB` sides). Fixed `ppmd.cpp` `HeapStart` leak & dead `ConvertSQ` loop (`+26%` faster → `36.5 KB/s`). | `src/cpp_layer4/layer4_engine.cpp`, `src/cpp_ppmd/ppmd.cpp` |
-| **W4** | **Symmetric C++ `B12V4CodecSession` + Read-Only `PPMd::PeekDraftK` + Strictly Row-Invariant AVX2 `det_sgemm_nt`** | Layer 2↔4 (Codec/CPU) | **100% SHA-256 bit-exact verified on Kaggle Xeon C++ with `DummyByteLM`!** Literal **`0.000e+00`** IEEE-754 parity across `M=1`, `M=4`, `M=8`, and 250 mixed odd/even rollbacks with **ZERO padding**! `encode(tile=8)` = `3.31×` faster; Causal Gate (`tau=0.90`) 100% synced. | `src/cpp_layer4/layer4_engine.cpp`, `src/cpp_ppmd/ppmd.cpp`, `src/speculative_codec.py`, `kaggle/test_speculative_cpp_dummy.py` |
-| **W5** | **Decoupled Outlier-Preserving Proximal `RD-QAT`** (`strength=0.0025–0.0030`) | Layer 2 (Weights) | Verified on `enwik8`: beats baseline loss (`1.0724` vs `1.1001`) AND crushes `9.21M` weights to `2.23 b/p` (`-2.35 MB` `2×` weight penalty vs `cmix-neif 2.0`), 0% CPU slowdown. | `src/quantization.py`, `src/weight_coder_v3.py` |
-| **W6** | **Looped Recurrent-Depth Wide Transformer + Per-Loop Rank-8 LoRA (`Exp B`)** | Layer 2 (Arch) | Lowest MDL on `enwik8` (`7.032 MB`, `-22.3%` vs `B0`); packs `3×` effective depth into `40%` smaller `2×` weight penalty. | `src/model.py`, `src/hybrid_lm_b5_b9.py` |
-| **W7** | **0-Byte Online Adaptation (`DynamicEval lr=1.5e-4` + `AdaptiveNeuralCache` / GPU Hybrid `B10` + `B11`)** | Layer 3 (Online) | Verified on `enwik8` (`N4`): stacked **81% orthogonally** to **`-0.08224 nats/B` (`-3.74%` stream bits for 0 B weights!)**. GPU Hybrid `8K` Exact + `4×11b` LSH implemented. | `src/online_ttt.py`, `src/layer3_b10_b11.py` |
+| **W1** | **Layer 1 `V20` Preprocessor** (Columnar XML + B1+ Bots + Taxobox/Succession + Link-Graph TSP + P3 Case + 1× 48k MDL Dict) | Layer 1 (Pre-LM) | **Full 1 GB `enwik9` 100% SHA-256 bit-exact!** Shrinks `1,000 MB → 352.00 MB` bodies (`-64.8%`!). `enc=12.8m`, `dec=3.2m`, `1.4 GB` RSS. | `src/preproc/layer1_v20.py`, `layer1_v19.py`, `brick_b1_bot_templates.py`, `brick_v20a_taxo_succ.py` |
+| **W2** | **Side-Stream Squeeze v2 + `B12v4-O25 >= 20 KB`** | Layer 1 (Sides) | **100% bit-exact on all 74 real 1 GB side-streams!** Crushed compressed sides `18.57 MB → 16.70 MB → 15.614 MB` (`-1.082 MB` in 21.8 min, `0.5 GB` RSS, 0 body impact!). | `src/preproc/side_stream_squeeze.py`, `kaggle/run_enwik9_global_cpu.py` |
+| **W3** | **C++17 AVX2 `B12v4-64L` + Streaming `PPMd O25` + Real 32-bit PAQ Range Coder** | Layer 4 (Mixer/AC) | **Full 1 GB `enwik9` real arithmetic-coded NO-LM = `137.308 MB`** (`121.694 MB` bodies + `15.614 MB` sides). Fixed `ppmd.cpp` `HeapStart` leak & dead `ConvertSQ` loop (`+26%` faster → `36.5 KB/s`). | `src/cpp/layer4/layer4_engine.cpp`, `src/cpp/ppmd/ppmd.cpp` |
+| **W4** | **Symmetric C++ `B12V4CodecSession` + Read-Only `PPMd::PeekDraftK` + Strictly Row-Invariant AVX2 `det_sgemm_nt`** | Layer 2↔4 (Codec/CPU) | **100% SHA-256 bit-exact verified on Kaggle Xeon C++ with `DummyByteLM`!** Literal **`0.000e+00`** IEEE-754 parity across `M=1`, `M=4`, `M=8`, and 250 mixed odd/even rollbacks with **ZERO padding**! `encode(tile=8)` = `3.31×` faster; Causal Gate (`tau=0.90`) 100% synced. | `src/cpp/layer4/layer4_engine.cpp`, `src/cpp/ppmd/ppmd.cpp`, `src/codec/speculative_codec.py`, `kaggle/test_speculative_cpp_dummy.py` |
+| **W5** | **Decoupled Outlier-Preserving Proximal `RD-QAT`** (`strength=0.0025–0.0030`) | Layer 2 (Weights) | Verified on `enwik8`: beats baseline loss (`1.0724` vs `1.1001`) AND crushes `9.21M` weights to `2.23 b/p` (`-2.35 MB` `2×` weight penalty vs `cmix-neif 2.0`), 0% CPU slowdown. | `src/lm/quantization.py`, `src/lm/weight_coder_v3.py` |
+| **W6** | **Looped Recurrent-Depth Wide Transformer + Per-Loop Rank-8 LoRA (`Exp B`)** | Layer 2 (Arch) | Lowest MDL on `enwik8` (`7.032 MB`, `-22.3%` vs `B0`); packs `3×` effective depth into `40%` smaller `2×` weight penalty. | `src/lm/model.py`, `src/lm/hybrid_lm_b5_b9.py` |
+| **W7** | **0-Byte Online Adaptation (`DynamicEval lr=1.5e-4` + `AdaptiveNeuralCache` / GPU Hybrid `B10` + `B11`)** | Layer 3 (Online) | Verified on `enwik8` (`N4`): stacked **81% orthogonally** to **`-0.08224 nats/B` (`-3.74%` stream bits for 0 B weights!)**. GPU Hybrid `8K` Exact + `4×11b` LSH implemented. | `src/lm/online_ttt.py`, `src/lm/layer3_b10_b11.py` |
 
 ---
 
@@ -93,7 +93,7 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
 Do **NOT** leave engineering debt behind before launching GPU LM training. Here is every concrete gap in our current 1 GB pipeline, ranked by priority:
 
 ### P0 — Critical Pre-LLM Pipeline Gaps
-1. ~~**Gap 1 — Unified Single-File Archiver (`enwik9 → ONE .h100 file → SHA-256 bit-exact`)**~~ — **CLOSED & VERIFIED (`b4368bb`)!** Built `src/hutter_archiver.py` (`hdr=2,028 B` for all 121 1 GB streams → `enwik9_prelm_137mb.h100` = `137,309,885 B`). Decompressed **ALL 122 real 1 GB saved side files** (`101 .b12 + 14 .ppmd7 + 5 .xz`) → **74/74 SHA-256 bit-exact** in `19.8m`, AND proved **5 MB raw Wikipedia XML → `.h100` (`1.061 MB`) → 100% SHA-256 bit-exact** (`68s` enc / `64s` dec)!
+1. ~~**Gap 1 — Unified Single-File Archiver (`enwik9 → ONE .h100 file → SHA-256 bit-exact`)**~~ — **CLOSED & VERIFIED (`b4368bb`)!** Built `src/codec/hutter_archiver.py` (`hdr=2,028 B` for all 121 1 GB streams → `enwik9_prelm_137mb.h100` = `137,309,885 B`). Decompressed **ALL 122 real 1 GB saved side files** (`101 .b12 + 14 .ppmd7 + 5 .xz`) → **74/74 SHA-256 bit-exact** in `19.8m`, AND proved **5 MB raw Wikipedia XML → `.h100` (`1.061 MB`) → 100% SHA-256 bit-exact** (`68s` enc / `64s` dec)!
 2. ~~**Gap 2 — Unify Batch `B12v4` Encoder & Streaming `B12V4CodecSession` + `B11` Hook**~~ — **CLOSED & VERIFIED (`b4368bb`)!** Shared `update_w1_base_adagrad`, wired `fw_probs_u16` (`B11`), added zero-Python `b12_decode_buffer_nolm`, and proved 100% SHA-256 batch→stream cross-decode!
 3. **Gap 3 — Strict Hutter Prize `≤ 10 GiB` RAM Budget Verification for `PPMd O25` (OPEN — can run anytime alongside Phase 2):**
    - **Problem:** Our `137.310 MB` Pre-LM run used **`14 GB` `PPMd O25`** (`~16 GB` RSS). Official Hutter Prize caps RAM at **`≤ 10 GiB` (`10,240 MiB`)**.
