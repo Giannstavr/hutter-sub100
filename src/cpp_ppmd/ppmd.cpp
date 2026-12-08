@@ -160,7 +160,7 @@ int StartSubAllocator( qword SASize ) {
     }
     close(fd);
   } else {
-    HeapStart = new byte[t];
+    HeapStart = new byte[t]();
   }
 
   if( HeapStart==NULL ) return 0;

@@ -101,9 +101,9 @@ class DummyByteLM(nn.Module):
 
         self.qkv = nn.ModuleList([nn.Linear(d_model, 3 * d_model, bias=False) for _ in range(n_layers)])
         self.out_proj = nn.ModuleList([nn.Linear(d_model, d_model, bias=False) for _ in range(n_layers)])
-        # NOTE: MKL small-N (N < 16) SGEMM uses odd/even horizontal-add microkernels that drift ~1e-7
-        # across rows; keeping gate out_features >= 16 guarantees 0.000e+00 IEEE-754 row-invariance!
-        self.gate_out_dim = max(16, n_heads)
+        # NOTE: MKL small-N SGEMM uses odd/even horizontal-add microkernels that drift ~1e-7
+        # across rows (cutoff N<16 on AVX2, N<32 on AVX-512); N>=64 guarantees 0.000e+00 row-invariance!
+        self.gate_out_dim = max(64, n_heads)
         self.rec_gate = nn.ModuleList([nn.Linear(d_model, self.gate_out_dim, bias=True) for _ in range(n_layers)])
         self.ffn1 = nn.ModuleList([nn.Linear(d_model, 2 * d_model, bias=False) for _ in range(n_layers)])
         self.ffn2 = nn.ModuleList([nn.Linear(2 * d_model, d_model, bias=False) for _ in range(n_layers)])

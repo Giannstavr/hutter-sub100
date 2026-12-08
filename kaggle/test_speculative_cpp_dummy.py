@@ -39,6 +39,7 @@ from src.speculative_codec import (
     decode_naive_with_lm,
     decode_speculative_with_lm,
     encode_with_lm,
+    probs_f32_to_u16,
 )
 
 
@@ -106,6 +107,59 @@ def main() -> None:
             flush=True,
         )
 
+        # 2A) TEST 0A: Pure C++ B12v4 + PPMd O25 (NO LM!) round-trip to isolate C++ codec symmetry!
+        print("\n=== TEST 0A: Pure C++ B12v4 + PPMd O25 (NO LM) Bit-Exact Check ===", flush=True)
+        ac0_path = work / "test_nolm.b12"
+        enc0 = CppB12V4Session(
+            so, is_decode=False, expected_n=len(raw), out_ac_path=ac0_path,
+            has_lm_mode=False, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
+        )
+        for b in raw:
+            enc0.encode_byte(b, None)
+        ac0_blob = enc0.finish_enc()
+        enc0_stats = enc0.get_stats()
+        enc0.close()
+
+        dec0 = CppB12V4Session(
+            so, is_decode=True, ac_bytes=ac0_blob,
+            has_lm_mode=False, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
+        )
+        rec0 = bytes(dec0.decode_byte(None) for _ in range(len(raw)))
+        dec0_stats = dec0.get_stats()
+        dec0.close()
+        if rec0 != raw:
+            mm = next(i for i in range(len(raw)) if rec0[i] != raw[i])
+            raise AssertionError(
+                f"PURE C++ B12v4+PPMdO25 FAILED at byte {mm}/{len(raw)} (raw={raw[mm]} vs dec={rec0[mm]}) | "
+                f"enc_bits={enc0_stats['sse2_bits']:.4f} vs dec_bits={dec0_stats['sse2_bits']:.4f}"
+            )
+        print(
+            f"  PASS! Pure C++ B12v4+PPMdO25 100% BIT-EXACT! ac={len(ac0_blob):,d} B "
+            f"({len(ac0_blob)*8/len(raw):.4f} bpb) | sse2_bits diff={abs(enc0_stats['sse2_bits']-dec0_stats['sse2_bits']):.3e}",
+            flush=True,
+        )
+
+        # 2B) TEST 0B: DummyByteLM Float32 Parity on THIS CPU (tile=8 vs k=1 vs rollback)!
+        print("\n=== TEST 0B: DummyByteLM Float32 Parity on THIS CPU (fixed_pad=8) ===", flush=True)
+        inp512 = [256] + list(raw[:511])
+        s1 = lm.init_state()
+        p1 = np.vstack([lm.forward_tokens([t], s1, fixed_pad_k=8) for t in inp512])
+        s8 = lm.init_state()
+        p8 = np.vstack([lm.forward_tokens(inp512[i : i + 8], s8, fixed_pad_k=8) for i in range(0, len(inp512), 8)])
+        u16_diff = int(np.sum(probs_f32_to_u16(p1) != probs_f32_to_u16(p8)))
+        f32_diff = float(np.max(np.abs(p1 - p8)))
+        print(f"  max |p(k=1) - p(k=8)| = {f32_diff:.3e} | u16 diffs = {u16_diff}", flush=True)
+        if u16_diff > 0:
+            # Pinpoint which exact op on this CPU/BLAS caused non-zero diff!
+            lm_test = lm
+            x8 = lm_test.emb(torch.tensor(inp512[:8], dtype=torch.long))
+            x1 = lm_test.emb(torch.tensor([inp512[3]] + [0] * 7, dtype=torch.long))
+            h8 = lm_test.ln1[0](x8); h1 = lm_test.ln1[0](x1)
+            print(f"  [Diag] ln1 diff={(h8[3]-h1[0]).abs().max().item():.3e} | "
+                  f"qkv diff={(lm_test.qkv[0](h8)[3]-lm_test.qkv[0](h1)[0]).abs().max().item():.3e} | "
+                  f"gate diff={(lm_test.rec_gate[0](h8)[3]-lm_test.rec_gate[0](h1)[0]).abs().max().item():.3e}", flush=True)
+            raise AssertionError(f"DummyByteLM float parity failed on this CPU: f32_diff={f32_diff:.3e}, u16_diff={u16_diff}")
+
         # 3) Test A: tau=0.0 (FULL LM on every byte — Encode -> Naive Decode -> Spec K=4 -> Spec K=8)
         print("\n=== TEST A: Real C++ B12v4 + PPMd O25 (tau=0.0, 0% bit loss speculative verify) ===", flush=True)
         ac_path = work / "test_tau0.b12"
@@ -122,7 +176,9 @@ def main() -> None:
         )
         dec_naive, st_naive = decode_naive_with_lm(ac_blob, lm, dec_naive_s, ppmd_skip_tau=0.0, fixed_pad_k=8)
         dec_naive_s.close()
-        assert dec_naive == raw and st_naive.sha256 == raw_sha, "C++ Naive Decode BIT-EXACT FAILED!"
+        if dec_naive != raw or st_naive.sha256 != raw_sha:
+            mm = next((i for i in range(len(raw)) if dec_naive[i] != raw[i]), -1)
+            raise AssertionError(f"C++ Naive Decode BIT-EXACT FAILED at byte {mm}/{len(raw)} (raw={raw[mm]} vs dec={dec_naive[mm]})")
 
         spec_results = []
         for sk in (4, 8):
