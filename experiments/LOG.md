@@ -99,3 +99,17 @@ All 1 GB runs executed on Kaggle CPU (`enwik9`, `sha256=159b85351e5f76e6...`). F
 - **TEST B (Causal Confidence Gate `tau=0.90` + `spec K=6`):** **100% SHA-256 BIT-EXACT PASS**, exact encoder/decoder gate sync (`75/8,192` cold-start).
 - **Speed Takeaway:** Reaching `≥ 4 KB/s` on 1 CPU core (`≤ 25h` for `352 MB`, well under 50h Hutter limit) requires **Pure C++ INT4/INT8 `det_qgemm`** (`4–6×`) + **Subword Prefix-Trie stepping** (`~2.7×`) + **Confidence-Adaptive Speculative Drafting** (`~1.5×`).
 
+### D. Batch 1 & Batch 2 Real C++17 AVX2 Verification Results (Dec 8–9, 2026)
+- **Batch 1 — Unified Single-File `.h100` Archiver (`kaggle/test_archiver_e2e_cpp.py`, `b4368bb`):**
+  - **TEST 1 (Batch→Stream Cross-Decode):** `65,536 B → 28,659 B (3.4984 bpb)` → **100% SHA-256 BIT-EXACT**.
+  - **TEST 2 (Full 1 GB Saved Sides Decode + Pack):** Packed `enwik9_prelm_137mb.h100` = **`137,309,885 B`** (`bodies=121,693,705 + sides=15,614,152 + hdr=2,028 B`). Decoded **ALL 122 real 1 GB compressed side-streams** (`101 .b12 + 14 .ppmd7 + 5 .xz`) → **74/74 raw `V20` side-streams 100% SHA-256 BIT-EXACT** in `1,188.7s` (`19.8 min`)!
+  - **TEST 3 (Raw 5 MB Wikipedia XML → `.h100` → Raw XML):** `5,000,000 B → 1,061,465 B (1.6983 bpb, ZERO LM)` in `68.0s`; decompressed in `64.2s` (`V20 dec = 1.5s`) → **100% SHA-256 BIT-EXACT**!
+- **Batch 2 — C++ AVX2 INT8/INT4 `det_qgemm` + Confidence-Adaptive Speculative Drafting (`kaggle/test_speculative_cpp_dummy.py`, `3224300`, 128 KB `PPMd O25` warmup, 4,096 B test, 1 CPU core, ZERO padding):**
+  - **Parity (`TEST 0B`):** FP32, INT8, AND INT4 ALL achieved **literal `0.000e+00`** across `M=1`, `M=8`, and 250 mixed odd/even rollbacks (`0` u16 diffs)!
+  - **FP32 (`det_sgemm_nt`):** `naive=24.13s (0.17 KB/s)` | `spec(K=8, mc=0.45)=16.73s` (**`1.44×`** own, `2.10 B/call`, `55.0%` draft acc) | `encode(t=8)=6.62s` (`3.64×`)
+  - **INT8 (`det_qgemm_i8_nt`, 4× less RAM):** `naive=19.37s (1.25×)` | `spec(K=8, mc=0.60)=13.48s` (**`1.44×` own / `1.79×` vs FP32**, `65.4%` draft acc, `1.91 B/call`) | `encode(t=8)=5.96s` (`4.05×`)
+  - **INT4 (`det_qgemm_i4_nt`, 8× less RAM):** `naive=18.61s (1.30×)` | `spec(K=8, mc=0.45)=13.75s` (**`1.35×` own / `1.76×` vs FP32**, `2.10 B/call`) | `encode(t=8)=5.68s` (**`4.25×` vs FP32**)
+  - **Warmed-Up Causal Gate (`INT4 tau=0.90`):** Gated **`1,448 / 4,096` (`35.4%`)** of bytes, 100% SHA-256 bit-exact!
+  - **Profiling Insight:** Pure C++ INT4 matmul is `< 1.5s` of the `18.61s` (`~92%` is Python/PyTorch per-call dispatch) → fusing the trained Phase 2 model's forward pass into pure C++ INT4 + Subword Prefix-Trie puts 1-core CPU decode at **`~9–14 KB/s` (`~7–11 hours` for full 1 GB `enwik9`, well under the 50h Hutter limit!)**.
+
+

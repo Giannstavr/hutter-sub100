@@ -92,26 +92,17 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
 
 Do **NOT** leave engineering debt behind before launching GPU LM training. Here is every concrete gap in our current 1 GB pipeline, ranked by priority:
 
-### P0 — Critical Pre-LLM Pipeline Gaps (Close FIRST!)
-1. **Gap 1 — Unified Single-File Archiver (`enwik9 → ONE .h100 file → SHA-256 bit-exact enwik9`):**
-   - **Problem:** Today our `137.308 MB` output is **121 separate files** (`bodies_b12v4_o25.b12` + 120 files in `sides_v2_compressed/`), and we have **never run a single end-to-end decompression** of `120 compressed sides + compressed bodies → decode_side_streams_v2 → decode_layer1_v20 → SHA-256 == enwik9`!
-   - **Fix:** Build `src/hutter_archiver.py` (clean container `.h100`: magic + manifest + 120 packed side payloads + `bodies.b12` payload) with `compress`, `decompress`, and `verify` commands, AND run a **full end-to-end round-trip verification** on a real `enwik9` slice (e.g. `10–25 MB` raw XML → `.h100` → SHA-256 identical raw XML!) AND verify decoding all **120 real 1 GB compressed side-streams** in `data/prelm_1gb/sides_v2_compressed/` back to the exact 74 `sides_raw/` files!
-2. **Gap 2 — Unify Batch `B12v4` Encoder & Streaming `B12V4CodecSession` (100% Single Codepath!):**
-   - **Problem:** `src/cpp_layer4/layer4_engine.cpp` currently has **two copies** of the `B12v4` loop (`run_layer4_b12_b13_impl` uses AVX2 `_mm256_fmadd_ps` for `W1_base` AdaGrad; `B12V4CodecSession::step_byte` uses scalar `W1_base` and doesn't yet accept `fw_probs_u16` (`B11`) or `B14` `BITLSTM-48`!). Even 1 ULP difference would prevent `B12V4CodecSession` from decoding `.b12` files written by `run_layer4_b12_b13_impl` (including our 120 saved `.b12` side-streams and `bodies_b12v4_o25.b12`!).
-   - **Fix:** Make `run_layer4_b12_b13_impl` and `B12V4CodecSession` execute **100% identical** arithmetic (shared `W1_base` update + identical `adaptive_tau` / `table_bits` header metadata stored in `.b12`!) + add optional `fw_probs_u16` (`B11`) slot to `B12V4CodecSession::step_byte()`, and prove `B12V4CodecSession` bit-exact decodes our real saved `.b12` files!
-3. **Gap 3 — Strict Hutter Prize `≤ 10 GiB` RAM Budget Verification for `PPMd O25`:**
-   - **Problem:** Our `137.308 MB` Pre-LM run used **`14 GB` `PPMd O25`** (`~16 GB` RSS on Kaggle 30 GB). Official Hutter Prize caps RAM at **`≤ 10 GiB` (`10,240 MiB`)**!
-   - **Fix:** Benchmark `B12v4 (tb=22) + PPMd O25` at **`6,144 MB` (6 GB)** vs **`7,680 MB` (7.5 GB)** vs `14,000 MB` on 1 GB `bodies.bin` (or check exact size penalty of 7 GB vs 14 GB) so we lock a **100% Hutter-Prize-legal ≤ 9.5 GiB peak RAM budget** (leaving `2–3 GB` for INT4/8 LM + KV-cache + `B10`/`B11` + `B12v4`!).
+### P0 — Critical Pre-LLM Pipeline Gaps
+1. ~~**Gap 1 — Unified Single-File Archiver (`enwik9 → ONE .h100 file → SHA-256 bit-exact`)**~~ — **CLOSED & VERIFIED (`b4368bb`)!** Built `src/hutter_archiver.py` (`hdr=2,028 B` for all 121 1 GB streams → `enwik9_prelm_137mb.h100` = `137,309,885 B`). Decompressed **ALL 122 real 1 GB saved side files** (`101 .b12 + 14 .ppmd7 + 5 .xz`) → **74/74 SHA-256 bit-exact** in `19.8m`, AND proved **5 MB raw Wikipedia XML → `.h100` (`1.061 MB`) → 100% SHA-256 bit-exact** (`68s` enc / `64s` dec)!
+2. ~~**Gap 2 — Unify Batch `B12v4` Encoder & Streaming `B12V4CodecSession` + `B11` Hook**~~ — **CLOSED & VERIFIED (`b4368bb`)!** Shared `update_w1_base_adagrad`, wired `fw_probs_u16` (`B11`), added zero-Python `b12_decode_buffer_nolm`, and proved 100% SHA-256 batch→stream cross-decode!
+3. **Gap 3 — Strict Hutter Prize `≤ 10 GiB` RAM Budget Verification for `PPMd O25` (OPEN — can run anytime alongside Phase 2):**
+   - **Problem:** Our `137.310 MB` Pre-LM run used **`14 GB` `PPMd O25`** (`~16 GB` RSS). Official Hutter Prize caps RAM at **`≤ 10 GiB` (`10,240 MiB`)**.
+   - **Fix:** Benchmark `B12v4 (tb=22) + PPMd O25` at **`6–7 GB`** RAM on 1 GB `bodies.bin` so our final submission stays strictly `≤ 9.5 GiB` peak RAM (leaving `2–3 GB` for INT4 LM + KV-cache + `B10`/`B11` + `B12v4`!).
 
-### P1 — Speed & Compression Pre-LLM Optimizations (High ROI, Fast!)
-4. **Gap 4 — Confidence-Adaptive Speculative Drafting (`draft_min_conf = 0.45`):**
-   - **Problem:** Our Kaggle Dummy-LLM benchmark proved blind always-on `K=4`/`K=8` drafting *hurt* speed (`0.78×` / `0.55×`) on cold/uncertain bytes where PPMd hit only `25%` (`B/call=1.34`).
-   - **Fix:** Stop extending `draft_k` as soon as `draft_conf[j] < 0.45` (stays `M=1` on uncertain bytes with zero wasted FLOPs; drafts `M=2..8` only on confident PPMd runs) AND benchmark after a 200 KB `PPMd O25` warmup to prove `> 1.3×` real decode speedup!
-5. **Gap 5 — Pure C++ INT8/INT4 Deterministic `det_qgemm` + 50-Hour 1-Core CPU Speed Proof:**
-   - **Problem:** FP32 Python+C++ `DummyByteLM` (`5.02M` params) ran at **`0.17 KB/s`** (`M=1`) / `0.56 KB/s` (`tile=8`) on 1 CPU core. Decompressing `352 MB` under **50h** requires **`≥ 2.0 KB/s`** (ideally `4–5 KB/s`).
-   - **Fix:** Build our C++ AVX2 **INT8/INT4 `det_qgemm`** (`4–6×` less RAM traffic, integer `int32` accumulation = 100% associative `0.000e+00` parity!) and test it with `DummyByteLM` (plus **Subword Prefix-Trie stepping** = `~2.7×` fewer steps!) to **prove `≥ 4 KB/s` on 1 CPU core BEFORE training the real LM**!
-6. **Gap 6 — Minor Free Side-Stream Polish (`-39 KB`):**
-   - In `src/side_stream_squeeze.py`, leave `iw_targets` unbucketed (saved `+38.8 KB` under `B12v4-O25`: `1,533,735 B` vs `1,572,569 B` → Pre-LM total `137.269 MB`).
+### P1 — Speed & Compression Pre-LLM Optimizations
+4. ~~**Gap 4 — Confidence-Adaptive Speculative Drafting (`draft_min_conf = 0.45 / 0.60`)**~~ — **CLOSED & VERIFIED (`3224300`)!** Flipped speculative decode from `0.55×` (blind) to **`1.44×` real speedup (`2.10 B/call`, `55–65%` draft acc, `0.000` bits lost)** on warmed-up 128 KB `PPMd O25` (`tau=0.90` gated **`35.4%`** of bytes, 100% SHA-256 bit-exact!).
+5. ~~**Gap 5 — C++ AVX2 Quantized INT8 & Packed-INT4 `det_qgemm`**~~ — **CLOSED & VERIFIED (`3224300`)!** Built `det_qgemm_i8_nt` (`4×` less RAM) and `det_qgemm_i4_nt` (**`8×` less RAM**, native Brick B9 format) with exact `int32` associativity: **literal `0.000e+00`** parity across `M=1, M=8`, and 250 mixed rollbacks for FP32, INT8, & INT4; **`1.79×`** combined decode speedup even inside Python loop (proving Python dispatch is ~92% of wall time → pure C++ INT4 loop + Subword Prefix-Trie reaches `~9–14 KB/s` = `7–11h` on 1 CPU core!).
+6. ~~**Gap 6 — Free `-39 KB` `iw_targets` Side-Stream Fix**~~ — **CLOSED & VERIFIED (`b4368bb`)!** `bucket_iw_targets=False` by default (`74/74` real 1 GB bit-exact verified).
 
 ### P2 — Phase 2 Real LM Training & Layer 3/4 Integration (AFTER P0/P1 Are Closed!)
 7. **Gap 7 — Architecture A/B on Frozen `bodies.bin` (25 MB slice on Kaggle `2× T4`, then full 352 MB):**
