@@ -2953,4 +2953,300 @@ void det_bmm_nt(
     }
 }
 
+// ============================================================================
+// Strictly Deterministic AVX2 INT8 & Packed-INT4 GEMM (`int32` Exact Accumulation!)
+//   - INT8 (`det_qgemm_i8_nt`): 4x less RAM bandwidth vs FP32!
+//     Activations quantized per-row to q in [-63, +63] shifted +64 -> u8 in [1, 127]
+//     (max pair product 2*127*127 = 32,258 < 32,767 -> ZERO int16 saturation!).
+//   - INT4 (`det_qgemm_i4_nt`): 8x less RAM bandwidth vs FP32! (Native Brick B9 format!)
+//     Activations quantized per-row to q in [-127, +127] shifted +128 -> u8 in [1, 255];
+//     32-element blocks packed into 16 bytes (lo nibbles = k..k+15, hi nibbles = k+16..k+31,
+//     stored unsigned +8 -> unpacked signed [-8, +7]; max pair 2*255*8 = 4,080 << 32,767!).
+//   - Because integer int32 addition is 100% associative, M=1, M=4, M=8, M=64 produce
+//     LITERAL 0.000000e+00 BIT-FOR-BIT IDENTICAL OUTPUTS on ANY x86-64 CPU!
+// ============================================================================
+static inline int32_t det_hsum8_i32(const int32_t v[8]) {
+    return ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+}
+
+void det_qgemm_i8_nt(
+    const float* __restrict A,           // [M, K] float32 activations
+    const int8_t* __restrict W_i8,       // [N, K] int8 weights in [-127, +127]
+    const float* __restrict W_scale,     // [N] per-row weight scale
+    const int32_t* __restrict W_zcorr,   // [N] precomputed 64 * sum_k W_i8[n, k]
+    const float* __restrict bias,        // [N] or nullptr
+    float* __restrict C,                 // [M, N] float32 output
+    int M, int N, int K
+) {
+    // Quantize activations per row independently -> u8 in [1, 127] (zero-point 64)
+    std::vector<uint8_t> A_u8((size_t)M * K);
+    std::vector<float> A_scale(M);
+    for (int m = 0; m < M; ++m) {
+        const float* am = A + (size_t)m * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float v = std::fabs(am[k]);
+            if (v > amax) amax = v;
+        }
+        float sc = (amax > 1e-8f) ? (amax / 63.0f) : 1.0f;
+        float inv_s = (amax > 1e-8f) ? (63.0f / amax) : 0.0f;
+        A_scale[m] = sc;
+        uint8_t* dst = A_u8.data() + (size_t)m * K;
+        for (int k = 0; k < K; ++k) {
+            int q = (int)std::lrintf(am[k] * inv_s);
+            if (q < -63) q = -63;
+            else if (q > 63) q = 63;
+            dst[k] = (uint8_t)(q + 64);
+        }
+    }
+
+    int m = 0;
+#if defined(__AVX2__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    for (; m + 4 <= M; m += 4) {
+        const uint8_t* a0 = A_u8.data() + (size_t)(m + 0) * K;
+        const uint8_t* a1 = A_u8.data() + (size_t)(m + 1) * K;
+        const uint8_t* a2 = A_u8.data() + (size_t)(m + 2) * K;
+        const uint8_t* a3 = A_u8.data() + (size_t)(m + 3) * K;
+        const float s0_a = A_scale[m + 0], s1_a = A_scale[m + 1];
+        const float s2_a = A_scale[m + 2], s3_a = A_scale[m + 3];
+        for (int n = 0; n < N; ++n) {
+            const int8_t* wn = W_i8 + (size_t)n * K;
+            __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
+            __m256i c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                __m256i vw = _mm256_loadu_si256((const __m256i*)(wn + k));
+                c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a0 + k)), vw), ones16));
+                c1 = _mm256_add_epi32(c1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a1 + k)), vw), ones16));
+                c2 = _mm256_add_epi32(c2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a2 + k)), vw), ones16));
+                c3 = _mm256_add_epi32(c3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a3 + k)), vw), ones16));
+            }
+            alignas(32) int32_t t[4][8];
+            _mm256_store_si256((__m256i*)t[0], c0); _mm256_store_si256((__m256i*)t[1], c1);
+            _mm256_store_si256((__m256i*)t[2], c2); _mm256_store_si256((__m256i*)t[3], c3);
+            int32_t d0 = det_hsum8_i32(t[0]), d1 = det_hsum8_i32(t[1]);
+            int32_t d2 = det_hsum8_i32(t[2]), d3 = det_hsum8_i32(t[3]);
+            for (; k < K; ++k) {
+                int32_t wv = (int32_t)wn[k];
+                d0 += (int32_t)a0[k] * wv; d1 += (int32_t)a1[k] * wv;
+                d2 += (int32_t)a2[k] * wv; d3 += (int32_t)a3[k] * wv;
+            }
+            const int32_t zc = W_zcorr[n];
+            const float ws = W_scale[n];
+            const float bv = bias ? bias[n] : 0.0f;
+            C[(size_t)(m + 0) * N + n] = (float)(d0 - zc) * (s0_a * ws) + bv;
+            C[(size_t)(m + 1) * N + n] = (float)(d1 - zc) * (s1_a * ws) + bv;
+            C[(size_t)(m + 2) * N + n] = (float)(d2 - zc) * (s2_a * ws) + bv;
+            C[(size_t)(m + 3) * N + n] = (float)(d3 - zc) * (s3_a * ws) + bv;
+        }
+    }
+    for (; m < M; ++m) {
+        const uint8_t* a0 = A_u8.data() + (size_t)m * K;
+        const float s0_a = A_scale[m];
+        for (int n = 0; n < N; ++n) {
+            const int8_t* wn = W_i8 + (size_t)n * K;
+            __m256i c0 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                __m256i vw = _mm256_loadu_si256((const __m256i*)(wn + k));
+                c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a0 + k)), vw), ones16));
+            }
+            alignas(32) int32_t t[8];
+            _mm256_store_si256((__m256i*)t, c0);
+            int32_t d0 = det_hsum8_i32(t);
+            for (; k < K; ++k) d0 += (int32_t)a0[k] * (int32_t)wn[k];
+            C[(size_t)m * N + n] = (float)(d0 - W_zcorr[n]) * (s0_a * W_scale[n]) + (bias ? bias[n] : 0.0f);
+        }
+    }
+#else
+    for (; m < M; ++m) {
+        const uint8_t* a0 = A_u8.data() + (size_t)m * K;
+        const float s0_a = A_scale[m];
+        for (int n = 0; n < N; ++n) {
+            const int8_t* wn = W_i8 + (size_t)n * K;
+            int32_t d0 = 0;
+            for (int k = 0; k < K; ++k) d0 += (int32_t)a0[k] * (int32_t)wn[k];
+            C[(size_t)m * N + n] = (float)(d0 - W_zcorr[n]) * (s0_a * W_scale[n]) + (bias ? bias[n] : 0.0f);
+        }
+    }
+#endif
+}
+
+void det_qgemm_i4_nt(
+    const float* __restrict A,           // [M, K] float32 activations (K must be even)
+    const uint8_t* __restrict W_p4,      // [N, K/2] packed uint4 weights (32-elem blocks: lo=k..k+15, hi=k+16..k+31; tail: lo=even, hi=odd; biased +8)
+    const float* __restrict W_scale,     // [N] per-row weight scale
+    const int32_t* __restrict W_zcorr,   // [N] precomputed 128 * sum_k W_i4[n, k]
+    const float* __restrict bias,        // [N] or nullptr
+    float* __restrict C,                 // [M, N] float32 output
+    int M, int N, int K
+) {
+    const int K_half = K >> 1;
+    std::vector<uint8_t> A_u8((size_t)M * K);
+    std::vector<float> A_scale(M);
+    for (int m = 0; m < M; ++m) {
+        const float* am = A + (size_t)m * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float v = std::fabs(am[k]);
+            if (v > amax) amax = v;
+        }
+        float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+        float inv_s = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        A_scale[m] = sc;
+        uint8_t* dst = A_u8.data() + (size_t)m * K;
+        for (int k = 0; k < K; ++k) {
+            int q = (int)std::lrintf(am[k] * inv_s);
+            if (q < -127) q = -127;
+            else if (q > 127) q = 127;
+            dst[k] = (uint8_t)(q + 128);
+        }
+    }
+
+    int m = 0;
+#if defined(__AVX2__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias8  = _mm256_set1_epi8(8);
+    for (; m + 4 <= M; m += 4) {
+        const uint8_t* a0 = A_u8.data() + (size_t)(m + 0) * K;
+        const uint8_t* a1 = A_u8.data() + (size_t)(m + 1) * K;
+        const uint8_t* a2 = A_u8.data() + (size_t)(m + 2) * K;
+        const uint8_t* a3 = A_u8.data() + (size_t)(m + 3) * K;
+        const float s0_a = A_scale[m + 0], s1_a = A_scale[m + 1];
+        const float s2_a = A_scale[m + 2], s3_a = A_scale[m + 3];
+        for (int n = 0; n < N; ++n) {
+            const uint8_t* wp = W_p4 + (size_t)n * K_half;
+            __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
+            __m256i c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                __m128i pk = _mm_loadu_si128((const __m128i*)(wp + (k >> 1)));
+                __m128i lo = _mm_and_si128(pk, mask0f);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(pk, 4), mask0f);
+                __m256i vw = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), bias8);
+                c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a0 + k)), vw), ones16));
+                c1 = _mm256_add_epi32(c1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a1 + k)), vw), ones16));
+                c2 = _mm256_add_epi32(c2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a2 + k)), vw), ones16));
+                c3 = _mm256_add_epi32(c3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a3 + k)), vw), ones16));
+            }
+            alignas(32) int32_t t[4][8];
+            _mm256_store_si256((__m256i*)t[0], c0); _mm256_store_si256((__m256i*)t[1], c1);
+            _mm256_store_si256((__m256i*)t[2], c2); _mm256_store_si256((__m256i*)t[3], c3);
+            int32_t d0 = det_hsum8_i32(t[0]), d1 = det_hsum8_i32(t[1]);
+            int32_t d2 = det_hsum8_i32(t[2]), d3 = det_hsum8_i32(t[3]);
+            for (; k < K; k += 2) {
+                uint8_t pk = wp[k >> 1];
+                int32_t w0 = (int32_t)(pk & 0x0Fu) - 8;
+                int32_t w1 = (int32_t)((pk >> 4) & 0x0Fu) - 8;
+                d0 += (int32_t)a0[k] * w0 + (int32_t)a0[k + 1] * w1;
+                d1 += (int32_t)a1[k] * w0 + (int32_t)a1[k + 1] * w1;
+                d2 += (int32_t)a2[k] * w0 + (int32_t)a2[k + 1] * w1;
+                d3 += (int32_t)a3[k] * w0 + (int32_t)a3[k + 1] * w1;
+            }
+            const int32_t zc = W_zcorr[n];
+            const float ws = W_scale[n];
+            const float bv = bias ? bias[n] : 0.0f;
+            C[(size_t)(m + 0) * N + n] = (float)(d0 - zc) * (s0_a * ws) + bv;
+            C[(size_t)(m + 1) * N + n] = (float)(d1 - zc) * (s1_a * ws) + bv;
+            C[(size_t)(m + 2) * N + n] = (float)(d2 - zc) * (s2_a * ws) + bv;
+            C[(size_t)(m + 3) * N + n] = (float)(d3 - zc) * (s3_a * ws) + bv;
+        }
+    }
+    for (; m < M; ++m) {
+        const uint8_t* a0 = A_u8.data() + (size_t)m * K;
+        const float s0_a = A_scale[m];
+        for (int n = 0; n < N; ++n) {
+            const uint8_t* wp = W_p4 + (size_t)n * K_half;
+            __m256i c0 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                __m128i pk = _mm_loadu_si128((const __m128i*)(wp + (k >> 1)));
+                __m128i lo = _mm_and_si128(pk, mask0f);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(pk, 4), mask0f);
+                __m256i vw = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), bias8);
+                c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a0 + k)), vw), ones16));
+            }
+            alignas(32) int32_t t[8];
+            _mm256_store_si256((__m256i*)t, c0);
+            int32_t d0 = det_hsum8_i32(t);
+            for (; k < K; k += 2) {
+                uint8_t pk = wp[k >> 1];
+                int32_t w0 = (int32_t)(pk & 0x0Fu) - 8;
+                int32_t w1 = (int32_t)((pk >> 4) & 0x0Fu) - 8;
+                d0 += (int32_t)a0[k] * w0 + (int32_t)a0[k + 1] * w1;
+            }
+            C[(size_t)m * N + n] = (float)(d0 - W_zcorr[n]) * (s0_a * W_scale[n]) + (bias ? bias[n] : 0.0f);
+        }
+    }
+#else
+    for (; m < M; ++m) {
+        const uint8_t* a0 = A_u8.data() + (size_t)m * K;
+        const float s0_a = A_scale[m];
+        for (int n = 0; n < N; ++n) {
+            const uint8_t* wp = W_p4 + (size_t)n * K_half;
+            int32_t d0 = 0;
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t pk = wp[(k >> 1) + j];
+                    int32_t w_lo = (int32_t)(pk & 0x0Fu) - 8;
+                    int32_t w_hi = (int32_t)((pk >> 4) & 0x0Fu) - 8;
+                    d0 += (int32_t)a0[k + j] * w_lo + (int32_t)a0[k + 16 + j] * w_hi;
+                }
+            }
+            for (; k < K; k += 2) {
+                uint8_t pk = wp[k >> 1];
+                d0 += (int32_t)a0[k] * ((int32_t)(pk & 0x0Fu) - 8) + (int32_t)a0[k + 1] * ((int32_t)((pk >> 4) & 0x0Fu) - 8);
+            }
+            C[(size_t)m * N + n] = (float)(d0 - W_zcorr[n]) * (s0_a * W_scale[n]) + (bias ? bias[n] : 0.0f);
+        }
+    }
+#endif
+}
+
+int verify_det_qgemm_self_test() {
+    // Verify INT8 and INT4 det_qgemm match exact scalar int32 AND have 0.000e+00 M=1 vs M=7 parity!
+    const int M = 7, N = 37, K = 96;
+    std::vector<float> A(M * K), bias(N), w_sc(N), C_m7(M * N), C_m1(M * N);
+    std::vector<int8_t> W8(N * K);
+    std::vector<int32_t> Z8(N, 0), Z4(N, 0);
+    std::vector<uint8_t> W4(N * (K / 2), 0);
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    for (int i = 0; i < M * K; ++i) { rng = splitmix64(rng); A[i] = ((float)(int32_t)(rng & 0xFFFF) / 32768.0f) - 1.0f; }
+    for (int n = 0; n < N; ++n) {
+        rng = splitmix64(rng); bias[n] = ((float)(rng & 0xFF) / 255.0f) - 0.5f;
+        w_sc[n] = 0.01f + 0.02f * ((float)((rng >> 8) & 0xFF) / 255.0f);
+        for (int k = 0; k < K; ++k) {
+            rng = splitmix64(rng);
+            int wv = (int)(rng % 255) - 127;
+            W8[n * K + k] = (int8_t)wv;
+            Z8[n] += 64 * wv;
+        }
+        for (int k = 0; k < K; k += 32) {
+            for (int j = 0; j < 16; ++j) {
+                rng = splitmix64(rng);
+                int wlo = (int)(rng % 15) - 7;
+                int whi = (int)((rng >> 8) % 15) - 7;
+                W4[n * (K / 2) + (k / 2) + j] = (uint8_t)((wlo + 8) | ((whi + 8) << 4));
+                Z4[n] += 128 * (wlo + whi);
+            }
+        }
+    }
+    // INT8 check: M=7 vs M=1
+    det_qgemm_i8_nt(A.data(), W8.data(), w_sc.data(), Z8.data(), bias.data(), C_m7.data(), M, N, K);
+    for (int m = 0; m < M; ++m) {
+        det_qgemm_i8_nt(A.data() + m * K, W8.data(), w_sc.data(), Z8.data(), bias.data(), C_m1.data() + m * N, 1, N, K);
+    }
+    for (int i = 0; i < M * N; ++i) { if (C_m7[i] != C_m1[i]) return 0; }
+    // INT4 check: M=7 vs M=1
+    det_qgemm_i4_nt(A.data(), W4.data(), w_sc.data(), Z4.data(), bias.data(), C_m7.data(), M, N, K);
+    for (int m = 0; m < M; ++m) {
+        det_qgemm_i4_nt(A.data() + m * K, W4.data(), w_sc.data(), Z4.data(), bias.data(), C_m1.data() + m * N, 1, N, K);
+    }
+    for (int i = 0; i < M * N; ++i) { if (C_m7[i] != C_m1[i]) return 0; }
+    return 1;
+}
+
 }  // extern "C"

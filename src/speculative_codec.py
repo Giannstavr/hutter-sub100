@@ -124,19 +124,155 @@ class DummyByteLM(nn.Module):
         self.n_tokens_evaluated = 0
         self._det_lib: Optional[ctypes.CDLL] = None
         self._f32_p = ctypes.POINTER(ctypes.c_float)
+        self._i8_p = ctypes.POINTER(ctypes.c_int8)
+        self._u8_p = ctypes.POINTER(ctypes.c_uint8)
+        self._i32_p = ctypes.POINTER(ctypes.c_int32)
+        self.quant_mode: str = "fp32"
+        self._q8_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._q4_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def attach_cpp_det_lib(self, so_path: Path) -> None:
-        """Bind strictly row-invariant C++17 AVX2 `det_sgemm_nt` & `det_bmm_nt` for 0.000e+00 parity across ANY M!"""
+        """Bind strictly row-invariant C++17 AVX2 `det_sgemm_nt`, `det_bmm_nt`, `det_qgemm_i8_nt`, & `det_qgemm_i4_nt`!"""
         lib = ctypes.CDLL(str(so_path))
         f32_p = ctypes.POINTER(ctypes.c_float)
+        i8_p = ctypes.POINTER(ctypes.c_int8)
+        u8_p = ctypes.POINTER(ctypes.c_uint8)
+        i32_p = ctypes.POINTER(ctypes.c_int32)
+
         lib.det_sgemm_nt.argtypes = [f32_p, f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.det_sgemm_nt.restype = None
         lib.det_bmm_nt.argtypes = [f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.det_bmm_nt.restype = None
+        lib.det_qgemm_i8_nt.argtypes = [f32_p, i8_p, f32_p, i32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.det_qgemm_i8_nt.restype = None
+        lib.det_qgemm_i4_nt.argtypes = [f32_p, u8_p, f32_p, i32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.det_qgemm_i4_nt.restype = None
+        if hasattr(lib, "verify_det_qgemm_self_test"):
+            lib.verify_det_qgemm_self_test.argtypes = []
+            lib.verify_det_qgemm_self_test.restype = ctypes.c_int
+            assert lib.verify_det_qgemm_self_test() == 1, "C++ det_qgemm_i8/i4 self-test FAILED!"
         self._det_lib = lib
 
+    @staticmethod
+    def _pack_w_i8(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        amax = np.max(np.abs(w_f32), axis=1)
+        scale = np.where(amax > 1e-8, amax / 127.0, 1.0).astype(np.float32)
+        inv_s = np.where(amax > 1e-8, 127.0 / amax, 0.0).astype(np.float32)
+        w_i8 = np.clip(np.rint(w_f32 * inv_s[:, None]), -127, 127).astype(np.int8)
+        w_zcorr = (64 * w_i8.astype(np.int32).sum(axis=1)).astype(np.int32)
+        return np.ascontiguousarray(w_i8), np.ascontiguousarray(scale), np.ascontiguousarray(w_zcorr)
+
+    @staticmethod
+    def _pack_w_i4(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        N, K = w_f32.shape
+        assert K % 2 == 0, f"INT4 packing requires even K, got {K}"
+        amax = np.max(np.abs(w_f32), axis=1)
+        scale = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
+        inv_s = np.where(amax > 1e-8, 7.0 / amax, 0.0).astype(np.float32)
+        w_i4 = np.clip(np.rint(w_f32 * inv_s[:, None]), -7, 7).astype(np.int8)
+        w_zcorr = (128 * w_i4.astype(np.int32).sum(axis=1)).astype(np.int32)
+        w_u4 = (w_i4.astype(np.int32) + 8).astype(np.uint8)
+        # Pack in exact 32-element AVX2 layout: lo nibbles = k..k+15, hi nibbles = k+16..k+31; tail: lo=even, hi=odd
+        w_p4 = np.empty((N, K // 2), dtype=np.uint8)
+        k32 = (K // 32) * 32
+        if k32 > 0:
+            blk = w_u4[:, :k32].reshape(N, k32 // 32, 2, 16)
+            w_p4[:, : k32 // 2] = (blk[:, :, 0, :] | (blk[:, :, 1, :] << 4)).reshape(N, k32 // 2)
+        if k32 < K:
+            tail = w_u4[:, k32:]
+            w_p4[:, k32 // 2 :] = tail[:, 0::2] | (tail[:, 1::2] << 4)
+        return np.ascontiguousarray(w_p4), np.ascontiguousarray(scale), np.ascontiguousarray(w_zcorr)
+
+    def set_quant_mode(self, mode: str) -> None:
+        """Switch all Linear projections between `'fp32'`, `'int8'` (4x less RAM), and `'int4'` (8x less RAM)."""
+        assert mode in ("fp32", "int8", "int4"), f"Invalid quant mode: {mode}"
+        self.quant_mode = mode
+        if mode == "int8" and not self._q8_cache:
+            for m in self.modules():
+                if isinstance(m, nn.Linear):
+                    self._q8_cache[id(m)] = self._pack_w_i8(m.weight.detach().cpu().numpy().astype(np.float32))
+        elif mode == "int4" and not self._q4_cache:
+            for m in self.modules():
+                if isinstance(m, nn.Linear):
+                    self._q4_cache[id(m)] = self._pack_w_i4(m.weight.detach().cpu().numpy().astype(np.float32))
+
     def _linear(self, x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
-        if self._det_lib is None or x.device.type != "cpu":
+        if x.device.type != "cpu":
+            return layer(x)
+        if self.quant_mode == "int8":
+            w_i8, w_sc, w_zc = self._q8_cache[id(layer)]
+            xc = x.contiguous()
+            M, K = xc.shape
+            N = w_i8.shape[0]
+            if self._det_lib is not None:
+                out = torch.empty((M, N), dtype=torch.float32)
+                b_ptr = layer.bias.contiguous().data_ptr() if layer.bias is not None else 0
+                self._det_lib.det_qgemm_i8_nt(
+                    ctypes.cast(xc.data_ptr(), self._f32_p),
+                    w_i8.ctypes.data_as(self._i8_p),
+                    w_sc.ctypes.data_as(self._f32_p),
+                    w_zc.ctypes.data_as(self._i32_p),
+                    ctypes.cast(b_ptr, self._f32_p) if b_ptr else None,
+                    ctypes.cast(out.data_ptr(), self._f32_p),
+                    ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K),
+                )
+                return out
+            # Pure-NumPy exact int32 fallback (for local Windows testing without g++)
+            a_np = xc.numpy()
+            amax = np.max(np.abs(a_np), axis=1)
+            safe_amax = np.where(amax > 1e-8, amax, 1.0)
+            a_sc = np.where(amax > 1e-8, amax / 63.0, 1.0).astype(np.float32)
+            inv_s = np.where(amax > 1e-8, 63.0 / safe_amax, 0.0).astype(np.float32)
+            a_q = np.clip(np.rint(a_np * inv_s[:, None]), -63, 63).astype(np.int32)
+            dot = a_q @ w_i8.astype(np.int32).T
+            out_np = dot.astype(np.float32) * (a_sc[:, None] * w_sc[None, :])
+            if layer.bias is not None:
+                out_np = out_np + layer.bias.detach().numpy()[None, :]
+            return torch.from_numpy(out_np.astype(np.float32))
+
+        if self.quant_mode == "int4":
+            w_p4, w_sc, w_zc = self._q4_cache[id(layer)]
+            xc = x.contiguous()
+            M, K = xc.shape
+            N = w_p4.shape[0]
+            if self._det_lib is not None:
+                out = torch.empty((M, N), dtype=torch.float32)
+                b_ptr = layer.bias.contiguous().data_ptr() if layer.bias is not None else 0
+                self._det_lib.det_qgemm_i4_nt(
+                    ctypes.cast(xc.data_ptr(), self._f32_p),
+                    w_p4.ctypes.data_as(self._u8_p),
+                    w_sc.ctypes.data_as(self._f32_p),
+                    w_zc.ctypes.data_as(self._i32_p),
+                    ctypes.cast(b_ptr, self._f32_p) if b_ptr else None,
+                    ctypes.cast(out.data_ptr(), self._f32_p),
+                    ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K),
+                )
+                return out
+            # Pure-NumPy exact int32 fallback unpacking our 32-elem AVX2 layout
+            a_np = xc.numpy()
+            amax = np.max(np.abs(a_np), axis=1)
+            safe_amax = np.where(amax > 1e-8, amax, 1.0)
+            a_sc = np.where(amax > 1e-8, amax / 127.0, 1.0).astype(np.float32)
+            inv_s = np.where(amax > 1e-8, 127.0 / safe_amax, 0.0).astype(np.float32)
+            a_q = np.clip(np.rint(a_np * inv_s[:, None]), -127, 127).astype(np.int32)
+            w_i4 = np.empty((N, K), dtype=np.int32)
+            k32 = (K // 32) * 32
+            if k32 > 0:
+                pk = w_p4[:, : k32 // 2].reshape(N, k32 // 32, 16)
+                lo = (pk & 0x0F).astype(np.int32) - 8
+                hi = ((pk >> 4) & 0x0F).astype(np.int32) - 8
+                w_i4[:, :k32] = np.concatenate([lo, hi], axis=2).reshape(N, k32)
+            if k32 < K:
+                pk = w_p4[:, k32 // 2 :]
+                w_i4[:, k32::2] = (pk & 0x0F).astype(np.int32) - 8
+                w_i4[:, k32 + 1 :: 2] = ((pk >> 4) & 0x0F).astype(np.int32) - 8
+            dot = a_q @ w_i4.T
+            out_np = dot.astype(np.float32) * (a_sc[:, None] * w_sc[None, :])
+            if layer.bias is not None:
+                out_np = out_np + layer.bias.detach().numpy()[None, :]
+            return torch.from_numpy(out_np.astype(np.float32))
+
+        if self._det_lib is None:
             return layer(x)
         xc = x.contiguous()
         wc = layer.weight.contiguous()
@@ -821,36 +957,47 @@ def encode_with_lm(
     tile_k: int = 8,
     ppmd_skip_tau: float = 0.0,
     fixed_pad_k: int = 0,
+    warmup_prefix_len: int = 0,
 ) -> tuple[bytes, CodecRunStats]:
-    """Encode `data` using batched LM evaluation + optional causal PPMd confidence gate."""
+    """Encode `data` using batched LM evaluation + optional causal PPMd confidence gate.
+
+    If `warmup_prefix_len > 0`, the first `warmup_prefix_len` bytes are encoded with
+    B12v4+PPMd alone (warming up PPMd O25 realistically in ~2s), and the timer & LM
+    metrics measure the subsequent `len(data) - warmup_prefix_len` LM-coded bytes!
+    """
     n = len(data)
+    w_len = min(max(0, warmup_prefix_len), n)
+    for wi in range(w_len):
+        session.encode_byte(data[wi], None)
+
     lm.reset_counters()
     state = lm.init_state()
     t0 = time.perf_counter()
 
-    # Input sequence to LM is [BOS=256, data[0], data[1], ..., data[n-2]]
-    inp_all = [256] + list(data[:-1]) if n > 0 else []
+    # Input sequence to LM covers slice [w_len : n]: [BOS=256, data[w_len], ..., data[n-2]]
+    active_n = n - w_len
+    inp_all = [256] + list(data[w_len : n - 1]) if active_n > 0 else []
     gated_cnt = 0
 
     pos = 0
-    while pos < n:
-        end = min(pos + tile_k, n)
+    while pos < active_n:
+        end = min(pos + tile_k, active_n)
         probs = lm.forward_tokens(inp_all[pos:end], state, record_snapshots=False, fixed_pad_k=fixed_pad_k)
         probs_u16 = probs_f32_to_u16(probs)
         for j in range(end - pos):
             _, pmax = session.peek_ppmd()
             if ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
                 gated_cnt += 1
-                session.encode_byte(data[pos + j], None)
+                session.encode_byte(data[w_len + pos + j], None)
             else:
-                session.encode_byte(data[pos + j], probs_u16[j])
+                session.encode_byte(data[w_len + pos + j], probs_u16[j])
         pos = end
 
     ac_blob = session.finish_enc()
     dt = time.perf_counter() - t0
     stats = CodecRunStats(
-        mode=f"encode(tile={tile_k},tau={ppmd_skip_tau})",
-        n_bytes=n,
+        mode=f"encode({lm.quant_mode},t={tile_k},tau={ppmd_skip_tau})",
+        n_bytes=active_n,
         ac_bytes=len(ac_blob),
         elapsed_sec=dt,
         lm_forward_calls=lm.n_forward_calls,
@@ -867,17 +1014,22 @@ def decode_naive_with_lm(
     session: PyMirrorCodecSession | CppB12V4Session,
     ppmd_skip_tau: float = 0.0,
     fixed_pad_k: int = 0,
+    warmup_prefix_len: int = 0,
 ) -> tuple[bytes, CodecRunStats]:
     """1-byte-at-a-time reference decoder (ground truth for speculative verification)."""
     n = session.raw_n
+    w_len = min(max(0, warmup_prefix_len), n)
+    out = bytearray(n)
+    for wi in range(w_len):
+        out[wi] = session.decode_byte(None)
+
     lm.reset_counters()
     state = lm.init_state()
-    out = bytearray(n)
     gated_cnt = 0
     t0 = time.perf_counter()
 
     prev_tok = 256  # BOS
-    for i in range(n):
+    for i in range(w_len, n):
         probs = lm.forward_tokens([prev_tok], state, record_snapshots=False, fixed_pad_k=fixed_pad_k)
         row_u16 = probs_f32_to_u16(probs)[0]
         _, pmax = session.peek_ppmd()
@@ -892,8 +1044,8 @@ def decode_naive_with_lm(
     dt = time.perf_counter() - t0
     dec_bytes = bytes(out)
     stats = CodecRunStats(
-        mode=f"decode_naive(tau={ppmd_skip_tau})",
-        n_bytes=n,
+        mode=f"naive({lm.quant_mode},tau={ppmd_skip_tau})",
+        n_bytes=n - w_len,
         ac_bytes=len(ac_blob),
         elapsed_sec=dt,
         lm_forward_calls=lm.n_forward_calls,
@@ -911,34 +1063,43 @@ def decode_speculative_with_lm(
     spec_k: int = 4,
     ppmd_skip_tau: float = 0.0,
     fixed_pad_k: int = 0,
+    draft_min_conf: float = 0.0,
+    warmup_prefix_len: int = 0,
 ) -> tuple[bytes, CodecRunStats]:
-    """PPMd-Draft Speculative Decoder with O(1) exact KV-cache + recurrent-state rollback!
+    """PPMd-Draft Speculative Decoder with Confidence-Adaptive Draft Length + O(1) exact rollback!
 
-    At each outer step, feeds `[last_true_byte, d_1, ..., d_{K-1}]` (total `<= spec_k`
-    tokens) in ONE single batched LM forward pass, verifies drafted bytes greedily
-    against the real arithmetic bitstream, and rolls back on the first PPMd miss!
+    When `draft_min_conf > 0` (e.g. `0.45`), stops extending the speculative draft as
+    soon as `draft_confs[j] < draft_min_conf`: uncertain bytes run cleanly at `M=1`
+    with ZERO wasted FLOPs and ZERO KV snapshot clones, while confident PPMd runs
+    batch `M=2..spec_k` tokens in ONE single RAM-bandwidth pass!
 
     Guarantees 100% bit-exact equivalence to `decode_naive_with_lm` (0.0000 bits lost!).
     """
     assert spec_k >= 2
     n = session.raw_n
+    w_len = min(max(0, warmup_prefix_len), n)
+    out = bytearray(n)
+    for wi in range(w_len):
+        out[wi] = session.decode_byte(None)
+
+    active_n = n - w_len
     lm.reset_counters()
     state = lm.init_state()
-    out = bytearray(n)
     gated_cnt = 0
     drafts_proposed = 0
     drafts_accepted = 0
     t0 = time.perf_counter()
 
-    if n == 0:
-        return b"", CodecRunStats(
-            mode=f"decode_spec(K={spec_k},tau={ppmd_skip_tau})",
+    if active_n == 0:
+        dec_bytes = bytes(out)
+        return dec_bytes, CodecRunStats(
+            mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf})",
             n_bytes=0, ac_bytes=len(ac_blob), elapsed_sec=0.0,
             lm_forward_calls=0, lm_tokens_evaluated=0, lm_gated_bytes=0,
-            sha256=hashlib.sha256(b"").hexdigest(),
+            sha256=hashlib.sha256(dec_bytes).hexdigest(),
         )
 
-    # Step 0: Feed BOS -> decode byte 0
+    # Step 0 of active region: Feed BOS -> decode byte w_len
     p0 = probs_f32_to_u16(lm.forward_tokens([256], state, record_snapshots=False, fixed_pad_k=fixed_pad_k))[0]
     _, pmax0 = session.peek_ppmd()
     if ppmd_skip_tau > 0.0 and pmax0 >= ppmd_skip_tau:
@@ -946,27 +1107,35 @@ def decode_speculative_with_lm(
         b0 = session.decode_byte(None)
     else:
         b0 = session.decode_byte(p0)
-    out[0] = b0
+    out[w_len] = b0
     last_true_byte = b0
-    pos = 1
+    pos = w_len + 1
 
     while pos < n:
         rem = n - pos
         want_draft = min(spec_k - 1, rem - 1)
+        draft_bytes: list[int] = []
         if want_draft > 0:
-            draft_bytes, _ = session.draft_k(want_draft)
-        else:
-            draft_bytes = []
+            raw_db, raw_dc = session.draft_k(want_draft)
+            if draft_min_conf > 0.0:
+                for db, dc in zip(raw_db, raw_dc):
+                    if dc >= draft_min_conf:
+                        draft_bytes.append(db)
+                    else:
+                        break
+            else:
+                draft_bytes = raw_db
 
         # Batch = [last_true_byte (100% verified!), draft_bytes[0], ..., draft_bytes[m-1]]
         batch_tokens = [last_true_byte] + draft_bytes
         m_batch = len(batch_tokens)
         drafts_proposed += len(draft_bytes)
 
-        probs = lm.forward_tokens(batch_tokens, state, record_snapshots=True, fixed_pad_k=fixed_pad_k)
+        # Skip KV/recurrent snapshot cloning completely when m_batch == 1!
+        need_snap = (m_batch > 1)
+        probs = lm.forward_tokens(batch_tokens, state, record_snapshots=need_snap, fixed_pad_k=fixed_pad_k)
         probs_u16 = probs_f32_to_u16(probs)
 
-        # Greedily decode & verify each slot j in 0..m_batch-1
         keep_count = m_batch
         for j in range(m_batch):
             cur_pos = pos + j
@@ -983,28 +1152,26 @@ def decode_speculative_with_lm(
             last_true_byte = true_b
 
             if j < m_batch - 1:
-                # Check if true_b matched the drafted token batch_tokens[j + 1]
                 if true_b == batch_tokens[j + 1]:
                     drafts_accepted += 1
                 else:
-                    # First PPMd miss! Keep tokens [0..j] (all verified true), discard rest!
                     keep_count = j + 1
                     pos = cur_pos + 1
                     break
             else:
-                # All drafted tokens matched!
                 pos = cur_pos + 1
 
-        if keep_count < m_batch:
-            lm.rollback_state(state, keep_count)
-        else:
-            state._snap_rec_history = []
+        if need_snap:
+            if keep_count < m_batch:
+                lm.rollback_state(state, keep_count)
+            else:
+                state._snap_rec_history = []
 
     dt = time.perf_counter() - t0
     dec_bytes = bytes(out)
     stats = CodecRunStats(
-        mode=f"decode_spec(K={spec_k},tau={ppmd_skip_tau})",
-        n_bytes=n,
+        mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf})",
+        n_bytes=active_n,
         ac_bytes=len(ac_blob),
         elapsed_sec=dt,
         lm_forward_calls=lm.n_forward_calls,
