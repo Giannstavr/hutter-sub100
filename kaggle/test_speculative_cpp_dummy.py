@@ -100,10 +100,11 @@ def main() -> None:
             max_batch_slack=32,
             seed=2026,
         )
+        lm.attach_cpp_det_lib(so)
         n_params = sum(p.numel() for p in lm.parameters())
         print(
-            f"[DummyLM] Untrained Hybrid Attn+Recurrent: d={args.d_model}, L={args.n_layers}, H={args.n_heads}, "
-            f"ctx={args.max_ctx} ({n_params/1e6:.2f}M params, 1 CPU thread)",
+            f"[DummyLM] Untrained Hybrid Attn+Recurrent (C++ AVX2 det_sgemm): d={args.d_model}, L={args.n_layers}, H={args.n_heads}, "
+            f"ctx={args.max_ctx} ({n_params/1e6:.2f}M params, 1 CPU thread, ZERO padding!)",
             flush=True,
         )
 
@@ -139,26 +140,38 @@ def main() -> None:
             flush=True,
         )
 
-        # 2B) TEST 0B: DummyByteLM Float32 Parity on THIS CPU (tile=8 vs k=1 vs rollback)!
-        print("\n=== TEST 0B: DummyByteLM Float32 Parity on THIS CPU (fixed_pad=8) ===", flush=True)
+        # 2B) TEST 0B: DummyByteLM Float32 Parity on THIS CPU (ZERO PADDING: M=1 vs M=8 vs mixed rollback)!
+        print("\n=== TEST 0B: DummyByteLM Float32 Parity (C++ det_sgemm, ZERO padding!) ===", flush=True)
         inp512 = [256] + list(raw[:511])
         s1 = lm.init_state()
-        p1 = np.vstack([lm.forward_tokens([t], s1, fixed_pad_k=8) for t in inp512])
+        p1 = np.vstack([lm.forward_tokens([t], s1, fixed_pad_k=0) for t in inp512])
         s8 = lm.init_state()
-        p8 = np.vstack([lm.forward_tokens(inp512[i : i + 8], s8, fixed_pad_k=8) for i in range(0, len(inp512), 8)])
+        p8 = np.vstack([lm.forward_tokens(inp512[i : i + 8], s8, fixed_pad_k=0) for i in range(0, len(inp512), 8)])
+        # Mixed odd/even speculative rollback check (keep=1, 3, 2)
+        srb = lm.init_state()
+        prb_list = []
+        ii = 0
+        si = 0
+        while ii < len(inp512):
+            kp = (1, 3, 2)[si % 3]
+            si += 1
+            if ii + 4 <= len(inp512):
+                bt = [inp512[ii + j] if j < kp else ((inp512[ii + j] + 77 + 13 * j) & 0xFF) for j in range(4)]
+                pb = lm.forward_tokens(bt, srb, record_snapshots=True, fixed_pad_k=0)
+                prb_list.append(pb[:kp])
+                lm.rollback_state(srb, keep_count=kp)
+                ii += kp
+            else:
+                prb_list.append(lm.forward_tokens([inp512[ii]], srb, fixed_pad_k=0))
+                ii += 1
+        prb = np.vstack(prb_list)
         u16_diff = int(np.sum(probs_f32_to_u16(p1) != probs_f32_to_u16(p8)))
         f32_diff = float(np.max(np.abs(p1 - p8)))
-        print(f"  max |p(k=1) - p(k=8)| = {f32_diff:.3e} | u16 diffs = {u16_diff}", flush=True)
-        if u16_diff > 0:
-            # Pinpoint which exact op on this CPU/BLAS caused non-zero diff!
-            lm_test = lm
-            x8 = lm_test.emb(torch.tensor(inp512[:8], dtype=torch.long))
-            x1 = lm_test.emb(torch.tensor([inp512[3]] + [0] * 7, dtype=torch.long))
-            h8 = lm_test.ln1[0](x8); h1 = lm_test.ln1[0](x1)
-            print(f"  [Diag] ln1 diff={(h8[3]-h1[0]).abs().max().item():.3e} | "
-                  f"qkv diff={(lm_test.qkv[0](h8)[3]-lm_test.qkv[0](h1)[0]).abs().max().item():.3e} | "
-                  f"gate diff={(lm_test.rec_gate[0](h8)[3]-lm_test.rec_gate[0](h1)[0]).abs().max().item():.3e}", flush=True)
-            raise AssertionError(f"DummyByteLM float parity failed on this CPU: f32_diff={f32_diff:.3e}, u16_diff={u16_diff}")
+        rb_diff = float(np.max(np.abs(p1 - prb)))
+        print(f"  max |p(M=1) - p(M=8)|  = {f32_diff:.3e} | u16 diffs = {u16_diff}", flush=True)
+        print(f"  max |p(M=1) - p(rb)|   = {rb_diff:.3e} | u16 diffs = {int(np.sum(probs_f32_to_u16(p1) != probs_f32_to_u16(prb)))}", flush=True)
+        assert f32_diff == 0.0 and rb_diff == 0.0, f"det_sgemm parity failed: f32_diff={f32_diff:.3e}, rb_diff={rb_diff:.3e}"
+        print("  PASS! LITERAL 0.000e+00 BIT-FOR-BIT IEEE-754 PARITY across M=1, M=8, and 250 mixed rollbacks!", flush=True)
 
         # 3) Test A: tau=0.0 (FULL LM on every byte — Encode -> Naive Decode -> Spec K=4 -> Spec K=8)
         print("\n=== TEST A: Real C++ B12v4 + PPMd O25 (tau=0.0, 0% bit loss speculative verify) ===", flush=True)
@@ -167,14 +180,14 @@ def main() -> None:
             so, is_decode=False, expected_n=len(raw), out_ac_path=ac_path,
             has_lm_mode=True, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
         )
-        ac_blob, st_enc = encode_with_lm(raw, lm, enc_s, tile_k=8, ppmd_skip_tau=0.0, fixed_pad_k=8)
+        ac_blob, st_enc = encode_with_lm(raw, lm, enc_s, tile_k=8, ppmd_skip_tau=0.0, fixed_pad_k=0)
         enc_s.close()
 
         dec_naive_s = CppB12V4Session(
             so, is_decode=True, ac_bytes=ac_blob,
             has_lm_mode=True, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
         )
-        dec_naive, st_naive = decode_naive_with_lm(ac_blob, lm, dec_naive_s, ppmd_skip_tau=0.0, fixed_pad_k=8)
+        dec_naive, st_naive = decode_naive_with_lm(ac_blob, lm, dec_naive_s, ppmd_skip_tau=0.0, fixed_pad_k=0)
         dec_naive_s.close()
         if dec_naive != raw or st_naive.sha256 != raw_sha:
             mm = next((i for i in range(len(raw)) if dec_naive[i] != raw[i]), -1)
@@ -186,7 +199,7 @@ def main() -> None:
                 so, is_decode=True, ac_bytes=ac_blob,
                 has_lm_mode=True, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
             )
-            dec_sp, st_sp = decode_speculative_with_lm(ac_blob, lm, dec_sp_s, spec_k=sk, ppmd_skip_tau=0.0, fixed_pad_k=8)
+            dec_sp, st_sp = decode_speculative_with_lm(ac_blob, lm, dec_sp_s, spec_k=sk, ppmd_skip_tau=0.0, fixed_pad_k=0)
             dec_sp_s.close()
             assert dec_sp == raw and st_sp.sha256 == raw_sha, f"C++ Speculative K={sk} BIT-EXACT FAILED!"
             spec_results.append(st_sp)
@@ -212,14 +225,14 @@ def main() -> None:
             so, is_decode=False, expected_n=len(raw), out_ac_path=ac_path_g,
             has_lm_mode=True, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
         )
-        ac_g, st_eg = encode_with_lm(raw, lm, enc_g, tile_k=8, ppmd_skip_tau=0.90, fixed_pad_k=8)
+        ac_g, st_eg = encode_with_lm(raw, lm, enc_g, tile_k=8, ppmd_skip_tau=0.90, fixed_pad_k=0)
         enc_g.close()
 
         dec_g = CppB12V4Session(
             so, is_decode=True, ac_bytes=ac_g,
             has_lm_mode=True, ppmd_order=args.ppmd_order, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
         )
-        rec_g, st_dg = decode_speculative_with_lm(ac_g, lm, dec_g, spec_k=6, ppmd_skip_tau=0.90, fixed_pad_k=8)
+        rec_g, st_dg = decode_speculative_with_lm(ac_g, lm, dec_g, spec_k=6, ppmd_skip_tau=0.90, fixed_pad_k=0)
         dec_g.close()
 
         assert rec_g == raw and st_dg.sha256 == raw_sha, "C++ Confidence-Gated Speculative Decode FAILED!"

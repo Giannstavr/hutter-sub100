@@ -2739,4 +2739,157 @@ void b12_session_destroy(void* handle) {
     delete s;
 }
 
+// ============================================================================
+// Strictly Row-Invariant Deterministic AVX2 SGEMM / BMM (`-fno-fast-math`)
+// Guarantees 0.000000e+00 IEEE-754 float32 parity across ANY batch size M
+// (M=1 naive vs M=4/8 speculative vs M=16/64 batched encode) while loading
+// each weight row B[n] ONCE per 8-row / 4-row tile from RAM!
+// ============================================================================
+static inline float det_hsum8(const float v[8]) {
+    // Fixed left-to-right tree reduction: 100% identical across all row tiles!
+    float s0 = (v[0] + v[1]) + (v[2] + v[3]);
+    float s1 = (v[4] + v[5]) + (v[6] + v[7]);
+    return s0 + s1;
+}
+
+static void det_sgemm_nt_impl(
+    const float* __restrict A,     // [M, K] row-major
+    const float* __restrict B,     // [N, K] row-major (transposed weight matrix)
+    const float* __restrict bias,  // [N] or nullptr
+    float* __restrict C,           // [M, N] row-major
+    int M, int N, int K
+) {
+    int m = 0;
+#if defined(__AVX2__)
+    // 8-row register-tiled loop: 1 RAM load of B[n] reused across 8 rows in YMM0..YMM7!
+    for (; m + 8 <= M; m += 8) {
+        const float* a0 = A + (size_t)(m + 0) * K;
+        const float* a1 = A + (size_t)(m + 1) * K;
+        const float* a2 = A + (size_t)(m + 2) * K;
+        const float* a3 = A + (size_t)(m + 3) * K;
+        const float* a4 = A + (size_t)(m + 4) * K;
+        const float* a5 = A + (size_t)(m + 5) * K;
+        const float* a6 = A + (size_t)(m + 6) * K;
+        const float* a7 = A + (size_t)(m + 7) * K;
+        for (int n = 0; n < N; ++n) {
+            const float* bn = B + (size_t)n * K;
+            __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+            __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+            __m256 s4 = _mm256_setzero_ps(), s5 = _mm256_setzero_ps();
+            __m256 s6 = _mm256_setzero_ps(), s7 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m256 vb = _mm256_loadu_ps(bn + k);
+                s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), vb));
+                s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a1 + k), vb));
+                s2 = _mm256_add_ps(s2, _mm256_mul_ps(_mm256_loadu_ps(a2 + k), vb));
+                s3 = _mm256_add_ps(s3, _mm256_mul_ps(_mm256_loadu_ps(a3 + k), vb));
+                s4 = _mm256_add_ps(s4, _mm256_mul_ps(_mm256_loadu_ps(a4 + k), vb));
+                s5 = _mm256_add_ps(s5, _mm256_mul_ps(_mm256_loadu_ps(a5 + k), vb));
+                s6 = _mm256_add_ps(s6, _mm256_mul_ps(_mm256_loadu_ps(a6 + k), vb));
+                s7 = _mm256_add_ps(s7, _mm256_mul_ps(_mm256_loadu_ps(a7 + k), vb));
+            }
+            alignas(32) float t[8][8];
+            _mm256_store_ps(t[0], s0); _mm256_store_ps(t[1], s1);
+            _mm256_store_ps(t[2], s2); _mm256_store_ps(t[3], s3);
+            _mm256_store_ps(t[4], s4); _mm256_store_ps(t[5], s5);
+            _mm256_store_ps(t[6], s6); _mm256_store_ps(t[7], s7);
+            float r[8];
+            for (int u = 0; u < 8; ++u) r[u] = det_hsum8(t[u]);
+            for (; k < K; ++k) {
+                float bk = bn[k];
+                r[0] += a0[k] * bk; r[1] += a1[k] * bk; r[2] += a2[k] * bk; r[3] += a3[k] * bk;
+                r[4] += a4[k] * bk; r[5] += a5[k] * bk; r[6] += a6[k] * bk; r[7] += a7[k] * bk;
+            }
+            const float bv = bias ? bias[n] : 0.0f;
+            for (int u = 0; u < 8; ++u) C[(size_t)(m + u) * N + n] = r[u] + bv;
+        }
+    }
+    // 4-row register-tiled loop: 1 RAM load of B[n] reused across 4 rows!
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + (size_t)(m + 0) * K;
+        const float* a1 = A + (size_t)(m + 1) * K;
+        const float* a2 = A + (size_t)(m + 2) * K;
+        const float* a3 = A + (size_t)(m + 3) * K;
+        for (int n = 0; n < N; ++n) {
+            const float* bn = B + (size_t)n * K;
+            __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+            __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m256 vb = _mm256_loadu_ps(bn + k);
+                s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), vb));
+                s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a1 + k), vb));
+                s2 = _mm256_add_ps(s2, _mm256_mul_ps(_mm256_loadu_ps(a2 + k), vb));
+                s3 = _mm256_add_ps(s3, _mm256_mul_ps(_mm256_loadu_ps(a3 + k), vb));
+            }
+            alignas(32) float t[4][8];
+            _mm256_store_ps(t[0], s0); _mm256_store_ps(t[1], s1);
+            _mm256_store_ps(t[2], s2); _mm256_store_ps(t[3], s3);
+            float r[4] = {det_hsum8(t[0]), det_hsum8(t[1]), det_hsum8(t[2]), det_hsum8(t[3])};
+            for (; k < K; ++k) {
+                float bk = bn[k];
+                r[0] += a0[k] * bk; r[1] += a1[k] * bk; r[2] += a2[k] * bk; r[3] += a3[k] * bk;
+            }
+            const float bv = bias ? bias[n] : 0.0f;
+            for (int u = 0; u < 4; ++u) C[(size_t)(m + u) * N + n] = r[u] + bv;
+        }
+    }
+    // 1-row tail: IDENTICAL 8-lane add_ps(acc, mul_ps(va, vb)) + det_hsum8!
+    for (; m < M; ++m) {
+        const float* a0 = A + (size_t)m * K;
+        for (int n = 0; n < N; ++n) {
+            const float* bn = B + (size_t)n * K;
+            __m256 s0 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), _mm256_loadu_ps(bn + k)));
+            }
+            alignas(32) float t[8];
+            _mm256_store_ps(t, s0);
+            float r = det_hsum8(t);
+            for (; k < K; ++k) r += a0[k] * bn[k];
+            C[(size_t)m * N + n] = r + (bias ? bias[n] : 0.0f);
+        }
+    }
+#else
+    for (; m < M; ++m) {
+        const float* a0 = A + (size_t)m * K;
+        for (int n = 0; n < N; ++n) {
+            const float* bn = B + (size_t)n * K;
+            float t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                for (int u = 0; u < 8; ++u) t[u] += a0[k + u] * bn[k + u];
+            }
+            float r = det_hsum8(t);
+            for (; k < K; ++k) r += a0[k] * bn[k];
+            C[(size_t)m * N + n] = r + (bias ? bias[n] : 0.0f);
+        }
+    }
+#endif
+}
+
+void det_sgemm_nt(
+    const float* A, const float* B, const float* bias, float* C,
+    int M, int N, int K
+) {
+    det_sgemm_nt_impl(A, B, bias, C, M, N, K);
+}
+
+void det_bmm_nt(
+    const float* A, const float* B, float* C,
+    int H, int M, int N, int K
+) {
+    for (int h = 0; h < H; ++h) {
+        det_sgemm_nt_impl(
+            A + (size_t)h * M * K,
+            B + (size_t)h * N * K,
+            nullptr,
+            C + (size_t)h * M * N,
+            M, N, K
+        );
+    }
+}
+
 }  // extern "C"

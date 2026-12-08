@@ -56,9 +56,10 @@ class HybridLMState:
     0.000000e+00 IEEE-754 float32 parity between encoder and speculative decoder!
     """
 
-    k_cache: torch.Tensor       # [n_layers, n_heads, max_ctx, head_dim]
-    v_cache: torch.Tensor       # [n_layers, n_heads, max_ctx, head_dim]
-    slot_pos: torch.Tensor      # [max_ctx] int64 absolute position stored in each slot (-1 = empty)
+    k_cache: torch.Tensor       # [n_layers, n_heads, ring_len, head_dim]
+    v_cache: torch.Tensor       # [n_layers, n_heads, ring_len, head_dim]
+    v_cache_t: torch.Tensor     # [n_layers, n_heads, head_dim, ring_len] (contiguous for det_bmm_nt!)
+    slot_pos: torch.Tensor      # [ring_len] int64 absolute position stored in each slot (-1 = empty)
     rec_state: torch.Tensor     # [n_layers, n_heads, head_dim, head_dim]
     abs_pos: int = 0
     # Speculative rollback snapshots (tiny: only K slots!)
@@ -121,6 +122,53 @@ class DummyByteLM(nn.Module):
         self.eval()
         self.n_forward_calls = 0
         self.n_tokens_evaluated = 0
+        self._det_lib: Optional[ctypes.CDLL] = None
+        self._f32_p = ctypes.POINTER(ctypes.c_float)
+
+    def attach_cpp_det_lib(self, so_path: Path) -> None:
+        """Bind strictly row-invariant C++17 AVX2 `det_sgemm_nt` & `det_bmm_nt` for 0.000e+00 parity across ANY M!"""
+        lib = ctypes.CDLL(str(so_path))
+        f32_p = ctypes.POINTER(ctypes.c_float)
+        lib.det_sgemm_nt.argtypes = [f32_p, f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.det_sgemm_nt.restype = None
+        lib.det_bmm_nt.argtypes = [f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.det_bmm_nt.restype = None
+        self._det_lib = lib
+
+    def _linear(self, x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        if self._det_lib is None or x.device.type != "cpu":
+            return layer(x)
+        xc = x.contiguous()
+        wc = layer.weight.contiguous()
+        M, K = xc.shape
+        N = wc.shape[0]
+        out = torch.empty((M, N), dtype=torch.float32)
+        b_ptr = layer.bias.contiguous().data_ptr() if layer.bias is not None else 0
+        self._det_lib.det_sgemm_nt(
+            ctypes.cast(xc.data_ptr(), self._f32_p),
+            ctypes.cast(wc.data_ptr(), self._f32_p),
+            ctypes.cast(b_ptr, self._f32_p) if b_ptr else None,
+            ctypes.cast(out.data_ptr(), self._f32_p),
+            ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K),
+        )
+        return out
+
+    def _bmm_nt(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Compute `a @ b.transpose(-2, -1)` for `[H, M, K]` and `[H, N, K]` with 0.000e+00 M-invariance."""
+        if self._det_lib is None or a.device.type != "cpu":
+            return torch.matmul(a, b.transpose(-2, -1))
+        ac = a.contiguous()
+        bc = b.contiguous()
+        H, M, K = ac.shape
+        N = bc.shape[1]
+        out = torch.empty((H, M, N), dtype=torch.float32)
+        self._det_lib.det_bmm_nt(
+            ctypes.cast(ac.data_ptr(), self._f32_p),
+            ctypes.cast(bc.data_ptr(), self._f32_p),
+            ctypes.cast(out.data_ptr(), self._f32_p),
+            ctypes.c_int(H), ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K),
+        )
+        return out
 
     def reset_counters(self) -> None:
         self.n_forward_calls = 0
@@ -130,6 +178,7 @@ class DummyByteLM(nn.Module):
         return HybridLMState(
             k_cache=torch.zeros(self.n_layers, self.n_heads, self.ring_len, self.head_dim, device=device),
             v_cache=torch.zeros(self.n_layers, self.n_heads, self.ring_len, self.head_dim, device=device),
+            v_cache_t=torch.zeros(self.n_layers, self.n_heads, self.head_dim, self.ring_len, device=device),
             slot_pos=torch.full((self.ring_len,), -1, dtype=torch.long, device=device),
             rec_state=torch.zeros(self.n_layers, self.n_heads, self.head_dim, self.head_dim, device=device),
             abs_pos=0,
@@ -209,25 +258,24 @@ class DummyByteLM(nn.Module):
 
         for li in range(self.n_layers):
             h = self.ln1[li](x)
-            qkv = self.qkv[li](h).view(M, 3, self.n_heads, self.head_dim)
-            q_m = qkv[:, 0].transpose(0, 1)  # [H, M, hd]  (CONSTANT M!)
+            qkv = self._linear(h, self.qkv[li]).view(M, 3, self.n_heads, self.head_dim)
+            q_m = qkv[:, 0].transpose(0, 1)  # [H, M, hd]
             k_k = qkv[:K, 1].transpose(0, 1)  # [H, K, hd]
             v_k = qkv[:K, 2].transpose(0, 1)  # [H, K, hd]
 
-            # Write K, V into exact ring slots `q_abs % R`
+            # Write K, V into exact ring slots `q_abs % R` (and v_cache_t for zero-copy det_bmm_nt)
             state.k_cache[li, :, slots, :] = k_k
             state.v_cache[li, :, slots, :] = v_k
+            state.v_cache_t[li, :, :, slots] = v_k.transpose(-2, -1)
 
-            # 1) Constant-Shape Exact Ring-Buffer Causal Sliding-Window Self-Attention
-            #    Shape: [H, M, hd] @ [H, hd, R] -> [H, M, R] @ [H, R, hd] -> [H, M, hd]
-            scores = torch.matmul(q_m, state.k_cache[li].transpose(-2, -1)) * scale
+            # 1) Strictly Row-Invariant Ring-Buffer Causal Sliding-Window Self-Attention
+            scores = self._bmm_nt(q_m, state.k_cache[li]) * scale
             scores = scores.masked_fill(attn_mask.unsqueeze(0), -1e9)
             attn_w = F.softmax(scores, dim=-1)
-            attn_out = torch.matmul(attn_w, state.v_cache[li])[:, :K, :]  # [H, K, hd]
+            attn_out = self._bmm_nt(attn_w, state.v_cache_t[li])[:, :K, :]  # [H, K, hd]
 
             # 2) Recurrent Linear/KDA State update (step-wise over K, saving snapshots!)
-            # Slice [:K, :n_heads] AFTER sigmoid so AVX2 vectorization width is constant M!
-            decay = torch.sigmoid(self.rec_gate[li](h) + 2.0)[:K, : self.n_heads]  # [K, H]
+            decay = torch.sigmoid(self._linear(h, self.rec_gate[li]) + 2.0)[:K, : self.n_heads]  # [K, H]
             S = state.rec_state[li]  # [H, hd, hd]
             rec_outs = []
             for t_i in range(K):
@@ -246,14 +294,14 @@ class DummyByteLM(nn.Module):
 
             comb = (attn_out + 0.25 * rec_out).transpose(0, 1).contiguous().view(K, self.d_model)
             comb_m = F.pad(comb, (0, 0, 0, pad_n)) if pad_n > 0 else comb
-            x = x + self.out_proj[li](comb_m)
-            x = x + self.ffn2[li](F.silu(self.ffn1[li](self.ln2[li](x))))
+            x = x + self._linear(comb_m, self.out_proj[li])
+            x = x + self._linear(F.silu(self._linear(self.ln2[li](x), self.ffn1[li])), self.ffn2[li])
 
         state.abs_pos = base_pos + K
         if record_snapshots and rec_per_step is not None:
             state._snap_rec_history = rec_per_step
 
-        logits_m = self.lm_head(self.ln_f(x))  # [M, 256]
+        logits_m = self._linear(self.ln_f(x), self.lm_head)  # [M, 256]
         probs = F.softmax(logits_m, dim=-1)[:K].cpu().numpy().astype(np.float32)
         return probs
 
@@ -270,8 +318,10 @@ class DummyByteLM(nn.Module):
         # Restore ONLY the rejected draft slots [keep_count : K] back to their pre-batch contents!
         bad_slots = state._snap_slots[keep_count:]
         if bad_slots.numel() > 0:
+            old_v_bad = state._snap_old_v[:, :, keep_count:, :]
             state.k_cache[:, :, bad_slots, :] = state._snap_old_k[:, :, keep_count:, :]
-            state.v_cache[:, :, bad_slots, :] = state._snap_old_v[:, :, keep_count:, :]
+            state.v_cache[:, :, bad_slots, :] = old_v_bad
+            state.v_cache_t[:, :, :, bad_slots] = old_v_bad.transpose(-2, -1)
             state.slot_pos[bad_slots] = state._snap_old_slot_pos[keep_count:]
         state.abs_pos = state._snap_base_pos + keep_count
         state.rec_state.copy_(state._snap_rec_history[keep_count - 1])
