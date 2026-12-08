@@ -319,8 +319,16 @@ def _decode_coord_col(parts: Dict[str, bytes]) -> bytes:
 # ---------------------------------------------------------------------------
 # Public API: Encode & Exact Decode of Full Side-Stream Dictionary
 # ---------------------------------------------------------------------------
-def encode_side_streams_v2(streams: Dict[str, bytes]) -> Dict[str, bytes]:
-    """Apply all 13 verified bit-exact side-stream squeezes (bodies untouched!)."""
+def encode_side_streams_v2(
+    streams: Dict[str, bytes],
+    bucket_iw_targets: bool = False,
+) -> Dict[str, bytes]:
+    """Apply all verified bit-exact side-stream squeezes (bodies untouched!).
+
+    Note: `bucket_iw_targets` defaults to False because unbucketed `iw_targets`
+    compresses 38.8 KB smaller under B12v4+PPMd O25 (cross-language title prefix
+    sharing wins); pass `True` only for backwards-compatibility with v2 archives.
+    """
     out: Dict[str, bytes] = dict(streams)
 
     # --- 1..6: Metadata RID Chronological Reordering & rids/ts_res Squeezes ---
@@ -442,8 +450,8 @@ def encode_side_streams_v2(streams: Dict[str, bytes]) -> Dict[str, bytes]:
                 bkt_u[_host_rev_key(d)].append(p)
             out["url_paths"] = b"\n".join(p for k in sorted(bkt_u.keys()) for p in bkt_u[k])
 
-    # --- 8. iw_targets zero-cost bucketed by iw_langs ---
-    if out.get("iw_langs") and out.get("iw_targets"):
+    # --- 8. Optional iw_targets zero-cost bucketed by iw_langs (off by default for B12v4-O25!) ---
+    if bucket_iw_targets and out.get("iw_langs") and out.get("iw_targets"):
         l_lines = out["iw_langs"].split(b"\n")
         t_lines = out["iw_targets"].split(b"\n")
         if len(l_lines) == len(t_lines):
@@ -641,7 +649,10 @@ def encode_side_streams_v2(streams: Dict[str, bytes]) -> Dict[str, bytes]:
     return out
 
 
-def decode_side_streams_v2(streams: Dict[str, bytes]) -> Dict[str, bytes]:
+def decode_side_streams_v2(
+    streams: Dict[str, bytes],
+    bucket_iw_targets: bool = False,
+) -> Dict[str, bytes]:
     """100% bit-exact inverse of `encode_side_streams_v2`."""
     out: Dict[str, bytes] = dict(streams)
 
@@ -814,7 +825,7 @@ def decode_side_streams_v2(streams: Dict[str, bytes]) -> Dict[str, bytes]:
             out["nums_oth_lo"] = lo_orig.tobytes()
 
     # --- Inverse 8: iw_targets ---
-    if out.get("iw_langs") and out.get("iw_targets"):
+    if bucket_iw_targets and out.get("iw_langs") and out.get("iw_targets"):
         l_lines = out["iw_langs"].split(b"\n")
         t_bkt = out["iw_targets"].split(b"\n")
         if len(l_lines) == len(t_bkt):

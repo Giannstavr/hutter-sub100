@@ -851,6 +851,37 @@ struct SSEStage {
     }
 };
 
+static inline void update_w1_base_adagrad(
+    float* __restrict W1_base,
+    float* __restrict G1_base,
+    const float* __restrict z1_in,
+    float e_bay,
+    float lr1_ada
+) {
+#if defined(__AVX2__)
+    __m256 veb = _mm256_set1_ps(e_bay);
+    __m256 vlr1 = _mm256_set1_ps(lr1_ada);
+    __m256 vone = _mm256_set1_ps(1.0f);
+    __m256 vhi3 = _mm256_set1_ps(3.0f);
+    __m256 vlo3 = _mm256_set1_ps(-3.0f);
+    for (int j = 0; j < 24; j += 8) {
+        __m256 vz = _mm256_load_ps(z1_in + j);
+        __m256 vgj = _mm256_mul_ps(veb, vz);
+        __m256 vg = _mm256_fmadd_ps(vgj, vgj, _mm256_load_ps(G1_base + j));
+        _mm256_store_ps(G1_base + j, vg);
+        __m256 vw = _mm256_sub_ps(_mm256_load_ps(W1_base + j), _mm256_div_ps(_mm256_mul_ps(vlr1, vgj), _mm256_add_ps(_mm256_sqrt_ps(vg), vone)));
+        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo3), vhi3);
+        _mm256_store_ps(W1_base + j, vw);
+    }
+#else
+    for (int j = 0; j < 24; ++j) {
+        float gj = e_bay * z1_in[j];
+        G1_base[j] += gj * gj;
+        W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1447,28 +1478,7 @@ static void run_layer4_b12_b13_impl(
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.005f) {
                     const float lr1_ada = 0.018f * decay;
-#if defined(__AVX2__)
-                    __m256 veb = _mm256_set1_ps(e_bay);
-                    __m256 vlr1 = _mm256_set1_ps(lr1_ada);
-                    __m256 vone = _mm256_set1_ps(1.0f);
-                    __m256 vhi3 = _mm256_set1_ps(3.0f);
-                    __m256 vlo3 = _mm256_set1_ps(-3.0f);
-                    for (int j = 0; j < 24; j += 8) {
-                        __m256 vz = _mm256_load_ps(z1_in + j);
-                        __m256 vgj = _mm256_mul_ps(veb, vz);
-                        __m256 vg = _mm256_fmadd_ps(vgj, vgj, _mm256_load_ps(G1_base + j));
-                        _mm256_store_ps(G1_base + j, vg);
-                        __m256 vw = _mm256_sub_ps(_mm256_load_ps(W1_base + j), _mm256_div_ps(_mm256_mul_ps(vlr1, vgj), _mm256_add_ps(_mm256_sqrt_ps(vg), vone)));
-                        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo3), vhi3);
-                        _mm256_store_ps(W1_base + j, vw);
-                    }
-#else
-                    for (int j = 0; j < 24; ++j) {
-                        float gj = e_bay * z1_in[j];
-                        G1_base[j] += gj * gj;
-                        W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
-                    }
-#endif
+                    update_w1_base_adagrad(W1_base, G1_base, z1_in, e_bay, lr1_ada);
                     axpy32_clamp(w1a, z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                 }
 
@@ -2082,8 +2092,8 @@ struct B12V4CodecSession {
     uint8_t cur_line[256];
     int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0, prev_cls4 = 0, prev_cls5 = 0, prev_cls6 = 0;
 
-    float lm_p[256], ppmd_p[256];
-    float lm_tree[512], ppmd_tree[512];
+    float lm_p[256], ppmd_p[256], fw_p[256];
+    float lm_tree[512], ppmd_tree[512], fw_tree[512];
     float live_ppmd_pmax = 1.0f / 256.0f;
     int live_ppmd_top1 = 0;
 
@@ -2196,8 +2206,8 @@ struct B12V4CodecSession {
         return 1;
     }
 
-    // Unified encode/decode byte step: executes the EXACT same arithmetic & state updates!
-    uint8_t step_byte(uint8_t enc_byte, const uint16_t* lm_row_u16) {
+    // Unified encode/decode byte step: executes the EXACT same arithmetic & state updates as batch B12v4!
+    uint8_t step_byte(uint8_t enc_byte, const uint16_t* lm_row_u16, const uint16_t* fw_row_u16 = nullptr) {
         static const float kLr0[M0] = {
             0.0040f, 0.0030f, 0.0040f, 0.0045f, 0.0035f, 0.0035f, 0.0035f, 0.0030f,
             0.0045f, 0.0040f, 0.0045f, 0.0045f, 0.0030f, 0.0040f, 0.0045f, 0.0012f
@@ -2217,6 +2227,7 @@ struct B12V4CodecSession {
         const uint8_t prev12 = (i >= 12) ? data[i - 12] : 0;
 
         const bool step_has_lm = (has_lm_mode && lm_row_u16 != nullptr);
+        const bool step_has_fw = (fw_row_u16 != nullptr);
         if (has_lm_mode && lm_row_u16 == nullptr) lm_gated_bytes++;
 
         float lmax = 0.0f, lent = 0.0f;
@@ -2236,6 +2247,16 @@ struct B12V4CodecSession {
                 if (pj > 1e-6f) lent += pj * lut->neg_log2(pj);
             }
             build_bit_tree(lm_p, lm_tree);
+        }
+        if (step_has_fw) {
+            float fsum = 0.0f;
+            for (int j = 0; j < 256; ++j) {
+                float fv = (float)fw_row_u16[j] + 0.05f;
+                fw_p[j] = fv; fsum += fv;
+            }
+            float inv_fs = 1.0f / fsum;
+            for (int j = 0; j < 256; ++j) fw_p[j] *= inv_fs;
+            build_bit_tree(fw_p, fw_tree);
         }
         const float pmax = has_ppmd ? live_ppmd_pmax : 0.0f;
 
@@ -2379,7 +2400,12 @@ struct B12V4CodecSession {
             }
             x[2] = x[0] - x[1];
             x[3] = x[0] * lmax;
-            x[4] = sm.predict_logit(19, s_nc[18]);
+            if (step_has_fw) {
+                float p_fw = clampf(fw_tree[2 * node + 1] / std::max(fw_tree[node], 1e-9f), 1e-6f, 1.0f - 1e-6f);
+                x[4] = lut->stretch(p_fw);
+            } else {
+                x[4] = sm.predict_logit(19, s_nc[18]);
+            }
             x[5] = 1.0f;
 
             float best_mlog = 0.0f, second_mlog = 0.0f, short_mlog = 0.0f, long_mlog = 0.0f;
@@ -2512,11 +2538,7 @@ struct B12V4CodecSession {
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.005f) {
                     const float lr1_ada = 0.018f * decay;
-                    for (int j = 0; j < 24; ++j) {
-                        float gj = e_bay * z1_in[j];
-                        G1_base[j] += gj * gj;
-                        W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
-                    }
+                    update_w1_base_adagrad(W1_base, G1_base, z1_in, e_bay, lr1_ada);
                     axpy32_clamp(&W1_add[(size_t)l1_ctx * 32], z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                 }
                 float* w1a = &W1_add[(size_t)l1_ctx * 32];
@@ -2715,6 +2737,45 @@ int b12_session_decode_byte(void* handle, const uint16_t* lm_row_u16) {
     auto* s = (B12V4CodecSession*)handle;
     if (!s) return -1;
     return (int)s->step_byte(0, lm_row_u16);
+}
+
+int b12_session_encode_byte_ex(void* handle, uint8_t true_b, const uint16_t* lm_row_u16, const uint16_t* fw_row_u16) {
+    auto* s = (B12V4CodecSession*)handle;
+    if (!s) return -1;
+    return (int)s->step_byte(true_b, lm_row_u16, fw_row_u16);
+}
+
+int b12_session_decode_byte_ex(void* handle, const uint16_t* lm_row_u16, const uint16_t* fw_row_u16) {
+    auto* s = (B12V4CodecSession*)handle;
+    if (!s) return -1;
+    return (int)s->step_byte(0, lm_row_u16, fw_row_u16);
+}
+
+// Fast zero-Python-overhead bulk C++ decoder for NO-LM `.b12` streams (sides & Pre-LM bodies!).
+int64_t b12_decode_buffer_nolm(
+    const uint8_t* ac_buf,
+    int64_t ac_len,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    uint8_t* out_buf,
+    int64_t out_cap
+) {
+    if (!ac_buf || ac_len < 20 || !out_buf) return -1;
+    if (ac_buf[0] != 'B' || ac_buf[1] != '1' || ac_buf[2] != '2' || ac_buf[3] != 'V' || ac_buf[4] != '4') return -2;
+    uint64_t rn = 0;
+    std::memcpy(&rn, ac_buf + 8, 8);
+    if ((int64_t)rn > out_cap) return -3;
+    std::unique_ptr<B12V4CodecSession> s(new B12V4CodecSession());
+    s->init_common(true, (int64_t)rn, false, stream_ppmd_order, stream_ppmd_mem_mb, stream_ppmd_use_disk, adaptive_tau, table_bits);
+    s->dec_payload.assign(ac_buf + 16, ac_buf + ac_len);
+    s->range_dec.init(s->dec_payload.data(), s->dec_payload.size());
+    for (int64_t idx = 0; idx < (int64_t)rn; ++idx) {
+        out_buf[idx] = s->step_byte(0, nullptr, nullptr);
+    }
+    return (int64_t)rn;
 }
 
 void b12_session_get_stats(void* handle, double* out_stats) {
