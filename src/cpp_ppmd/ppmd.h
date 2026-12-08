@@ -3,6 +3,7 @@
 
 #include "byte-model.h"
 
+#include <cstdint>
 #include <memory>
 
 namespace PPMD {
@@ -15,6 +16,8 @@ class PPMD : public ByteModel {
       const std::vector<bool>& vocab);
   ~PPMD();
   void ByteUpdate();
+  // Read-only, zero-mutation K-byte speculative draft rollout from current context.
+  int PeekDraftK(int k, uint8_t* out_bytes, float* out_conf) const;
  private:
   const unsigned int& byte_;
   std::unique_ptr<ppmd_Model> ppmd_model_;

@@ -1360,6 +1360,97 @@ void ppmd_UpdateByte( uint c ) {
   }
 }
 
+  // Read-only, zero-mutation K-step speculative rollout over the live PPMd suffix tree + pText buffer.
+  // Never modifies MaxContext, CharMask, EscCount, or any allocator state.
+  int ppmd_PeekDraftK(int k, uint8_t first_sym, float first_conf, uint8_t* out_bytes, float* out_conf) {
+    if (k <= 0 || !HeapStart || !MaxContext) return 0;
+    out_bytes[0] = first_sym;
+    if (out_conf) out_conf[0] = first_conf;
+    if (k == 1) return 1;
+
+    byte* heap_end = HeapStart + SubAllocatorSize;
+    auto find_state_for_sym = [&](PPM_CONTEXT* start_ctx, uint8_t sym, PPM_CONTEXT*& out_parent) -> STATE* {
+      PPM_CONTEXT* c = start_ctx;
+      int guard = 0;
+      while (c && (byte*)c >= UnitsStart && (byte*)c < heap_end && guard++ < 64) {
+        if (c->NumStats == 0) {
+          STATE& rs = c->oneState();
+          if (rs.Symbol == sym) { out_parent = c; return &rs; }
+        } else {
+          STATE* st = getStats(c);
+          if ((byte*)st < UnitsStart || (byte*)st >= heap_end) break;
+          int n = (int)c->NumStats;
+          for (int i = 0; i <= n; ++i) {
+            if (st[i].Symbol == sym) { out_parent = c; return &st[i]; }
+          }
+        }
+        if (!c->iSuffix) break;
+        c = suff(c);
+      }
+      out_parent = nullptr;
+      return nullptr;
+    };
+
+    PPM_CONTEXT* cur_ctx = MaxContext;
+    byte* text_ptr = nullptr;
+
+    auto advance_by_state = [&](STATE* st) {
+      if (!st || st->iSuccessor == 0) {
+        cur_ctx = (cur_ctx && cur_ctx->iSuffix) ? suff(cur_ctx) : nullptr;
+        text_ptr = nullptr;
+        return;
+      }
+      byte* succ = (byte*)getSucc(st);
+      if (succ >= HeapStart && succ < pText && succ < UnitsStart) {
+        text_ptr = succ;
+        cur_ctx = nullptr;
+      } else if (succ >= UnitsStart && succ < heap_end) {
+        cur_ctx = (PPM_CONTEXT*)succ;
+        text_ptr = nullptr;
+      } else {
+        cur_ctx = (cur_ctx && cur_ctx->iSuffix) ? suff(cur_ctx) : nullptr;
+        text_ptr = nullptr;
+      }
+    };
+
+    PPM_CONTEXT* par = nullptr;
+    STATE* st0 = find_state_for_sym(cur_ctx, first_sym, par);
+    if (par) cur_ctx = par;
+    advance_by_state(st0);
+
+    int drafted = 1;
+    for (; drafted < k; ++drafted) {
+      if (text_ptr != nullptr && text_ptr >= HeapStart && text_ptr < pText && text_ptr < UnitsStart) {
+        out_bytes[drafted] = *text_ptr++;
+        if (out_conf) out_conf[drafted] = 0.85f;
+        continue;
+      }
+      if (!cur_ctx || (byte*)cur_ctx < UnitsStart || (byte*)cur_ctx >= heap_end) {
+        break;
+      }
+      STATE* best_st = nullptr;
+      float est_c = 0.25f;
+      if (cur_ctx->NumStats == 0) {
+        best_st = &cur_ctx->oneState();
+        est_c = (float)best_st->Freq / ((float)best_st->Freq + 1.5f);
+      } else {
+        STATE* st = getStats(cur_ctx);
+        if ((byte*)st < UnitsStart || (byte*)st >= heap_end) break;
+        int n = (int)cur_ctx->NumStats;
+        best_st = &st[0];
+        for (int i = 1; i <= n; ++i) {
+          if (st[i].Freq > best_st->Freq) best_st = &st[i];
+        }
+        float denom = (cur_ctx->SummFreq > 0) ? (float)cur_ctx->SummFreq : (float)(best_st->Freq + 1);
+        est_c = (float)best_st->Freq / denom;
+      }
+      out_bytes[drafted] = best_st->Symbol;
+      if (out_conf) out_conf[drafted] = est_c;
+      advance_by_state(best_st);
+    }
+    return drafted;
+  }
+
 };
 
 #pragma pack()
@@ -1376,6 +1467,19 @@ PPMD::~PPMD() {
   if (mmap_to_disk) {
     remove(mmap_path);
   }
+}
+
+int PPMD::PeekDraftK(int k, uint8_t* out_bytes, float* out_conf) const {
+  if (k <= 0 || !out_bytes || !ppmd_model_) return 0;
+  int best_sym = 0;
+  float best_p = probs_[0];
+  for (int i = 1; i < 256; ++i) {
+    if (probs_[i] > best_p) {
+      best_p = probs_[i];
+      best_sym = i;
+    }
+  }
+  return ppmd_model_->ppmd_PeekDraftK(k, (uint8_t)best_sym, best_p, out_bytes, out_conf);
 }
 
 void PPMD::ByteUpdate() {
