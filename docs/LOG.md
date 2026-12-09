@@ -111,5 +111,16 @@ All 1 GB runs executed on Kaggle CPU (`enwik9`, `sha256=159b85351e5f76e6...`). F
   - **INT4 (`det_qgemm_i4_nt`, 8× less RAM):** `naive=18.61s (1.30×)` | `spec(K=8, mc=0.45)=13.75s` (**`1.35×` own / `1.76×` vs FP32**, `2.10 B/call`) | `encode(t=8)=5.68s` (**`4.25×` vs FP32**)
   - **Warmed-Up Causal Gate (`INT4 tau=0.90`):** Gated **`1,448 / 4,096` (`35.4%`)** of bytes, 100% SHA-256 bit-exact!
   - **Profiling Insight:** Pure C++ INT4 matmul is `< 1.5s` of the `18.61s` (`~92%` is Python/PyTorch per-call dispatch) → fusing the trained Phase 2 model's forward pass into pure C++ INT4 + Subword Prefix-Trie puts 1-core CPU decode at **`~9–14 KB/s` (`~7–11 hours` for full 1 GB `enwik9`, well under the 50h Hutter limit!)**.
+- **Batch 3 — True Lazy Deferred Context Prefill + `.h100` Packed INT4 LM Archiver + Live C++ `PPMd O25` `tau` Pareto Sweep (`kaggle/test_speculative_cpp_dummy.py`, `5885cb6`, Kaggle Xeon 1 CPU Core):**
+  - **TEST B (Lazy Deferred Prefill vs Eager, INT4 `tau=0.90`, 128 KB warmup):** **100% BYTE-FOR-BYTE IDENTICAL `.b12` (`61,631 B`)!**
+    - `encode(int4, t=8)`: Lazy cut calls `512 → 419` (`9.78 B/call`, `19.3%` `lm_head` saved, `6.10s`, **`3.82×` vs FP32**)
+    - `naive(int4, lazy=1)`: Lazy cut calls `4,096 → 2,653` (**`-35.2%` calls**, **`35.4%` `lm_head` saved**, `14.55s`, **`1.60×` vs FP32** with ZERO rollbacks!)
+    - `spec(int4, K=8, mc=0.45, lazy=1)`: Cut calls `4,096 → 1,859` (**`-54.6%` calls**, `2.20 B/call`, `14.09s`, **`1.65×` vs FP32**)
+  - **TEST C (Live C++ `B12v4+O25` Causal `p_max` Pareto Sweep, 256 KB warmup + 512 KB measured real `bodies.bin`, scaled to 352 MB):**
+    - `tau=0.50`: `35.3%` gated, `19.15%` PPMd err, `15.59 MB` gated B12 bits (`~4.68 MB` est loss — too aggressive!)
+    - `tau=0.80`: `20.6%` gated, `6.02%` PPMd err, `3.52 MB` gated B12 bits (`~1.05 MB` est loss)
+    - **`tau=0.92` (Optimal Sweet Spot):** `13.9%` gated (`~17.5%` on warmed-up full 1 GB), **`2.66%` PPMd err (`97.34%` acc)**, ONLY **`1.21 MB`** gated B12 bits (**`~0.30–0.36 MB` est loss**)
+    - **`tau=0.94` (Ultra-Safe Max-Compression):** `12.3%` gated (`~16%` on full 1 GB), **`2.07%` PPMd err (`97.93%` acc)**, ONLY **`0.86 MB`** gated B12 bits (**`~0.20–0.26 MB` est loss**)
+  - **TEST D (Full Single-File `.h100` WITH Packed INT4 LM Weights + Lazy Prefill `b12v4_lm`):** `20,245 B` raw XML → `V20` + Side Squeeze v2 + `262,916 B` packed INT4 LM weights + `85 B` `b12v4_lm` bodies → single `.h100` → decompressed (`9.53 B/call`, `70.8%` `lm_head` saved) → **100% SHA-256 BIT-EXACT!**
 
 
