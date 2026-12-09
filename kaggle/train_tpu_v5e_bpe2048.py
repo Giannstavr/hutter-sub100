@@ -171,25 +171,29 @@ def prepare_or_load_bpe2048_dataset(
     if cur < total_n:
         train_spans.append((cur, total_n))
 
-    # 1) Fit raw-byte bijective BPE on 8 MB evenly sampled ONLY from `train_spans`
-    fit_total = min(8_000_000, sum(e - s for s, e in train_spans))
-    fit_chunks: list[str] = []
-    per_span = max(256, fit_total // max(len(train_spans), 1))
-    for s, e in train_spans:
-        take = min(per_span, e - s)
-        sl = np.array(bod_mm[s : s + take], dtype=np.uint8)
-        for j in range(0, len(sl), 128):
-            fit_chunks.append(_bytes_to_u(sl[j : j + 128]))
+    # 1) Reuse frozen tokenizer if already saved in ckpt_dir (100% identical token IDs on cross-hardware resume!)
+    if tok_path.exists():
+        tok = Tokenizer.from_file(str(tok_path))
+        print(f"[Stage 0] Reusing frozen tokenizer from {tok_path} (exact cross-hardware resume parity!)", flush=True)
+    else:
+        fit_total = min(8_000_000, sum(e - s for s, e in train_spans))
+        fit_chunks: list[str] = []
+        per_span = max(256, fit_total // max(len(train_spans), 1))
+        for s, e in train_spans:
+            take = min(per_span, e - s)
+            sl = np.array(bod_mm[s : s + take], dtype=np.uint8)
+            for j in range(0, len(sl), 128):
+                fit_chunks.append(_bytes_to_u(sl[j : j + 128]))
 
-    tok = Tokenizer(models.BPE())
-    trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        min_frequency=2,
-        initial_alphabet=_BYTE_TO_U,
-        show_progress=False,
-    )
-    tok.train_from_iterator(fit_chunks, trainer=trainer)
-    tok.save(str(tok_path))
+        tok = Tokenizer(models.BPE())
+        trainer = trainers.BpeTrainer(
+            vocab_size=vocab_size,
+            min_frequency=2,
+            initial_alphabet=_BYTE_TO_U,
+            show_progress=False,
+        )
+        tok.train_from_iterator(fit_chunks, trainer=trainer)
+        tok.save(str(tok_path))
 
     vocab = tok.get_vocab()
     id2b: list[bytes] = [b""] * len(vocab)
@@ -773,7 +777,8 @@ def main() -> None:
     # Paths & quick local CPU verification
     ap.add_argument("--data-dir", type=str, default="", help="Optional explicit path to enwik9-v20-prelm-1gb dir")
     ap.add_argument("--max-bytes", type=int, default=0, help="0 = ALL 352,001,901 bytes of bodies.bin!")
-    ap.add_argument("--out-dir", type=str, default="", help="Output dir (e.g. /content/drive/MyDrive/hutter_sub100/run1)")
+    ap.add_argument("--out-dir", type=str, default="", help="Output checkpoints dir (e.g. /content/drive/MyDrive/hutter_sub100/run1)")
+    ap.add_argument("--cache-dir", type=str, default="", help="Optional fast local SSD dir for bpe2048 .npy cache (e.g. /content/bpe2048_cache)")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--quick", action="store_true", help="Tiny local CPU smoke test verifying Stage 0 + 1 + 2 + early stop + checkpoints")
     args = ap.parse_args()
@@ -812,7 +817,7 @@ def main() -> None:
     else:
         base_work = REPO_ROOT / "runs" / "tpu_smoke"
     ckpt_dir = base_work / "checkpoints"
-    cache_dir = base_work / "bpe2048_cache"
+    cache_dir = Path(args.cache_dir) if args.cache_dir else (Path("/content/bpe2048_cache") if Path("/content").exists() else base_work / "bpe2048_cache")
 
     # Stage 0: Global BPE Tokenizer + Cached Arrays
     ds = prepare_or_load_bpe2048_dataset(

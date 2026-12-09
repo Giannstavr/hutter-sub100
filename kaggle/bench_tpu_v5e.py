@@ -210,10 +210,11 @@ def main() -> None:
         return
 
     print(f"\n=== {hw_name} UTILIZATION & MFU BENCHMARK (REAL `bpe_2048` SHAPES) ===", flush=True)
-    # Single-chip (v6e-1 32GB / H100 80GB) uses bs=64/128/256; 8-chip TPU v5e-8 uses bs=256/512!
+    # Single-chip L4 (24GB) uses bs=32/64; v6e-1/H100 (32-80GB) uses bs=128/256; 8-chip TPU v5e-8 uses bs=256/512!
     n_d = len(devs)
-    bs_med = 128 if n_d == 1 else 256
-    bs_big = 256 if n_d == 1 else 512
+    is_small_gpu = ("l4" in hw_name.lower() or "t4" in hw_name.lower())
+    bs_med = 32 if is_small_gpu else (128 if n_d == 1 else 256)
+    bs_big = 64 if is_small_gpu else (256 if n_d == 1 else 512)
     suite = [
         (f"C1_4x3_d512_c512_b{bs_big}_sc1",  TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big,  1, False),
         (f"C1_4x3_d512_c512_b{bs_big}_sc20", TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 20, False),
