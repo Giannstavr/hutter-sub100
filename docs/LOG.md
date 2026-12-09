@@ -123,4 +123,13 @@ All 1 GB runs executed on Kaggle CPU (`enwik9`, `sha256=159b85351e5f76e6...`). F
     - **`tau=0.94` (Ultra-Safe Max-Compression):** `12.3%` gated (`~16%` on full 1 GB), **`2.07%` PPMd err (`97.93%` acc)**, ONLY **`0.86 MB`** gated B12 bits (**`~0.20–0.26 MB` est loss**)
   - **TEST D (Full Single-File `.h100` WITH Packed INT4 LM Weights + Lazy Prefill `b12v4_lm`):** `20,245 B` raw XML → `V20` + Side Squeeze v2 + `262,916 B` packed INT4 LM weights + `85 B` `b12v4_lm` bodies → single `.h100` → decompressed (`9.53 B/call`, `70.8%` `lm_head` saved) → **100% SHA-256 BIT-EXACT!**
 
+### E. Phase 2 — First Real INT4 LM Training A/B on Frozen 1 GB `bodies.bin` (`kaggle/run_phase2_ab_gpu.py`, `00fb627`, Kaggle `2× T4`, 25 MB train / 1 MB held-out val)
+- **Setup:** `d=384, L=4, H=6/2, ff=1024, ctx=512`, `1.5` epochs, per-out-channel INT4 (`-7..7`) Proximal `RD-QAT` (`strength=0.0025`, 25% tail), locked `tau=0.90` gated loss masking.
+- **Results (True INT4 Weights Evaluated on Identical Held-Out `bodies.bin` Slice):**
+  - **`byte_masked` (`V=256`, `6.39M`, `1,144` steps, `157.7s`):** `Hard bpb=4.0264` | `wt=2.331 MB (2.85 b/p, 39.9% zeros)` | **Real C++ `B12v4+PPMd O25 @ tau=0.90`: `3.7377 → 3.1727 bpb_s` (`-15.12%`, `proj 352M bodies = 103.30 MB`!)**
+  - **`byte_kv_bypass` (`V=256`, 0-FLOP Embedding-KV Bypass, `1,144` steps):** `Hard bpb=4.5014` (`+0.475 bpb` worse!) | Real C++ `B12v4+O25`: `3.2948 bpb_s` (`+3.97 MB` worse!) → **DROPPED** (freezing gated anchor bytes at layer-0 starves deep context!).
+  - **`bpe_2048` (`V=2048`, `7.08M`, only `660` steps, `96.0s`):** **`Hard bpb=4.0145`** (already beat `byte_masked` with 43% fewer updates!) | `wt=2.450 MB (2.72 b/p)` | `1.807 B/tok`, `0.606×` CPU MACs!
+  - **`bpe_4096` (`V=4096`, `7.87M`, `597` steps):** `Hard bpb=4.0571` | `wt=2.754 MB` → **DROPPED** (strictly beaten by `bpe_2048` on both loss and weights).
+- **Next:** Run equal-steps (`2,000` steps) tiebreaker (`byte_masked` vs `bpe_2048` + exact `BytePrefixTrie`), BOTH through real C++ `B12v4+PPMd O25 @ tau=0.90`, then auto-run full stacked `DynamicEval TTT + B10 RetoMaton + B11 Fast-Weight Lane 4 + B12v4 + B14 BITLSTM-48 INT8` on the winner!
+
 

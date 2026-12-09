@@ -256,13 +256,14 @@ class Phase2LM(nn.Module):
         y_ids: torch.Tensor | None = None,
         loss_weights: torch.Tensor | None = None,
         gated_in_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        return_hidden: bool = False,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None] | tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """Forward pass.
 
         When `y_ids` is provided, computes weighted cross-entropy ONLY on tokens where
         `loss_weights > 0` (literally skipping `lm_head` on masked/gated positions!),
         returning `(loss, None)` for low-VRAM DataParallel training.
-        When `y_ids is None`, returns `(None, logits [B, T, V])`.
+        When `y_ids is None`, returns `(None, logits [B, T, V])`, or `(None, logits, norm_h)` if `return_hidden=True`.
         """
         B, T = x_ids.shape
         cos, sin = _build_rope(T, self.d_model // self.n_heads, x_ids.device)
@@ -273,7 +274,11 @@ class Phase2LM(nn.Module):
             h = blk(h, e0, cos, sin, gated_mask=g_mask)
 
         if y_ids is None:
-            return None, self._tied_head(self.norm_f(h))
+            hn = self.norm_f(h)
+            logits = self._tied_head(hn)
+            if return_hidden:
+                return None, logits, hn
+            return None, logits
 
         # Compute lm_head + CE ONLY on active positions (`loss_weights > 0`)!
         h_flat = h.reshape(-1, self.d_model)
@@ -442,6 +447,154 @@ def encode_bpe_with_byte_alignment(
 
 
 # ============================================================================
+# 3B. Strictly Causal BPE Prefix-Trie (`p_tok[V]` -> exact `p_byte[256]`)!
+# ============================================================================
+class BytePrefixTrie:
+    """Strictly causal Prefix Trie converting `[V]` BPE token probabilities into `[256]` byte probabilities.
+
+    At byte `j` of token `w` (prefix node `u`):
+      - Path 1 (continue inside a multi-byte token starting with `u`): byte `c` has mass `sum(p_tok[sub_toks[child(u, c)]])`.
+      - Path 2 (token ended at `u`, if `term_tok[u] >= 0` and `j > 0`): weight `p_tok[term_tok[u]]` distributed over
+        strictly causal byte continuation prior `p_root_prior[256]` (from causal byte counts BEFORE this byte!).
+      - Normalized over `mass(Path 1) + mass(Path 2)` -> 100% strictly causal, valid sum-to-1 byte distribution
+        requiring ZERO extra LM calls and plugging directly into C++ `B12v4 + PPMd O25` and `B10/B11`!
+    """
+
+    def __init__(self, id_to_bytes: list[bytes]) -> None:
+        self.id_to_bytes = id_to_bytes
+        self.V = len(id_to_bytes)
+        self.children: list[dict[int, int]] = [{}]
+        self.term_tok: list[int] = [-1]
+        self.sub_toks: list[list[int]] = [[]]
+
+        for tid, bs in enumerate(id_to_bytes):
+            u = 0
+            self.sub_toks[0].append(tid)
+            for b in bs:
+                nxt = self.children[u].get(b)
+                if nxt is None:
+                    nxt = len(self.children)
+                    self.children[u][b] = nxt
+                    self.children.append({})
+                    self.term_tok.append(-1)
+                    self.sub_toks.append([])
+                u = nxt
+                self.sub_toks[u].append(tid)
+            self.term_tok[u] = tid
+
+        # Precompute NumPy index arrays per node for fast vectorized subtree summation!
+        self.child_bytes: list[np.ndarray] = []
+        self.child_nodes: list[np.ndarray] = []
+        self.sub_toks_np: list[np.ndarray] = [np.array(st, dtype=np.int32) for st in self.sub_toks]
+        # Root map: direct 256-way mapping from token ID -> its first byte!
+        self.first_byte = np.array([bs[0] if bs else 0 for bs in id_to_bytes], dtype=np.int32)
+        for ch in self.children:
+            if ch:
+                ks = sorted(ch.keys())
+                self.child_bytes.append(np.array(ks, dtype=np.int32))
+                self.child_nodes.append(np.array([ch[k] for k in ks], dtype=np.int32))
+            else:
+                self.child_bytes.append(np.empty(0, dtype=np.int32))
+                self.child_nodes.append(np.empty(0, dtype=np.int32))
+
+    def token_probs_to_byte_probs(
+        self,
+        tok_ids: np.ndarray,
+        tok_probs_f32: np.ndarray,     # [M, V] predicting tok_ids[0..M-1] (index 0 can be uniform)
+        tok_hiddens_f16: np.ndarray | None,  # [M, D] fp16/fp32
+        max_bytes: int,
+    ) -> tuple[np.ndarray, np.ndarray | None, float]:
+        """Convert `[M, V]` token probs into 100% strictly causal, zero-leakage `[N, 256]` byte probs!
+
+        At token boundaries (`j == 0`), carries forward the previous token's ending node `u_prev`
+        and distribution `pt_prev` so any un-paid boundary decision (`mass_children(u_prev)` vs
+        `p_tok_prev[term_tok[u_prev]]`) is PAID IN FULL at byte `j == 0` via exact telescoping:
+            P(c) = [PathA_continue(u_prev, c) + p_end_prev * P_root(pt_new, c)] / mass(u_prev)
+        Guarantees 100% zero future leakage and exact decoder-side reproducibility!
+        """
+        out_u16 = np.empty((max_bytes, 256), dtype=np.uint16)
+        out_h = (
+            np.empty((max_bytes, tok_hiddens_f16.shape[1]), dtype=np.float16)
+            if tok_hiddens_f16 is not None
+            else None
+        )
+        counts = np.ones(256, dtype=np.float64)
+        tot_cnt = 256.0
+        tot_bits = 0.0
+        b_pos = 0
+        eps_floor = 1e-6
+
+        u_prev = 0
+        pt_prev: np.ndarray | None = None
+
+        for ti in range(len(tok_ids)):
+            if b_pos >= max_bytes:
+                break
+            tid = int(tok_ids[ti])
+            bs = self.id_to_bytes[tid]
+            pt = tok_probs_f32[ti]  # [V]
+            ht = tok_hiddens_f16[ti] if tok_hiddens_f16 is not None else None
+
+            u = 0
+            for j, true_b in enumerate(bs):
+                if b_pos >= max_bytes:
+                    break
+                if j == 0:
+                    p_root = np.bincount(self.first_byte, weights=pt, minlength=256).astype(np.float64)
+                    # Pay full boundary mass if previous token ended at an internal trie node (`u_prev` has children)!
+                    if pt_prev is not None and u_prev > 0 and len(self.child_nodes[u_prev]) > 0:
+                        p_a = np.zeros(256, dtype=np.float64)
+                        mass_ch = 0.0
+                        for cb, cn in zip(self.child_bytes[u_prev], self.child_nodes[u_prev]):
+                            m = float(pt_prev[self.sub_toks_np[cn]].sum())
+                            p_a[cb] = m
+                            mass_ch += m
+                        t_end_prev = self.term_tok[u_prev]
+                        p_end_prev = float(pt_prev[t_end_prev]) if t_end_prev >= 0 else 0.0
+                        tot_m = mass_ch + p_end_prev
+                        if tot_m > 1e-12:
+                            p_b = (p_a + p_end_prev * p_root) / tot_m
+                        else:
+                            p_b = p_root
+                    else:
+                        p_b = p_root
+                else:
+                    p_b = np.zeros(256, dtype=np.float64)
+                    mass_ch = 0.0
+                    for cb, cn in zip(self.child_bytes[u], self.child_nodes[u]):
+                        m = float(pt[self.sub_toks_np[cn]].sum())
+                        p_b[cb] = m
+                        mass_ch += m
+                    t_end = self.term_tok[u]
+                    p_end = float(pt[t_end]) if t_end >= 0 else 0.0
+                    tot_m = mass_ch + p_end
+                    if p_end > 0.0:
+                        p_b += p_end * (counts / tot_cnt)
+                    if tot_m > 1e-12:
+                        p_b /= tot_m
+                    else:
+                        p_b = counts / tot_cnt
+
+                p_b = (1.0 - 256.0 * eps_floor) * p_b + eps_floor
+                p_b /= p_b.sum()
+                tot_bits += -math.log2(max(float(p_b[true_b]), 1e-12))
+                out_u16[b_pos] = np.clip(np.rint(p_b * 65535.0), 1.0, 65535.0).astype(np.uint16)
+                if out_h is not None and ht is not None:
+                    out_h[b_pos] = ht
+
+                counts[true_b] += 1.0
+                tot_cnt += 1.0
+                u = self.children[u][true_b]
+                b_pos += 1
+
+            u_prev = u
+            pt_prev = pt
+
+        trie_bpb = tot_bits / max(b_pos, 1)
+        return out_u16[:b_pos], (out_h[:b_pos] if out_h is not None else None), trie_bpb
+
+
+# ============================================================================
 # 4. Training & Exact Held-Out INT4 Evaluation Engine
 # ============================================================================
 @dataclass
@@ -456,6 +609,7 @@ class ArmResult:
     train_kb_s: float
     val_bpb_hybrid: float       # Apples-to-apples: INT4 LM on active tokens + exact B12v4/PPMd bits on gated tokens!
     val_bpb_all_lm: float       # Raw standalone INT4 LM bpb over ALL val bytes
+    val_bpb_trie_byte: float    # Causal Prefix-Trie standalone byte bpb (equals val_bpb_all_lm for V=256)
     val_bpb_hard_byte: float    # Exact INT4 LM bits per active (non-gated) byte
     val_bpb_b12_prelm: float    # Real C++ B12v4+PPMd O25 alone on val slice (0 if no g++)
     val_bpb_b12_fused: float    # Real C++ B12v4+PPMd O25 + INT4 LM (tau=0.90) on val slice (0 if no g++)
@@ -465,6 +619,7 @@ class ArmResult:
     zero_frac: float
     proj_hybrid_mdl_mb: float   # 352M * val_bpb_hybrid / 8 + 2*weight_mb + vocab_mb
     proj_fused_bodies_mb: float # Projected 352M fused B12v4+PPMd+LM bodies MB (if measured)
+    proj_fused_mdl_mb: float    # proj_fused_bodies_mb + 2*weight_mb + vocab_mb (TRUE winner metric!)
     rel_cpu_macs: float
 
 
@@ -488,14 +643,13 @@ def evaluate_int4_exact(
     batch_size: int,
     device: torch.device,
     return_byte_probs_n: int = 0,
-) -> tuple[float, float, float, np.ndarray | None]:
+    trie: BytePrefixTrie | None = None,
+    collect_hiddens: bool = False,
+) -> tuple[float, float, float, float, np.ndarray | None, np.ndarray | None]:
     """Evaluate exact held-out lossless `bpb_s` using TRUE per-out-channel INT4 weights!
 
-    Returns `(bpb_hybrid, bpb_all_lm, bpb_hard_per_byte, probs_out)`:
-      - `bpb_hybrid`: INT4 LM bits on active (`!gated`) tokens + exact `B12v4/PPMd` bits on gated tokens,
-        divided by `val_raw_bytes` (100% apples-to-apples across V=256 and BPE V=2048/4096!).
-      - `bpb_all_lm`: raw standalone LM bits across ALL tokens / `val_raw_bytes`.
-      - `bpb_hard_per_byte`: INT4 LM bits on active tokens / total bytes inside active tokens.
+    Supports BOTH V=256 (direct byte probs) AND BPE V>256 (via `BytePrefixTrie` strictly causal byte probs!).
+    Returns `(bpb_hybrid, bpb_all_lm, bpb_hard_per_byte, trie_byte_bpb, byte_probs_u16, byte_hiddens_fp16)`.
     """
     model.eval()
     prev_qat = model.qat_active
@@ -508,10 +662,31 @@ def evaluate_int4_exact(
     total_bits_hard = 0.0
     total_hard_bytes = 0
 
-    collect_probs = return_byte_probs_n > 0 and model.vocab_size == 256
-    probs_out = np.zeros((min(return_byte_probs_n, n_tok), 256), dtype=np.uint16) if collect_probs else None
+    want_bytes = min(return_byte_probs_n, val_raw_bytes) if return_byte_probs_n > 0 else 0
+    is_bpe = model.vocab_size > 256
+    collect_probs = want_bytes > 0 and (not is_bpe or trie is not None)
+
+    probs_out: np.ndarray | None = None
+    hiddens_out: np.ndarray | None = None
+    tok_probs_buf: np.ndarray | None = None
+    tok_h_buf: np.ndarray | None = None
+    n_tok_need = 0
+
     if collect_probs:
-        probs_out[0, :] = 256  # uniform prior for byte 0
+        if not is_bpe:
+            n_tok_need = min(want_bytes, n_tok)
+            probs_out = np.zeros((n_tok_need, 256), dtype=np.uint16)
+            probs_out[0, :] = 256  # uniform prior for byte 0
+            if collect_hiddens:
+                hiddens_out = np.zeros((n_tok_need, model.d_model), dtype=np.float16)
+        else:
+            # Find exact number of BPE tokens covering `want_bytes`
+            cum_b = np.cumsum(val_tok_lens)
+            n_tok_need = int(np.searchsorted(cum_b, want_bytes, side="left")) + 1
+            n_tok_need = min(n_tok_need, n_tok)
+            tok_probs_buf = np.full((n_tok_need, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32)
+            if collect_hiddens:
+                tok_h_buf = np.zeros((n_tok_need, model.d_model), dtype=np.float16)
 
     windows: list[tuple[int, int, int]] = []
     pos = 0
@@ -540,8 +715,13 @@ def evaluate_int4_exact(
         yt = torch.from_numpy(yb).to(device)
         gt = torch.from_numpy(gb).to(device) if model.kv_bypass else None
 
+        need_h_now = collect_probs and collect_hiddens and any((s + 1 + sc_st) < n_tok_need for s, e, sc_st in chunk)
         with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
-            _, logits = model(xt, y_ids=None, gated_in_mask=gt)
+            if need_h_now:
+                _, logits, hn = model(xt, y_ids=None, gated_in_mask=gt, return_hidden=True)
+            else:
+                _, logits = model(xt, y_ids=None, gated_in_mask=gt, return_hidden=False)
+                hn = None
         logp = F.log_softmax(logits.float(), dim=-1)
         bits_tok = (-logp.gather(-1, yt.unsqueeze(-1)).squeeze(-1).cpu().numpy()) * inv_ln2
 
@@ -562,20 +742,34 @@ def evaluate_int4_exact(
             if sl_g_tgt.any():
                 total_bits_hybrid += float(sl_ppmd_b[sl_g_tgt].sum())
 
-            if collect_probs and probs_out is not None:
+            if collect_probs:
                 tgt_start = s + 1 + sc_st
-                tgt_end = min(e + 1, len(probs_out))
+                tgt_end = min(e + 1, n_tok_need)
                 if tgt_start < tgt_end:
                     take = tgt_end - tgt_start
                     p_f32 = torch.exp(logp[bi, sc_st : sc_st + take]).cpu().numpy()
-                    q_u16 = np.clip(np.rint(np.clip(p_f32, 0.0, 1.0) * 65535.0), 1.0, 65535.0).astype(np.uint16)
-                    probs_out[tgt_start:tgt_end] = q_u16
+                    if not is_bpe and probs_out is not None:
+                        q_u16 = np.clip(np.rint(np.clip(p_f32, 0.0, 1.0) * 65535.0), 1.0, 65535.0).astype(np.uint16)
+                        probs_out[tgt_start:tgt_end] = q_u16
+                        if hn is not None and hiddens_out is not None:
+                            hiddens_out[tgt_start:tgt_end] = hn[bi, sc_st : sc_st + take].detach().cpu().to(torch.float16).numpy()
+                    elif is_bpe and tok_probs_buf is not None:
+                        tok_probs_buf[tgt_start:tgt_end] = p_f32
+                        if hn is not None and tok_h_buf is not None:
+                            tok_h_buf[tgt_start:tgt_end] = hn[bi, sc_st : sc_st + take].detach().cpu().to(torch.float16).numpy()
 
     model.set_qat(prev_qat)
     bpb_hybrid = total_bits_hybrid / max(val_raw_bytes, 1)
     bpb_all_lm = total_bits_all_lm / max(val_raw_bytes, 1)
     bpb_hard_byte = total_bits_hard / max(total_hard_bytes, 1)
-    return bpb_hybrid, bpb_all_lm, bpb_hard_byte, probs_out
+    trie_bpb = bpb_all_lm
+
+    if collect_probs and is_bpe and trie is not None and tok_probs_buf is not None:
+        probs_out, hiddens_out, trie_bpb = trie.token_probs_to_byte_probs(
+            val_ids[:n_tok_need], tok_probs_buf, tok_h_buf, max_bytes=want_bytes
+        )
+
+    return bpb_hybrid, bpb_all_lm, bpb_hard_byte, trie_bpb, probs_out, hiddens_out
 
 
 def maybe_eval_cpp_b12_fusion(
@@ -638,6 +832,379 @@ def maybe_eval_cpp_b12_fusion(
         return prelm_bpb, fused_bpb
 
 
+# ============================================================================
+# 5. Full Stacked Post-LM Repo Pipeline on the A/B Winner
+#    (DynamicEval TTT -> B10 RetoMaton + B11 Fast-Weight -> B12v4+O25 -> B14 BITLSTM-48)
+# ============================================================================
+def _materialize_int4_weights_inplace(model: Phase2LM) -> None:
+    """Replace FP32 weights permanently with exact dequantized per-out-channel INT4 (-7..7) values."""
+    with torch.no_grad():
+        for m in model.modules():
+            if isinstance(m, OutChQATLinear):
+                wq, _, _ = quantize_per_out_channel_i4(m.weight)
+                m.weight.copy_(wq)
+        wq_e, _, _ = quantize_per_out_channel_i4(model.emb.weight)
+        model.emb.weight.copy_(wq_e)
+    model.set_qat(False)
+
+
+def run_dynamic_eval_ttt(
+    base_model: Phase2LM,
+    val_ids: np.ndarray,
+    val_tok_lens: np.ndarray,
+    eval_bytes: int,
+    ctx_len: int,
+    device: torch.device,
+    trie: BytePrefixTrie | None = None,
+    chunk_toks: int = 64,
+    ttt_lr: float = 1.5e-4,
+    ttt_decay: float = 0.999,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Strictly causal 0-byte RMSProp Dynamic Evaluation (Krause et al. 2018 / `online_ttt.py`).
+
+    Starts from EXACT dequantized INT4 weights, adapts top 2 blocks + norm_f + head_bias online:
+      1. Score chunk `c` FIRST using current adapted weights (100% strictly causal!).
+      2. Take 1 RMSProp-preconditioned gradient step on chunk `c` with L2 decay toward INT4 anchor.
+    Returns `(byte_probs_u16 [N, 256], byte_logits_fp16 [N, 256], byte_hiddens_fp16 [N, D], standalone_bpb)`.
+    """
+    import copy
+
+    ttt_model = copy.deepcopy(base_model).to(device)
+    _materialize_int4_weights_inplace(ttt_model)
+    ttt_model.eval()
+
+    # Select top 2 blocks + norm_f + head_bias for fast online adaptation
+    adapt_params: list[nn.Parameter] = []
+    for p in ttt_model.parameters():
+        p.requires_grad_(False)
+    for blk in ttt_model.blocks[-2:]:
+        for p in blk.parameters():
+            p.requires_grad_(True)
+            adapt_params.append(p)
+    for p in list(ttt_model.norm_f.parameters()) + [ttt_model.head_bias]:
+        p.requires_grad_(True)
+        adapt_params.append(p)
+
+    anchors = [p.detach().clone() for p in adapt_params]
+    rms_v = [torch.full_like(p, 1e-4) for p in adapt_params]
+
+    is_bpe = ttt_model.vocab_size > 256
+    if not is_bpe:
+        n_tok_need = min(eval_bytes, len(val_ids))
+    else:
+        cum_b = np.cumsum(val_tok_lens)
+        n_tok_need = min(int(np.searchsorted(cum_b, eval_bytes, side="left")) + 1, len(val_ids))
+
+    tok_probs_buf = np.full((n_tok_need, ttt_model.vocab_size), 1.0 / ttt_model.vocab_size, dtype=np.float32)
+    tok_h_buf = np.zeros((n_tok_need, ttt_model.d_model), dtype=np.float16)
+
+    # Strictly causal chunk-by-chunk forward + RMSProp update over tokens [1 .. n_tok_need - 1]
+    pos = 0
+    while pos < n_tok_need - 1:
+        end = min(pos + chunk_toks, n_tok_need - 1)
+        win_start = max(0, end - ctx_len)
+        xb = torch.from_numpy(val_ids[win_start:end].astype(np.int64)).unsqueeze(0).to(device)
+        yb = torch.from_numpy(val_ids[win_start + 1 : end + 1].astype(np.int64)).unsqueeze(0).to(device)
+        sc_off = pos - win_start
+        c_len = end - pos
+
+        ttt_model.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+            _, logits, hn = ttt_model(xb, y_ids=None, return_hidden=True)
+            logits_c = logits[0, sc_off : sc_off + c_len].float()
+            targets_c = yb[0, sc_off : sc_off + c_len]
+            loss = F.cross_entropy(logits_c, targets_c)
+
+        # 1) Record strictly causal predictions BEFORE updating weights!
+        with torch.no_grad():
+            p_c = F.softmax(logits_c, dim=-1).cpu().numpy()
+            tok_probs_buf[pos + 1 : end + 1] = p_c
+            tok_h_buf[pos + 1 : end + 1] = hn[0, sc_off : sc_off + c_len].detach().cpu().to(torch.float16).numpy()
+
+        # 2) Causal RMSProp online step with gentle pull back to INT4 anchor
+        loss.backward()
+        with torch.no_grad():
+            torch.nn.utils.clip_grad_norm_(adapt_params, 1.0)
+            for p, anc, v in zip(adapt_params, anchors, rms_v):
+                if p.grad is None:
+                    continue
+                g = p.grad.float()
+                v.mul_(0.95).addcmul_(g, g, value=0.05)
+                p.data.mul_(ttt_decay).add_(anc, alpha=1.0 - ttt_decay)
+                p.data.sub_(ttt_lr * g / (v.sqrt() + 1e-4))
+
+        pos = end
+
+    if is_bpe:
+        assert trie is not None
+        byte_u16, byte_h_fp16, bpb = trie.token_probs_to_byte_probs(
+            val_ids[:n_tok_need], tok_probs_buf, tok_h_buf, max_bytes=eval_bytes
+        )
+        p_f32 = np.clip(byte_u16.astype(np.float32) / 65535.0, 1e-6, 1.0)
+        byte_logits_fp16 = np.log(p_f32).astype(np.float16)
+    else:
+        n_b = n_tok_need
+        byte_u16 = np.clip(np.rint(np.clip(tok_probs_buf, 0.0, 1.0) * 65535.0), 1.0, 65535.0).astype(np.uint16)
+        byte_logits_fp16 = np.log(np.clip(tok_probs_buf, 1e-6, 1.0)).astype(np.float16)
+        byte_h_fp16 = tok_h_buf
+        p_true = np.clip(tok_probs_buf[np.arange(n_b), val_ids[:n_b]], 1e-9, 1.0)
+        bpb = float((-np.log2(p_true)).mean())
+
+    return byte_u16, byte_logits_fp16, byte_h_fp16, bpb
+
+
+def run_full_stack_on_winner(
+    winner_res: ArmResult,
+    winner_model: Phase2LM,
+    winner_val_ids: np.ndarray,
+    winner_val_lens: np.ndarray,
+    winner_trie: BytePrefixTrie | None,
+    val_bytes_raw: np.ndarray,
+    stack_eval_bytes: int,
+    ctx_len: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Run EVERY post-LM module in the repo on top of the A/B winner on held-out val!
+
+    Waterfall (100% strictly causal + zero-leakage B14 split):
+      Stage 0: Pre-LM C++ B12v4-64L + Streaming PPMd O25
+      Stage 1: + Winning INT4 LM (tau=0.90)
+      Stage 2: + 0-Byte DynamicEval Online TTT (RMSProp chunk=64) -> C++ B12v4+PPMd @ tau=0.90
+      Stage 3: + 0-Byte Brick B10 (RetoMaton SEMCACHE 8K Exact + 4x11b LSH) + Brick B11 (Fast-Weight Lane 4)
+      Stage 4: + Full C++ B12v4-64L + PPMd O25 + B10 Lane 0 + B11 Lane 4 (with 32-dim bit_feats trace!)
+      Stage 5: + Brick B14 Continuous BITLSTM-48 INT8 (~19 KB, ZERO-LEAKAGE split: train 1st half, eval 2nd half!)
+    """
+    import ctypes
+    import shutil
+    from src.codec.layer4_b12_b14 import (
+        RichContinuousBitLSTM,
+        _quantize_bitlstm_int8,
+        compile_layer4_cpp,
+        run_layer4_b12_b13,
+    )
+    from src.codec.speculative_codec import CppB12V4Session
+    from src.lm.layer3_b10_b11 import run_layer3_b10_b11
+
+    n = min(stack_eval_bytes, len(val_bytes_raw))
+    raw_np = np.ascontiguousarray(val_bytes_raw[:n], dtype=np.uint8)
+    raw_bytes = raw_np.tobytes()
+
+    print("\n" + "=" * 100, flush=True)
+    print(f"FULL REPO STACK WATERFALL ON A/B WINNER: `{winner_res.name}` (V={winner_res.vocab_size}, {n:,d} B held-out val)", flush=True)
+    print("=" * 100, flush=True)
+
+    has_cxx = bool(shutil.which("g++") or shutil.which("clang++"))
+    summary: dict[str, Any] = {"winner": winner_res.name, "eval_bytes": n}
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        so = compile_layer4_cpp(work, REPO_ROOT) if has_cxx else None
+
+        # Stage 2: 0-Byte DynamicEval Online TTT on winning INT4 model!
+        t_ttt = time.perf_counter()
+        ttt_u16, ttt_logits_fp16, ttt_h_fp16, ttt_lm_bpb = run_dynamic_eval_ttt(
+            winner_model,
+            val_ids=winner_val_ids,
+            val_tok_lens=winner_val_lens,
+            eval_bytes=n,
+            ctx_len=ctx_len,
+            device=device,
+            trie=winner_trie,
+            chunk_toks=64,
+            ttt_lr=1.5e-4,
+            ttt_decay=0.999,
+        )
+        print(
+            f"  [Stage 2: DynamicEval TTT (0 B)] Standalone byte bpb: {winner_res.val_bpb_trie_byte:.4f} -> "
+            f"{ttt_lm_bpb:.4f} ({ttt_lm_bpb - winner_res.val_bpb_trie_byte:+.4f} bpb) in {time.perf_counter()-t_ttt:.1f}s",
+            flush=True,
+        )
+        summary["ttt_standalone_bpb"] = ttt_lm_bpb
+
+        # Stage 3: Brick B10 (RetoMaton SEMCACHE 8K Exact + 4x11b LSH) + Brick B11 (Fast-Weight Head Lane 4)!
+        t_l3 = time.perf_counter()
+        l3 = run_layer3_b10_b11(
+            logits_cpu_fp16=torch.from_numpy(ttt_logits_fp16),
+            hidden_cpu_fp16=torch.from_numpy(ttt_h_fp16),
+            targets_cpu=torch.from_numpy(raw_np),
+            device=device,
+            enable_b10=True,
+            enable_b11=True,
+            use_lsh=True,
+            chunk_size=64,
+            export_fw_u16=True,
+            cpp_so=so,
+        )
+        print(
+            f"  [Stage 3: B10 RetoMaton + B11 FW (0 B)] LM+TTT={l3.base_lm_bpb:.4f} -> B10={l3.b10_retomaton_bpb:.4f} | "
+            f"B11_FW={l3.b11_fw_bpb:.4f} | Combined={l3.combined_bpb:.4f} "
+            f"(follower_hit={100*l3.follower_hit_rate:.1f}%, {time.perf_counter()-t_l3:.1f}s)",
+            flush=True,
+        )
+        summary["b10_bpb"] = l3.b10_retomaton_bpb
+        summary["b11_fw_bpb"] = l3.b11_fw_bpb
+        summary["l3_combined_bpb"] = l3.combined_bpb
+
+        if so is None:
+            print("  [Note] No g++/clang++ found locally — skipping C++ Stage 0/4/5 (runs automatically on Kaggle!).", flush=True)
+            return summary
+
+        # Stage 0: Pre-LM C++ B12v4-64L + PPMd O25 baseline on exact same `n` bytes
+        r0 = run_layer4_b12_b13(
+            raw_np, lm_probs_u16=None, fw_probs_u16=None,
+            adaptive_tau=7.5, table_bits=20, trace_n_bytes=0,
+            work_dir=work, repo_root=REPO_ROOT,
+            stream_ppmd_order=25, stream_ppmd_mem_mb=512,
+        )
+        prelm_bpb = r0.sse2_bpb
+        summary["stage0_prelm_bpb"] = prelm_bpb
+        scale_mb = 121.693705 / max(prelm_bpb, 1e-6)
+        print(f"  [Stage 0: Pre-LM B12v4+PPMd O25]        {prelm_bpb:.4f} bpb_s  | proj 352M bodies = 121.69 MB", flush=True)
+
+        # Stage 2B: C++ B12v4 + PPMd O25 + LM+TTT at locked tau=0.90!
+        s_ttt = CppB12V4Session(
+            so, is_decode=False, expected_n=n, out_ac_path=work / "ttt_tau90.b12",
+            has_lm_mode=True, ppmd_order=25, ppmd_mem_mb=512, table_bits=20,
+        )
+        for i in range(n):
+            _, pm = s_ttt.peek_ppmd()
+            s_ttt.encode_byte(raw_bytes[i], None if pm >= 0.90 else ttt_u16[i])
+        ac_ttt = s_ttt.finish_enc()
+        s_ttt.close()
+        bpb_s2 = len(ac_ttt) * 8.0 / n
+        summary["stage2_ttt_b12_tau90_bpb"] = bpb_s2
+        print(
+            f"  [Stage 2: + INT4 LM + TTT @ tau=0.90]   {bpb_s2:.4f} bpb_s  | proj 352M bodies = {bpb_s2*scale_mb:6.2f} MB "
+            f"({100*(bpb_s2/prelm_bpb - 1):+.2f}%)",
+            flush=True,
+        )
+
+        # Stage 4: Full C++ B12v4-64L + PPMd O25 + B10 Lane 0 + B11 Lane 4 (with 32-dim bit_feats trace for B14!)
+        r4 = run_layer4_b12_b13(
+            raw_np,
+            lm_probs_u16=l3.lm_probs_u16,
+            fw_probs_u16=l3.fw_probs_u16,
+            adaptive_tau=7.5,
+            table_bits=20,
+            trace_start_byte=0,
+            trace_n_bytes=n,
+            work_dir=work,
+            repo_root=REPO_ROOT,
+            stream_ppmd_order=25,
+            stream_ppmd_mem_mb=512,
+            out_ac_path=work / "stage4_full.b12",
+        )
+        bpb_s4 = r4.ac_bytes * 8.0 / n if r4.ac_bytes > 0 else r4.sse2_bpb
+        summary["stage4_full_b12_b10_b11_bpb"] = bpb_s4
+        print(
+            f"  [Stage 4: + B10 + B11 Lane4 + B12v4]    {bpb_s4:.4f} bpb_s  | proj 352M bodies = {bpb_s4*scale_mb:6.2f} MB "
+            f"({100*(bpb_s4/prelm_bpb - 1):+.2f}% | real .b12={r4.ac_bytes:,d} B)",
+            flush=True,
+        )
+
+        # Stage 5: Brick B14 Continuous BITLSTM-48 INT8 (~19 KB) — ZERO-LEAKAGE HELD-OUT SPLIT!
+        # Train with Stateful TBPTT on first half of bit trace, evaluate continuously (no-reset!) on second half!
+        if r4.bit_feats is not None and r4.bit_targets is not None:
+            t_b14 = time.perf_counter()
+            n_bits, in_dim = r4.bit_feats.shape
+            half = (n_bits // 2 // 512) * 512
+            if half >= 4096:
+                X_tr = r4.bit_feats[:half]
+                Y_tr = r4.bit_targets[:half]
+                S_tr = r4.bit_skipped[:half] if r4.bit_skipped is not None else None
+                X_va = np.ascontiguousarray(r4.bit_feats[half:], dtype=np.float32)
+                Y_va = np.ascontiguousarray(r4.bit_targets[half:], dtype=np.uint8)
+                S_va = np.ascontiguousarray(r4.bit_skipped[half:], dtype=np.uint8) if r4.bit_skipped is not None else None
+
+                # Base SSE2 bpb on held-out second half
+                resid_col = 19
+                base_va_bpb = float(
+                    F.binary_cross_entropy_with_logits(
+                        torch.from_numpy(X_va[:, resid_col]),
+                        torch.from_numpy(Y_va.astype(np.float32)),
+                    ).item() / math.log(2.0)
+                ) * 8.0
+
+                n_streams = 16
+                tbptt_len = 512
+                st_len = (len(X_tr) // (n_streams * tbptt_len)) * tbptt_len
+                used = n_streams * st_len
+                X_st = torch.from_numpy(X_tr[:used].reshape(n_streams, st_len, in_dim))
+                Y_st = torch.from_numpy(Y_tr[:used].reshape(n_streams, st_len).astype(np.float32))
+                M_st = (
+                    torch.from_numpy((1.0 - S_tr[:used].astype(np.float32)).reshape(n_streams, st_len))
+                    if S_tr is not None
+                    else torch.ones((n_streams, st_len), dtype=torch.float32)
+                )
+
+                b14 = RichContinuousBitLSTM(in_dim=in_dim, hidden_dim=48, resid_col=resid_col).to(device)
+                n_chunks = st_len // tbptt_len
+                b14_epochs = 4
+                opt14 = torch.optim.AdamW(b14.parameters(), lr=3e-3, weight_decay=1e-4)
+                sch14 = torch.optim.lr_scheduler.CosineAnnealingLR(opt14, T_max=max(1, b14_epochs * n_chunks), eta_min=1e-4)
+                b14.train()
+                for _ in range(b14_epochs):
+                    st = None
+                    for c in range(n_chunks):
+                        xb = X_st[:, c * tbptt_len : (c + 1) * tbptt_len, :].to(device)
+                        yb = Y_st[:, c * tbptt_len : (c + 1) * tbptt_len].to(device)
+                        mb = M_st[:, c * tbptt_len : (c + 1) * tbptt_len].to(device)
+                        opt14.zero_grad(set_to_none=True)
+                        lg, st = b14(xb, st)
+                        st = (st[0].detach(), st[1].detach())
+                        loss14 = (F.binary_cross_entropy_with_logits(lg, yb, reduction="none") * mb).sum() / mb.sum().clamp(min=1.0)
+                        loss14.backward()
+                        torch.nn.utils.clip_grad_norm_(b14.parameters(), 1.0)
+                        opt14.step()
+                        sch14.step()
+
+                qw, lz_b14 = _quantize_bitlstm_int8(b14)
+                lib = ctypes.CDLL(str(so))
+                f32_p = ctypes.POINTER(ctypes.c_float)
+                u8_p = ctypes.POINTER(ctypes.c_uint8)
+                lib.run_bitlstm_continuous_avx2.argtypes = [
+                    f32_p, u8_p, u8_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    f32_p, f32_p, f32_p, f32_p, ctypes.c_float,
+                ]
+                lib.run_bitlstm_continuous_avx2.restype = ctypes.c_double
+                tot_bits_b14 = lib.run_bitlstm_continuous_avx2(
+                    X_va.ctypes.data_as(f32_p),
+                    Y_va.ctypes.data_as(u8_p),
+                    S_va.ctypes.data_as(u8_p) if S_va is not None else None,
+                    ctypes.c_int64(len(X_va)), ctypes.c_int(in_dim), ctypes.c_int(48), ctypes.c_int(resid_col),
+                    np.ascontiguousarray(qw["W_ih"], dtype=np.float32).ctypes.data_as(f32_p),
+                    np.ascontiguousarray(qw["W_hh"], dtype=np.float32).ctypes.data_as(f32_p),
+                    np.ascontiguousarray(qw["bias"], dtype=np.float32).ctypes.data_as(f32_p),
+                    np.ascontiguousarray(qw["W_out"], dtype=np.float32).ctypes.data_as(f32_p),
+                    ctypes.c_float(float(qw["b_out"])),
+                )
+                b14_va_bpb = float((tot_bits_b14 / len(X_va)) * 8.0)
+                delta_b14 = b14_va_bpb - base_va_bpb
+                final_bpb = bpb_s4 + delta_b14
+                proj_bodies_final = final_bpb * scale_mb
+                proj_total_1gb = proj_bodies_final + 15.614 + 2.0 * winner_res.weight_mb_best + winner_res.vocab_mb + 2.0 * (lz_b14 / 1e6)
+                summary["stage5_b14_delta_bpb"] = delta_b14
+                summary["stage5_b14_wt_bytes"] = lz_b14
+                summary["stage5_final_bpb"] = final_bpb
+                summary["proj_1gb_total_mb"] = proj_total_1gb
+                print(
+                    f"  [Stage 5: + B14 BITLSTM-48 INT8 ({lz_b14/1000:.1f} KB)] "
+                    f"held-out delta={delta_b14:+.4f} bpb -> FINAL={final_bpb:.4f} bpb_s | "
+                    f"proj 352M bodies={proj_bodies_final:6.2f} MB ({time.perf_counter()-t_b14:.1f}s)",
+                    flush=True,
+                )
+                print("-" * 100, flush=True)
+                print(
+                    f"  ==> PROJECTED 1 GB enwik9 TOTAL (ONLY 25 MB 2k-step LM + FULL REPO STACK!):\n"
+                    f"      bodies={proj_bodies_final:.2f} MB + sides=15.61 MB + 2xLM_wt={2*winner_res.weight_mb_best:.2f} MB "
+                    f"+ vocab={winner_res.vocab_mb:.2f} MB + 2xB14={2*lz_b14/1e6:.3f} MB = **{proj_total_1gb:.2f} MB**",
+                    flush=True,
+                )
+                print("=" * 100, flush=True)
+
+    return summary
+
+
 def run_one_arm(
     name: str,
     vocab_size: int,
@@ -654,7 +1221,8 @@ def run_one_arm(
     args: argparse.Namespace,
     device: torch.device,
     b12_cache: dict[str, Any],
-) -> ArmResult:
+    trie: BytePrefixTrie | None = None,
+) -> tuple[ArmResult, Phase2LM]:
     print(f"\n{'='*86}", flush=True)
     print(
         f"[ARM: {name}] V={vocab_size} | kv_bypass={kv_bypass} | "
@@ -684,9 +1252,12 @@ def run_one_arm(
     ctx = args.ctx_len
     bs = args.batch_size
     n_train_toks = len(train_ids)
-    # Number of optimizer steps for `args.epochs` full passes over the token stream!
+    # Number of optimizer steps: `--equal-steps` overrides epochs for fair tiebreaker convergence!
     toks_per_step = bs * ctx
-    total_steps = max(10, int(round(args.epochs * n_train_toks / toks_per_step)))
+    if args.equal_steps > 0:
+        total_steps = args.equal_steps
+    else:
+        total_steps = max(10, int(round(args.epochs * n_train_toks / toks_per_step)))
     if args.max_steps > 0:
         total_steps = min(total_steps, args.max_steps)
     qat_start_step = int(round(total_steps * 0.75))
@@ -770,9 +1341,9 @@ def run_one_arm(
     train_bytes_seen = total_steps * bs * ctx * (len(val_bytes_raw) / max(len(val_ids), 1))
     train_kb_s = (train_bytes_seen / 1000.0) / max(train_sec, 1e-6)
 
-    # Exact INT4 Held-Out Validation
+    # Exact INT4 Held-Out Validation (BOTH Byte V=256 AND BPE Prefix-Trie -> C++ B12v4+PPMd O25!)
     t_ev = time.perf_counter()
-    bpb_hybrid, bpb_all_lm, bpb_hard_byte, byte_probs_u16 = evaluate_int4_exact(
+    bpb_hybrid, bpb_all_lm, bpb_hard_byte, trie_bpb, byte_probs_u16, _ = evaluate_int4_exact(
         model,
         val_ids=val_ids,
         val_gated=val_gated,
@@ -782,14 +1353,16 @@ def run_one_arm(
         ctx_len=ctx,
         batch_size=max(4, bs // 2),
         device=device,
-        return_byte_probs_n=args.b12_eval_bytes if vocab_size == 256 else 0,
+        return_byte_probs_n=args.b12_eval_bytes,
+        trie=trie,
+        collect_hiddens=False,
     )
     wt_info = model.export_real_int4_size_bytes()
     w_mb = wt_info["best_weight_bytes"] / 1e6
     v_mb = vocab_xz_bytes / 1e6
 
     pre_b12, fused_b12 = (0.0, 0.0)
-    if args.b12_eval_bytes > 0 and vocab_size == 256:
+    if args.b12_eval_bytes > 0 and byte_probs_u16 is not None:
         pre_b12, fused_b12 = maybe_eval_cpp_b12_fusion(
             val_bytes_raw, byte_probs_u16, ppmd_skip_tau=0.90, eval_n=args.b12_eval_bytes, pre_cache=b12_cache
         )
@@ -802,23 +1375,25 @@ def run_one_arm(
 
     proj_hybrid_mdl = (352_001_901.0 * bpb_hybrid / 8e6) + 2.0 * w_mb + v_mb
     proj_fused_mb = (121.693705 * (fused_b12 / pre_b12)) if (pre_b12 > 0 and fused_b12 > 0) else 0.0
+    proj_fused_mdl = (proj_fused_mb + 2.0 * w_mb + v_mb) if proj_fused_mb > 0 else proj_hybrid_mdl
 
     print(
-        f"  ==> [INT4 VAL ({time.perf_counter()-t_ev:.1f}s)] hybrid={bpb_hybrid:.4f} bpb_s (all_lm={bpb_all_lm:.4f} | "
-        f"hard={bpb_hard_byte:.4f} bpb_h) | wt={w_mb:.3f} MB ({wt_info['shannon_bpp']:.2f} b/p, "
-        f"zeros={100*wt_info['zero_frac']:.1f}%) | vocab={v_mb*1000:.1f} KB | "
-        f"proj_hybrid_MDL={proj_hybrid_mdl:.2f} MB | rel_CPU_MACs={rel_macs:.3f}x",
+        f"  ==> [INT4 VAL ({time.perf_counter()-t_ev:.1f}s)] hybrid={bpb_hybrid:.4f} bpb_s | "
+        f"all_lm={bpb_all_lm:.4f} | trie_byte={trie_bpb:.4f} | hard={bpb_hard_byte:.4f} bpb_h | "
+        f"wt={w_mb:.3f} MB ({wt_info['shannon_bpp']:.2f} b/p, zeros={100*wt_info['zero_frac']:.1f}%) | "
+        f"vocab={v_mb*1000:.1f} KB | rel_CPU_MACs={rel_macs:.3f}x",
         flush=True,
     )
     if pre_b12 > 0 and fused_b12 > 0:
         gain_pct = 100.0 * (1.0 - fused_b12 / pre_b12)
         print(
             f"  ==> [REAL C++ B12v4+PPMd O25 + INT4 LM @ tau=0.90 ({args.b12_eval_bytes//1024} KB val)] "
-            f"Pre-LM={pre_b12:.4f} -> Fused={fused_b12:.4f} bpb_s (-{gain_pct:.2f}% | proj 352M bodies={proj_fused_mb:.2f} MB!)",
+            f"Pre-LM={pre_b12:.4f} -> Fused={fused_b12:.4f} bpb_s (-{gain_pct:.2f}% | "
+            f"proj bodies={proj_fused_mb:.2f} MB | Fused+2xWt={proj_fused_mdl:.2f} MB!)",
             flush=True,
         )
 
-    return ArmResult(
+    res = ArmResult(
         name=name,
         vocab_size=vocab_size,
         kv_bypass=kv_bypass,
@@ -829,6 +1404,7 @@ def run_one_arm(
         train_kb_s=train_kb_s,
         val_bpb_hybrid=bpb_hybrid,
         val_bpb_all_lm=bpb_all_lm,
+        val_bpb_trie_byte=trie_bpb,
         val_bpb_hard_byte=bpb_hard_byte,
         val_bpb_b12_prelm=pre_b12,
         val_bpb_b12_fused=fused_b12,
@@ -838,8 +1414,10 @@ def run_one_arm(
         zero_frac=wt_info["zero_frac"],
         proj_hybrid_mdl_mb=proj_hybrid_mdl,
         proj_fused_bodies_mb=proj_fused_mb,
+        proj_fused_mdl_mb=proj_fused_mdl,
         rel_cpu_macs=rel_macs,
     )
+    return res, model
 
 
 def find_prelm_dir() -> Path | None:
@@ -857,7 +1435,8 @@ def main() -> None:
     ap.add_argument("--train-mb", type=float, default=25.0, help="Training slice MB from bodies.bin (default 25)")
     ap.add_argument("--val-mb", type=float, default=1.0, help="Held-out validation slice MB (default 1)")
     ap.add_argument("--offset", type=int, default=50_000_000, help="Start byte offset in bodies.bin (default 50M, fully warmed PPMd)")
-    ap.add_argument("--epochs", type=float, default=1.5, help="Epochs per arm (default 1.5)")
+    ap.add_argument("--epochs", type=float, default=1.5, help="Epochs per arm (used if --equal-steps=0)")
+    ap.add_argument("--equal-steps", type=int, default=2000, help="Exact equal optimizer steps per arm (default 2000 for fair tiebreaker!)")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on optimizer steps (for quick smoke test)")
     ap.add_argument("--d-model", type=int, default=384)
     ap.add_argument("--n-layers", type=int, default=4)
@@ -868,8 +1447,10 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--rd-strength", type=float, default=0.0025)
-    ap.add_argument("--b12-eval-bytes", type=int, default=262144, help="Held-out bytes for live C++ B12v4 fusion check")
-    ap.add_argument("--arms", type=str, default="byte_masked,byte_kv_bypass,bpe_2048,bpe_4096")
+    ap.add_argument("--b12-eval-bytes", type=int, default=262144, help="Held-out bytes for A/B C++ B12v4 fusion check")
+    ap.add_argument("--stack-eval-bytes", type=int, default=524288, help="Held-out bytes for full TTT+B10+B11+B12v4+B14 stack on winner")
+    ap.add_argument("--no-full-stack", action="store_true", help="Skip full repo stack evaluation on winner")
+    ap.add_argument("--arms", type=str, default="byte_masked,bpe_2048")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--quick", action="store_true", help="Fast local CPU smoke test (128 KB train, 16 KB val, 12 steps)")
     args = ap.parse_args()
@@ -885,8 +1466,10 @@ def main() -> None:
         args.d_ff = 192
         args.ctx_len = 64
         args.batch_size = 8
+        args.equal_steps = 12
         args.max_steps = 12
-        args.b12_eval_bytes = 0
+        args.b12_eval_bytes = 4096
+        args.stack_eval_bytes = 4096
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Phase 2 A/B] Device={device} (GPUs={torch.cuda.device_count() if device.type=='cuda' else 0})", flush=True)
@@ -922,64 +1505,112 @@ def main() -> None:
 
     selected = [a.strip() for a in args.arms.split(",") if a.strip()]
     results: list[ArmResult] = []
+    # Keep best arm's model + val arrays in memory (on CPU) so we can run the full repo stack on the winner!
+    best_payload: dict[str, Any] | None = None
     b12_cache: dict[str, Any] = {}
+
+    def _maybe_update_best(
+        res: ArmResult,
+        mod: Phase2LM,
+        v_ids: np.ndarray,
+        v_lens: np.ndarray,
+        tr: BytePrefixTrie | None,
+    ) -> None:
+        nonlocal best_payload
+        if best_payload is None or res.proj_fused_mdl_mb < best_payload["res"].proj_fused_mdl_mb:
+            # Move previous best off GPU if any
+            best_payload = {
+                "res": res,
+                "model": mod.cpu(),
+                "val_ids": v_ids,
+                "val_lens": v_lens,
+                "trie": tr,
+            }
+        else:
+            del mod
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     for arm in selected:
         if arm == "byte_masked":
-            res = run_one_arm(
+            v_ids_b = val_b.astype(np.int32)
+            res, mod = run_one_arm(
                 "byte_masked", 256, False,
                 train_b.astype(np.int32), train_g, train_pb.astype(np.float32) / 32.0,
-                val_b.astype(np.int32), val_g, val_pb.astype(np.float32) / 32.0, val_ones,
-                val_b, 0, args, device, b12_cache,
+                v_ids_b, val_g, val_pb.astype(np.float32) / 32.0, val_ones,
+                val_b, 0, args, device, b12_cache, trie=None,
             )
             results.append(res)
+            _maybe_update_best(res, mod, v_ids_b, val_ones, None)
         elif arm == "byte_kv_bypass":
-            res = run_one_arm(
+            v_ids_b = val_b.astype(np.int32)
+            res, mod = run_one_arm(
                 "byte_kv_bypass", 256, True,
                 train_b.astype(np.int32), train_g, train_pb.astype(np.float32) / 32.0,
-                val_b.astype(np.int32), val_g, val_pb.astype(np.float32) / 32.0, val_ones,
-                val_b, 0, args, device, b12_cache,
+                v_ids_b, val_g, val_pb.astype(np.float32) / 32.0, val_ones,
+                val_b, 0, args, device, b12_cache, trie=None,
             )
             results.append(res)
+            _maybe_update_best(res, mod, v_ids_b, val_ones, None)
         elif arm.startswith("bpe_"):
             V = int(arm.split("_")[1])
             t_bpe = time.perf_counter()
             tok, id2b, vocab_xz = train_raw_bpe_on_bodies(train_b, vocab_size=V, fit_bytes=min(4_000_000, len(train_b)))
             tr_ids, tr_g, tr_bits, _ = encode_bpe_with_byte_alignment(tok, id2b, train_b, train_g, train_pb)
             va_ids, va_g, va_bits, va_lens = encode_bpe_with_byte_alignment(tok, id2b, val_b, val_g, val_pb)
+            trie = BytePrefixTrie(id2b)
             print(
-                f"[BPE V={V}] Built & lossless-encoded in {time.perf_counter()-t_bpe:.1f}s | "
-                f"vocab.xz={vocab_xz/1000:.1f} KB | val B/tok={len(val_b)/len(va_ids):.3f}",
+                f"[BPE V={V}] Built & lossless-encoded + PrefixTrie ({len(trie.children):,d} nodes) in "
+                f"{time.perf_counter()-t_bpe:.1f}s | vocab.xz={vocab_xz/1000:.1f} KB | val B/tok={len(val_b)/len(va_ids):.3f}",
                 flush=True,
             )
-            res = run_one_arm(
+            res, mod = run_one_arm(
                 arm, V, False, tr_ids, tr_g, tr_bits, va_ids, va_g, va_bits, va_lens,
-                val_b, vocab_xz, args, device, b12_cache,
+                val_b, vocab_xz, args, device, b12_cache, trie=trie,
             )
             results.append(res)
+            _maybe_update_best(res, mod, va_ids, va_lens, trie)
         else:
             raise ValueError(f"Unknown arm: {arm}")
 
-    print("\n" + "=" * 124)
-    print("PHASE 2 HEAD-TO-HEAD SUMMARY (TRUE INT4 WEIGHTS | APPLES-TO-APPLES ON IDENTICAL HELD-OUT `bodies.bin` BYTES)")
-    print("=" * 124)
+    print("\n" + "=" * 134)
+    print("PHASE 2 HEAD-TO-HEAD TIEBREAKER SUMMARY (TRUE INT4 WEIGHTS | BOTH ARMS THROUGH REAL C++ B12v4+PPMd O25 @ tau=0.90!)")
+    print("=" * 134)
     print(
-        f"{'Arm':<15s} | {'V':>5s} | {'B/tok':>5s} | {'Hybrid bpb':>10s} | {'Hard bpb':>8s} | "
-        f"{'Wt MB':>6s} | {'b/p':>4s} | {'2xMDL MB':>8s} | {'B12+LM':>7s} | {'CPU MACs':>8s} | {'Train s':>7s}"
+        f"{'Arm':<14s} | {'V':>5s} | {'B/tok':>5s} | {'Hard bpb':>8s} | {'Trie bpb':>8s} | "
+        f"{'B12+LM':>7s} | {'BodiesMB':>8s} | {'Wt MB':>6s} | {'b/p':>4s} | {'Fused+2xWt':>10s} | {'CPU MACs':>8s} | {'Train s':>7s}"
     )
-    print("-" * 124)
+    print("-" * 134)
     for r in results:
         b12_s = f"{r.val_bpb_b12_fused:.4f}" if r.val_bpb_b12_fused > 0 else "  n/a  "
+        bm_s = f"{r.proj_fused_bodies_mb:7.2f}M" if r.proj_fused_bodies_mb > 0 else "   n/a  "
         print(
-            f"{r.name:<15s} | {r.vocab_size:5d} | {r.bytes_per_tok:5.3f} | {r.val_bpb_hybrid:10.4f} | "
-            f"{r.val_bpb_hard_byte:8.4f} | {r.weight_mb_best:6.3f} | {r.shannon_bpp:4.2f} | "
-            f"{r.proj_hybrid_mdl_mb:8.2f} | {b12_s:>7s} | {r.rel_cpu_macs:7.3f}x | {r.train_sec:6.1f}s"
+            f"{r.name:<14s} | {r.vocab_size:5d} | {r.bytes_per_tok:5.3f} | {r.val_bpb_hard_byte:8.4f} | "
+            f"{r.val_bpb_trie_byte:8.4f} | {b12_s:>7s} | {bm_s:>8s} | {r.weight_mb_best:6.3f} | "
+            f"{r.shannon_bpp:4.2f} | {r.proj_fused_mdl_mb:9.2f}M | {r.rel_cpu_macs:7.3f}x | {r.train_sec:6.1f}s"
         )
-    print("=" * 124, flush=True)
+    print("=" * 134, flush=True)
+
+    stack_summary: dict[str, Any] = {}
+    if not args.no_full_stack and best_payload is not None:
+        stack_summary = run_full_stack_on_winner(
+            winner_res=best_payload["res"],
+            winner_model=best_payload["model"].to(device),
+            winner_val_ids=best_payload["val_ids"],
+            winner_val_lens=best_payload["val_lens"],
+            winner_trie=best_payload["trie"],
+            val_bytes_raw=val_b,
+            stack_eval_bytes=args.stack_eval_bytes,
+            ctx_len=args.ctx_len,
+            device=device,
+        )
 
     out_path = Path("/kaggle/working/phase2_ab_results.json") if Path("/kaggle/working").exists() else REPO_ROOT / "runs" / "phase2_ab_results.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps([r.__dict__ for r in results], indent=2), encoding="utf-8")
+    out_path.write_text(
+        json.dumps({"arms": [r.__dict__ for r in results], "winner_full_stack": stack_summary}, indent=2),
+        encoding="utf-8",
+    )
     print(f"[Saved] {out_path}", flush=True)
 
 
