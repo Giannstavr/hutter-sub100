@@ -27,11 +27,15 @@ import argparse
 import json
 import lzma
 import math
+import os
 import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+
+# Keep JAX strictly on CPU inside this PyTorch eval script so PyTorch owns 100% of GPU VRAM!
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import numpy as np
 import torch
