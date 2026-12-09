@@ -69,7 +69,7 @@ enwik9 (1,000,000,000 B | sha256=159b85351e5f76e6...)
 - **PPMd O25 Top-1 HIT:** `173,274,227 B` (**49.23%**) → carry only **`13.77 MB` (`11.3%`)** of `121.69 MB` (`0.636 bpb` mean)
 - **PPMd O25 Top-1 MISS:** `178,727,674 B` (**50.77%**) → carry **`107.92 MB` (`88.7%`)** of `121.69 MB` (`~4.83 bpb` mean)!
 - **Consecutive HIT streaks:** Mean `2.81 B`, max `51,647 B`; `40.81%` of bytes in runs `≥ 2`, `27.10%` in runs `≥ 4`, `16.39%` in runs `≥ 8`.
-- **Causal Confidence Gate Sweet Spot (`p_max >= 0.88–0.92`):** Covers `16.2–19.6%` of bytes at `96.95–98.08%` accuracy, holding only `0.83–1.60%` (`1.01–1.95 MB`) of bits!
+- **Causal Confidence Gate (LOCKED at `tau = 0.90`):** Skips `69.21M / 352.00M` bytes (**`19.66%`**) at `96.70%` PPMd accuracy (`~0.35–0.49 MB` est. max LM cost), cutting decode LM calls `352.00M → 282.89M` (`-19.6%`, Lazy alone) and **`221.17M`** (**`-37.2%`**, `1.59 B/call`) with Adaptive Speculative (`mc=0.45`), and encode calls to **`40.30M`** (`8.74 B/call`, `tile=8`) — all with **ZERO gaps in the LM context window**!
 - **GPU Hard-Byte Training Focus:** Trivial `< 0.25 bit` bytes = `26.5%` of bytes carrying only `0.5%` of bits; `≥ 2.0 bit` bytes = `48.6%` carrying `90.7%` (`110.42 MB`) of all bits!
 
 ---

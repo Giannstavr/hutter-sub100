@@ -364,7 +364,7 @@ def main() -> None:
         lm_tiny = DummyByteLM(d_model=128, n_layers=2, n_heads=4, max_ctx=128, max_batch_slack=32, seed=77)
         c_res = compress_file(
             xml_in, h100_out, repo_root=REPO_ROOT, use_b12=True,
-            lm=lm_tiny, lm_quant_mode="int4", lm_ppmd_skip_tau=0.85, lm_tile_k=8, verbose=True,
+            lm=lm_tiny, lm_quant_mode="int4", lm_ppmd_skip_tau=0.90, lm_tile_k=8, verbose=True,
         )
         d_res = decompress_file(
             h100_out, xml_rec, repo_root=REPO_ROOT, spec_k=8, draft_min_conf=0.45, verbose=True,
