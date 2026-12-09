@@ -42,6 +42,11 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -209,7 +214,9 @@ def prepare_or_load_bpe2048_dataset(
         flush=True,
     )
 
-    def _encode_span_fast(s0: int, e0: int, check_first: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _encode_span_fast(
+        s0: int, e0: int, check_first: bool = False, pbar: Any = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Vectorized Rust `encode_batch` over 16 KB blocks -> ~5 MB/s (full 352 MB in ~60s!)."""
         blk_sz = 16_384
         batch_blks = 64  # 1 MB per Rust batch call
@@ -252,6 +259,8 @@ def prepare_or_load_bpe2048_dataset(
             g_parts.append(tok_g)
             b_parts.append(tok_bits)
             l_parts.append(t_lens)
+            if pbar is not None:
+                pbar.update(b_end - b_start)
 
         return (
             np.concatenate(ids_parts),
@@ -260,13 +269,27 @@ def prepare_or_load_bpe2048_dataset(
             np.concatenate(l_parts),
         )
 
-    # Encode all train spans -> concat into flat `.npy` arrays
+    # Encode all train & val spans with a single real-time tqdm progress bar
+    pbar_s0 = (
+        tqdm(
+            total=total_n,
+            desc=f"[Stage 0] BPE-{vocab_size} encode",
+            unit="B",
+            unit_scale=True,
+            unit_divisor=1000,
+            dynamic_ncols=True,
+            mininterval=0.5,
+            file=sys.stdout,
+        )
+        if tqdm is not None
+        else None
+    )
     tr_ids_l, tr_w_l = [], []
     tr_raw_tot = 0
     tr_gated_cnt = 0
     tr_tok_tot = 0
     for idx_s, (s, e) in enumerate(train_spans):
-        ids_s, g_s, bits_s, _ = _encode_span_fast(s, e, check_first=(idx_s == 0))
+        ids_s, g_s, bits_s, _ = _encode_span_fast(s, e, check_first=(idx_s == 0), pbar=pbar_s0)
         # Smooth hard-token loss weight, strictly 0.0 on all-gated PPMd>=0.90 tokens!
         w_s = np.clip(bits_s / 2.0, 0.35, 3.0).astype(np.float32)
         w_s[g_s] = 0.0
@@ -275,7 +298,6 @@ def prepare_or_load_bpe2048_dataset(
         tr_raw_tot += e - s
         tr_gated_cnt += int(g_s.sum())
         tr_tok_tot += len(ids_s)
-        print(f"  Encoded train span {idx_s+1}/{len(train_spans)} ({(e-s)/1e6:.1f} MB -> {len(ids_s)/1e6:.2f}M toks) [{time.perf_counter()-t0:.1f}s]", flush=True)
 
     train_ids = np.concatenate(tr_ids_l).astype(np.int32)
     train_w = np.concatenate(tr_w_l).astype(np.float32)
@@ -288,7 +310,7 @@ def prepare_or_load_bpe2048_dataset(
     v_off = 0
     va_raw_tot = 0
     for s, e in val_spans:
-        ids_v, g_v, bits_v, lens_v = _encode_span_fast(s, e, check_first=False)
+        ids_v, g_v, bits_v, lens_v = _encode_span_fast(s, e, check_first=False, pbar=pbar_s0)
         va_ids_l.append(ids_v)
         va_g_l.append(g_v)
         va_b_l.append(bits_v)
@@ -296,6 +318,9 @@ def prepare_or_load_bpe2048_dataset(
         val_chunk_bounds.append((v_off, v_off + len(ids_v), e - s))
         v_off += len(ids_v)
         va_raw_tot += e - s
+
+    if pbar_s0 is not None:
+        pbar_s0.close()
 
     val_ids = np.concatenate(va_ids_l).astype(np.int32)
     val_gated = np.concatenate(va_g_l).astype(np.bool_)
@@ -617,11 +642,32 @@ def run_training_stage(
 
     t_stage0 = time.perf_counter()
     t_interval = t_stage0
+    t_last_scan = t_stage0
     loss_acc = 0.0
     loss_n = 0
+    pbar: Any = None
+
+    def _open_epoch_pbar(next_scan_idx: int) -> Any:
+        if tqdm is None:
+            return None
+        rem_scans = min(eval_interval_scans, max_scans - next_scan_idx + 1)
+        ep_start = ((next_scan_idx - 1) * scan_steps) / max(steps_per_epoch, 1)
+        ep_end = min(max_epochs, ((next_scan_idx - 1 + rem_scans) * scan_steps) / max(steps_per_epoch, 1))
+        return tqdm(
+            total=rem_scans * scan_steps,
+            desc=f"[{stage_name}] ep {ep_start:.1f}->{ep_end:.1f}/{max_epochs:.0f}",
+            unit="st",
+            dynamic_ncols=True,
+            mininterval=1.0,
+            leave=False,
+            file=sys.stdout,
+        )
 
     try:
         for scan_idx in range(1, max_scans + 1):
+            if pbar is None and scan_idx > 1:
+                pbar = _open_epoch_pbar(scan_idx)
+
             cur_step = scan_idx * scan_steps
             # Cosine LR schedule with linear warmup
             if cur_step <= warmup_steps:
@@ -640,8 +686,10 @@ def run_training_stage(
             lr_rep = jax.device_put(jnp.array(lr_now, dtype=jnp.float32), rep_sh)
             rd_rep = jax.device_put(jnp.array(rd_now, dtype=jnp.float32), rep_sh)
 
+            t_s0 = time.perf_counter()
             p_rep, o_rep, ce_mean = jit_train_step(p_rep, o_rep, xs, ys, ws, lr_rep, rd_rep)
             ce_val = float(ce_mean)
+            dt_scan = max(time.perf_counter() - t_s0, 1e-6)
             loss_acc += ce_val
             loss_n += 1
 
@@ -652,9 +700,30 @@ def run_training_stage(
                     flush=True,
                 )
                 t_interval = time.perf_counter()
+                t_last_scan = t_interval
+                if scan_idx % eval_interval_scans != 0 and scan_idx < max_scans:
+                    pbar = _open_epoch_pbar(1)
+                    if pbar is not None:
+                        pbar.update(scan_steps)
+            elif pbar is not None:
+                tok_s_live = (scan_steps * toks_per_step) / dt_scan
+                tf_live = (tok_s_live * flops_per_tok) / 1e12
+                mbs_live = (tok_s_live * b_per_tok) / 1e6
+                pbar.update(scan_steps)
+                pbar.set_postfix(
+                    loss=f"{ce_val/math.log(2.0):.3f}bpt",
+                    lr=f"{lr_now:.1e}",
+                    tf=f"{tf_live:.1f}",
+                    mbs=f"{mbs_live:.2f}",
+                    refresh=False,
+                )
+                t_last_scan = time.perf_counter()
 
             # Periodic Held-Out Validation + Best/Last Checkpoint + Early Stopping Check
             if (scan_idx % eval_interval_scans == 0) or (scan_idx == max_scans):
+                if pbar is not None:
+                    pbar.close()
+                    pbar = None
                 dt_int = max(time.perf_counter() - t_interval, 1e-6)
                 steps_in_int = loss_n * scan_steps
                 toks_s = (steps_in_int * toks_per_step) / dt_int
@@ -722,7 +791,7 @@ def run_training_stage(
                 print(
                     f"  ep={ep_now:5.2f} st={cur_step:6d} | tr={tr_bpt:.4f} | val_all={ev['val_bpb_all']:.4f} "
                     f"hyb={ev['val_bpb_hybrid']:.4f} hard={ev['val_bpb_hard']:.4f}{wt_tag} | "
-                    f"{mb_s:5.1f} MB/s (MFU={mfu:4.1f}%) | ev={ev_sec:.1f}s{star}",
+                    f"{mb_s:5.2f} MB/s (MFU={mfu:4.1f}%) | ev={ev_sec:.1f}s{star}",
                     flush=True,
                 )
 
@@ -738,6 +807,8 @@ def run_training_stage(
                     )
                     break
     finally:
+        if pbar is not None:
+            pbar.close()
         loader.close()
 
     # Reload exact best checkpoint before returning!
