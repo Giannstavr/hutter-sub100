@@ -122,6 +122,7 @@ class DummyByteLM(nn.Module):
         self.eval()
         self.n_forward_calls = 0
         self.n_tokens_evaluated = 0
+        self.n_lm_head_tokens = 0
         self._det_lib: Optional[ctypes.CDLL] = None
         self._f32_p = ctypes.POINTER(ctypes.c_float)
         self._i8_p = ctypes.POINTER(ctypes.c_int8)
@@ -309,6 +310,7 @@ class DummyByteLM(nn.Module):
     def reset_counters(self) -> None:
         self.n_forward_calls = 0
         self.n_tokens_evaluated = 0
+        self.n_lm_head_tokens = 0
 
     def init_state(self, device: torch.device | str = "cpu") -> HybridLMState:
         return HybridLMState(
@@ -327,13 +329,17 @@ class DummyByteLM(nn.Module):
         state: HybridLMState,
         record_snapshots: bool = False,
         fixed_pad_k: int = 0,
+        logits_from: int = 0,
     ) -> np.ndarray:
-        """Advance hybrid state by `K = len(tokens)` tokens and return `[K, 256]` float32 probs.
+        """Advance hybrid state by `K = len(tokens)` tokens and return `[K - logits_from, 256]` float32 probs.
 
-        When `fixed_pad_k >= K`, ALL matrix multiplies (Linear projections AND Attention!)
-        execute with constant batch width `M = fixed_pad_k` against the fixed `max_ctx`
-        ring buffer indexed by `abs_pos % max_ctx`, achieving 0.000000e+00 bit-for-bit
-        IEEE-754 parity between batched encoding, naive decoding, and speculative decoding!
+        When `logits_from > 0` (Lazy/Deferred Context Prefill for gated PPMd bytes),
+        tokens `0 .. logits_from - 1` update the KV-cache and recurrent state with ZERO
+        context gaps while completely skipping `ln_f`, `lm_head`, and `softmax`!
+        When `logits_from == K`, returns an empty `(0, 256)` array (pure state prefill).
+
+        When `fixed_pad_k >= K`, ALL matrix multiplies execute with constant batch width
+        `M = fixed_pad_k` against the fixed ring buffer indexed by `abs_pos % ring_len`.
         """
         if isinstance(tokens, torch.Tensor):
             tok_t = tokens.to(dtype=torch.long)
@@ -341,6 +347,7 @@ class DummyByteLM(nn.Module):
             tok_t = torch.tensor(tokens, dtype=torch.long)
         K = int(tok_t.numel())
         assert 0 < K <= self.max_batch_slack, f"Batch K={K} exceeds max_batch_slack={self.max_batch_slack}"
+        assert 0 <= logits_from <= K, f"Invalid logits_from={logits_from} for K={K}"
         self.n_forward_calls += 1
         self.n_tokens_evaluated += K
 
@@ -437,8 +444,20 @@ class DummyByteLM(nn.Module):
         if record_snapshots and rec_per_step is not None:
             state._snap_rec_history = rec_per_step
 
-        logits_m = self._linear(self.ln_f(x), self.lm_head)  # [M, 256]
-        probs = F.softmax(logits_m, dim=-1)[:K].cpu().numpy().astype(np.float32)
+        if logits_from >= K:
+            return np.empty((0, 256), dtype=np.float32)
+
+        n_out = K - logits_from
+        self.n_lm_head_tokens += n_out
+        if pad_n > 0:
+            # Keep constant batch width M = fixed_pad_k for pure-PyTorch MKL parity
+            logits_m = self._linear(self.ln_f(x), self.lm_head)
+            probs = F.softmax(logits_m, dim=-1)[logits_from:K].cpu().numpy().astype(np.float32)
+        else:
+            # Row-invariant C++ det_sgemm/det_qgemm: literally skip ln_f + lm_head + softmax on 0..logits_from-1!
+            x_head = x[logits_from:K].contiguous()
+            logits_h = self._linear(self.ln_f(x_head), self.lm_head)
+            probs = F.softmax(logits_h, dim=-1).cpu().numpy().astype(np.float32)
         return probs
 
     @staticmethod
@@ -933,6 +952,7 @@ class CodecRunStats:
     lm_forward_calls: int
     lm_tokens_evaluated: int
     lm_gated_bytes: int
+    lm_head_tokens: int = 0
     spec_drafts_proposed: int = 0
     spec_drafts_accepted: int = 0
     sha256: str = ""
@@ -949,6 +969,34 @@ class CodecRunStats:
     def draft_accept_rate(self) -> float:
         return self.spec_drafts_accepted / max(self.spec_drafts_proposed, 1)
 
+    @property
+    def lm_head_saved_frac(self) -> float:
+        return 1.0 - (self.lm_head_tokens / max(self.n_bytes, 1))
+
+
+def _flush_pending_overflow(
+    pending: list[int],
+    lm: DummyByteLM,
+    state: HybridLMState,
+    max_batch: int,
+    reserve_active: int,
+    fixed_pad_k: int,
+) -> None:
+    """Flush oldest verified gated tokens in pure-prefill chunks (`logits_from = len(chunk)`, 0 lm_head!)."""
+    max_keep = max(0, max_batch - reserve_active)
+    while len(pending) > max_keep:
+        take = min(len(pending) - max_keep, max_batch)
+        if take <= 0:
+            break
+        lm.forward_tokens(
+            pending[:take],
+            state,
+            record_snapshots=False,
+            fixed_pad_k=fixed_pad_k,
+            logits_from=take,
+        )
+        del pending[:take]
+
 
 def encode_with_lm(
     data: bytes,
@@ -958,12 +1006,14 @@ def encode_with_lm(
     ppmd_skip_tau: float = 0.0,
     fixed_pad_k: int = 0,
     warmup_prefix_len: int = 0,
+    lazy_prefill: bool = True,
 ) -> tuple[bytes, CodecRunStats]:
     """Encode `data` using batched LM evaluation + optional causal PPMd confidence gate.
 
-    If `warmup_prefix_len > 0`, the first `warmup_prefix_len` bytes are encoded with
-    B12v4+PPMd alone (warming up PPMd O25 realistically in ~2s), and the timer & LM
-    metrics measure the subsequent `len(data) - warmup_prefix_len` LM-coded bytes!
+    When `lazy_prefill=True` and `ppmd_skip_tau > 0.0`, consecutive high-confidence PPMd
+    bytes (`pmax >= ppmd_skip_tau`) are encoded immediately with ZERO LM calls and buffered
+    in `pending`. When a hard byte (`pmax < ppmd_skip_tau`) arrives, `pending` is batch-prefilled
+    into the LM's KV-cache + recurrent state (zero context gaps!) with `lm_head` completely skipped!
     """
     n = len(data)
     w_len = min(max(0, warmup_prefix_len), n)
@@ -974,24 +1024,67 @@ def encode_with_lm(
     state = lm.init_state()
     t0 = time.perf_counter()
 
-    # Input sequence to LM covers slice [w_len : n]: [BOS=256, data[w_len], ..., data[n-2]]
     active_n = n - w_len
-    inp_all = [256] + list(data[w_len : n - 1]) if active_n > 0 else []
     gated_cnt = 0
+    max_batch = fixed_pad_k if fixed_pad_k > 0 else lm.max_batch_slack
+    assert tile_k <= max_batch, f"tile_k={tile_k} exceeds max_batch={max_batch}"
 
-    pos = 0
-    while pos < active_n:
-        end = min(pos + tile_k, active_n)
-        probs = lm.forward_tokens(inp_all[pos:end], state, record_snapshots=False, fixed_pad_k=fixed_pad_k)
-        probs_u16 = probs_f32_to_u16(probs)
-        for j in range(end - pos):
+    if not lazy_prefill or ppmd_skip_tau <= 0.0:
+        inp_all = [256] + list(data[w_len : n - 1]) if active_n > 0 else []
+        pos = 0
+        while pos < active_n:
+            end = min(pos + tile_k, active_n)
+            probs = lm.forward_tokens(inp_all[pos:end], state, record_snapshots=False, fixed_pad_k=fixed_pad_k)
+            probs_u16 = probs_f32_to_u16(probs)
+            for j in range(end - pos):
+                _, pmax = session.peek_ppmd()
+                if ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
+                    gated_cnt += 1
+                    session.encode_byte(data[w_len + pos + j], None)
+                else:
+                    session.encode_byte(data[w_len + pos + j], probs_u16[j])
+            pos = end
+    else:
+        pending: list[int] = []
+        last_unfed_tok = 256  # BOS
+        pos = w_len
+        while pos < n:
             _, pmax = session.peek_ppmd()
-            if ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
+            if pmax >= ppmd_skip_tau:
                 gated_cnt += 1
-                session.encode_byte(data[w_len + pos + j], None)
-            else:
-                session.encode_byte(data[w_len + pos + j], probs_u16[j])
-        pos = end
+                true_b = data[pos]
+                session.encode_byte(true_b, None)
+                pending.append(last_unfed_tok)
+                last_unfed_tok = true_b
+                pos += 1
+                if len(pending) >= max_batch:
+                    _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=max_batch, fixed_pad_k=fixed_pad_k)
+                continue
+
+            # Hard byte (`pmax < ppmd_skip_tau`): batch-flush pending + up to tile_k active tokens!
+            m_act = min(tile_k, n - pos)
+            _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=m_act, fixed_pad_k=fixed_pad_k)
+            n_pend = len(pending)
+            active_toks = [last_unfed_tok] + list(data[pos : pos + m_act - 1])
+            probs = lm.forward_tokens(
+                pending + active_toks,
+                state,
+                record_snapshots=False,
+                fixed_pad_k=fixed_pad_k,
+                logits_from=n_pend,
+            )
+            pending.clear()
+            probs_u16 = probs_f32_to_u16(probs)
+            for j in range(m_act):
+                _, pm_j = session.peek_ppmd()
+                true_b = data[pos + j]
+                if pm_j >= ppmd_skip_tau:
+                    gated_cnt += 1
+                    session.encode_byte(true_b, None)
+                else:
+                    session.encode_byte(true_b, probs_u16[j])
+            last_unfed_tok = data[pos + m_act - 1]
+            pos += m_act
 
     ac_blob = session.finish_enc()
     dt = time.perf_counter() - t0
@@ -1003,6 +1096,7 @@ def encode_with_lm(
         lm_forward_calls=lm.n_forward_calls,
         lm_tokens_evaluated=lm.n_tokens_evaluated,
         lm_gated_bytes=gated_cnt,
+        lm_head_tokens=lm.n_lm_head_tokens,
         sha256=hashlib.sha256(data).hexdigest(),
     )
     return ac_blob, stats
@@ -1015,8 +1109,9 @@ def decode_naive_with_lm(
     ppmd_skip_tau: float = 0.0,
     fixed_pad_k: int = 0,
     warmup_prefix_len: int = 0,
+    lazy_prefill: bool = True,
 ) -> tuple[bytes, CodecRunStats]:
-    """1-byte-at-a-time reference decoder (ground truth for speculative verification)."""
+    """1-byte-at-a-time reference decoder (with optional lazy deferred prefill on gated PPMd bytes)."""
     n = session.raw_n
     w_len = min(max(0, warmup_prefix_len), n)
     out = bytearray(n)
@@ -1026,13 +1121,34 @@ def decode_naive_with_lm(
     lm.reset_counters()
     state = lm.init_state()
     gated_cnt = 0
+    max_batch = fixed_pad_k if fixed_pad_k > 0 else lm.max_batch_slack
     t0 = time.perf_counter()
 
+    pending: list[int] = []
     prev_tok = 256  # BOS
     for i in range(w_len, n):
-        probs = lm.forward_tokens([prev_tok], state, record_snapshots=False, fixed_pad_k=fixed_pad_k)
-        row_u16 = probs_f32_to_u16(probs)[0]
         _, pmax = session.peek_ppmd()
+        if lazy_prefill and ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
+            gated_cnt += 1
+            b = session.decode_byte(None)
+            out[i] = b
+            pending.append(prev_tok)
+            prev_tok = b
+            if len(pending) >= max_batch:
+                _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=max_batch, fixed_pad_k=fixed_pad_k)
+            continue
+
+        _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=1, fixed_pad_k=fixed_pad_k)
+        n_pend = len(pending)
+        probs = lm.forward_tokens(
+            pending + [prev_tok],
+            state,
+            record_snapshots=False,
+            fixed_pad_k=fixed_pad_k,
+            logits_from=n_pend,
+        )
+        pending.clear()
+        row_u16 = probs_f32_to_u16(probs)[0]
         if ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
             gated_cnt += 1
             b = session.decode_byte(None)
@@ -1044,13 +1160,14 @@ def decode_naive_with_lm(
     dt = time.perf_counter() - t0
     dec_bytes = bytes(out)
     stats = CodecRunStats(
-        mode=f"naive({lm.quant_mode},tau={ppmd_skip_tau})",
+        mode=f"naive({lm.quant_mode},tau={ppmd_skip_tau},lazy={int(lazy_prefill)})",
         n_bytes=n - w_len,
         ac_bytes=len(ac_blob),
         elapsed_sec=dt,
         lm_forward_calls=lm.n_forward_calls,
         lm_tokens_evaluated=lm.n_tokens_evaluated,
         lm_gated_bytes=gated_cnt,
+        lm_head_tokens=lm.n_lm_head_tokens,
         sha256=hashlib.sha256(dec_bytes).hexdigest(),
     )
     return dec_bytes, stats
@@ -1065,13 +1182,19 @@ def decode_speculative_with_lm(
     fixed_pad_k: int = 0,
     draft_min_conf: float = 0.0,
     warmup_prefix_len: int = 0,
+    lazy_prefill: bool = True,
 ) -> tuple[bytes, CodecRunStats]:
-    """PPMd-Draft Speculative Decoder with Confidence-Adaptive Draft Length + O(1) exact rollback!
+    """PPMd-Draft Speculative Decoder + Lazy Deferred Context Prefill + O(1) Exact Rollback!
 
-    When `draft_min_conf > 0` (e.g. `0.45`), stops extending the speculative draft as
-    soon as `draft_confs[j] < draft_min_conf`: uncertain bytes run cleanly at `M=1`
-    with ZERO wasted FLOPs and ZERO KV snapshot clones, while confident PPMd runs
-    batch `M=2..spec_k` tokens in ONE single RAM-bandwidth pass!
+    Combines TWO strictly zero-context-gap accelerations:
+      1. Lazy Deferred Prefill (`ppmd_skip_tau > 0`, `lazy_prefill=True`):
+         While `pmax(PPMd) >= ppmd_skip_tau`, decode immediately using PPMd+B12v4 alone
+         with ZERO LM calls and ZERO rollbacks, queueing decoded bytes in `pending`.
+         When a hard byte (`pmax < ppmd_skip_tau`) arrives, `pending` is batch-prefilled
+         into KV-cache + recurrent state in ONE parallel GEMM with `lm_head` skipped!
+      2. Confidence-Adaptive Speculative Drafting (`draft_min_conf > 0`):
+         On hard bytes, drafts up to `spec_k - 1` future bytes while PPMd confidence
+         stays `>= draft_min_conf`, verifying them in parallel with O(1) exact rollback!
 
     Guarantees 100% bit-exact equivalence to `decode_naive_with_lm` (0.0000 bits lost!).
     """
@@ -1088,32 +1211,39 @@ def decode_speculative_with_lm(
     gated_cnt = 0
     drafts_proposed = 0
     drafts_accepted = 0
+    max_batch = fixed_pad_k if fixed_pad_k > 0 else lm.max_batch_slack
+    assert spec_k <= max_batch, f"spec_k={spec_k} exceeds max_batch={max_batch}"
     t0 = time.perf_counter()
 
     if active_n == 0:
         dec_bytes = bytes(out)
         return dec_bytes, CodecRunStats(
-            mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf})",
+            mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf},tau={ppmd_skip_tau})",
             n_bytes=0, ac_bytes=len(ac_blob), elapsed_sec=0.0,
-            lm_forward_calls=0, lm_tokens_evaluated=0, lm_gated_bytes=0,
+            lm_forward_calls=0, lm_tokens_evaluated=0, lm_gated_bytes=0, lm_head_tokens=0,
             sha256=hashlib.sha256(dec_bytes).hexdigest(),
         )
 
-    # Step 0 of active region: Feed BOS -> decode byte w_len
-    p0 = probs_f32_to_u16(lm.forward_tokens([256], state, record_snapshots=False, fixed_pad_k=fixed_pad_k))[0]
-    _, pmax0 = session.peek_ppmd()
-    if ppmd_skip_tau > 0.0 and pmax0 >= ppmd_skip_tau:
-        gated_cnt += 1
-        b0 = session.decode_byte(None)
-    else:
-        b0 = session.decode_byte(p0)
-    out[w_len] = b0
-    last_true_byte = b0
-    pos = w_len + 1
+    pending: list[int] = []
+    last_unfed_tok = 256  # BOS
+    pos = w_len
 
     while pos < n:
+        _, pmax0 = session.peek_ppmd()
+        if lazy_prefill and ppmd_skip_tau > 0.0 and pmax0 >= ppmd_skip_tau:
+            gated_cnt += 1
+            true_b = session.decode_byte(None)
+            out[pos] = true_b
+            pending.append(last_unfed_tok)
+            last_unfed_tok = true_b
+            pos += 1
+            if len(pending) >= max_batch:
+                _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=max_batch, fixed_pad_k=fixed_pad_k)
+            continue
+
+        # Hard byte (`pmax < ppmd_skip_tau` or `tau == 0`): draft future confident bytes if any
         rem = n - pos
-        want_draft = min(spec_k - 1, rem - 1)
+        want_draft = min(spec_k - 1, rem - 1) if pos > w_len else 0
         draft_bytes: list[int] = []
         if want_draft > 0:
             raw_db, raw_dc = session.draft_k(want_draft)
@@ -1126,57 +1256,70 @@ def decode_speculative_with_lm(
             else:
                 draft_bytes = raw_db
 
-        # Batch = [last_true_byte (100% verified!), draft_bytes[0], ..., draft_bytes[m-1]]
-        batch_tokens = [last_true_byte] + draft_bytes
-        m_batch = len(batch_tokens)
+        active_tokens = [last_unfed_tok] + draft_bytes
+        m_active = len(active_tokens)
         drafts_proposed += len(draft_bytes)
 
-        # Skip KV/recurrent snapshot cloning completely when m_batch == 1!
-        need_snap = (m_batch > 1)
-        probs = lm.forward_tokens(batch_tokens, state, record_snapshots=need_snap, fixed_pad_k=fixed_pad_k)
+        # Flush overflow pending chunks so `pending + active_tokens` fits in one parallel GEMM!
+        _flush_pending_overflow(pending, lm, state, max_batch, reserve_active=m_active, fixed_pad_k=fixed_pad_k)
+        n_pend = len(pending)
+        batch_tokens = pending + active_tokens
+        m_total = len(batch_tokens)
+
+        # Only clone KV/recurrent snapshots when we actually propose >= 1 speculative draft!
+        need_snap = len(draft_bytes) > 0
+        probs = lm.forward_tokens(
+            batch_tokens,
+            state,
+            record_snapshots=need_snap,
+            fixed_pad_k=fixed_pad_k,
+            logits_from=n_pend,
+        )
+        pending.clear()
         probs_u16 = probs_f32_to_u16(probs)
 
-        keep_count = m_batch
-        for j in range(m_batch):
+        keep_total = m_total
+        for j in range(m_active):
             cur_pos = pos + j
             if cur_pos >= n:
-                keep_count = max(1, j)
+                keep_total = max(n_pend + 1, n_pend + j)
                 break
-            _, pmax = session.peek_ppmd()
+            _, pmax = (0, pmax0) if j == 0 else session.peek_ppmd()
             if ppmd_skip_tau > 0.0 and pmax >= ppmd_skip_tau:
                 gated_cnt += 1
                 true_b = session.decode_byte(None)
             else:
                 true_b = session.decode_byte(probs_u16[j])
             out[cur_pos] = true_b
-            last_true_byte = true_b
+            last_unfed_tok = true_b
 
-            if j < m_batch - 1:
-                if true_b == batch_tokens[j + 1]:
+            if j < m_active - 1:
+                if true_b == active_tokens[j + 1]:
                     drafts_accepted += 1
                 else:
-                    keep_count = j + 1
+                    keep_total = n_pend + j + 1
                     pos = cur_pos + 1
                     break
             else:
                 pos = cur_pos + 1
 
         if need_snap:
-            if keep_count < m_batch:
-                lm.rollback_state(state, keep_count)
+            if keep_total < m_total:
+                lm.rollback_state(state, keep_total)
             else:
                 state._snap_rec_history = []
 
     dt = time.perf_counter() - t0
     dec_bytes = bytes(out)
     stats = CodecRunStats(
-        mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf})",
+        mode=f"spec({lm.quant_mode},K={spec_k},mc={draft_min_conf},tau={ppmd_skip_tau},lazy={int(lazy_prefill)})",
         n_bytes=active_n,
         ac_bytes=len(ac_blob),
         elapsed_sec=dt,
         lm_forward_calls=lm.n_forward_calls,
         lm_tokens_evaluated=lm.n_tokens_evaluated,
         lm_gated_bytes=gated_cnt,
+        lm_head_tokens=lm.n_lm_head_tokens,
         spec_drafts_proposed=drafts_proposed,
         spec_drafts_accepted=drafts_accepted,
         sha256=hashlib.sha256(dec_bytes).hexdigest(),

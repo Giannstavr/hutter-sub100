@@ -44,6 +44,117 @@ H100_MAGIC = b"H100V01\x00"
 
 
 # ---------------------------------------------------------------------------
+# Optional LM Weight Pack / Unpack + LM-Assisted Body Codec (`b12v4_lm`)
+# ---------------------------------------------------------------------------
+def _pack_dummy_lm_weights(lm: Any, quant_mode: str = "int4") -> tuple[bytes, dict[str, Any]]:
+    """Serialize LM architecture + quantized weights (INT4/INT8/FP32) into one compressed blob."""
+    import io
+    import torch.nn as nn
+
+    lm.set_quant_mode(quant_mode)
+    buf = io.BytesIO()
+    linear_names: list[str] = []
+    other_names: list[str] = []
+
+    named_mods = dict(lm.named_modules())
+    # Save quantized linear projections directly from the exact inference caches
+    for name, mod in named_mods.items():
+        if isinstance(mod, nn.Linear):
+            linear_names.append(name)
+            if quant_mode == "int4":
+                w_p4, w_sc, _ = lm._q4_cache[id(mod)]
+                np.save(buf, w_p4, allow_pickle=False)
+                np.save(buf, w_sc, allow_pickle=False)
+            elif quant_mode == "int8":
+                w_i8, w_sc, _ = lm._q8_cache[id(mod)]
+                np.save(buf, w_i8, allow_pickle=False)
+                np.save(buf, w_sc, allow_pickle=False)
+            else:
+                np.save(buf, mod.weight.detach().cpu().numpy().astype(np.float32), allow_pickle=False)
+            if mod.bias is not None:
+                np.save(buf, mod.bias.detach().cpu().numpy().astype(np.float32), allow_pickle=False)
+
+    # Save non-Linear parameters (Embedding, LayerNorms)
+    linear_param_names = {f"{n}.weight" for n in linear_names} | {f"{n}.bias" for n in linear_names}
+    for pname, param in lm.named_parameters():
+        if pname not in linear_param_names:
+            other_names.append(pname)
+            np.save(buf, param.detach().cpu().numpy().astype(np.float32), allow_pickle=False)
+
+    blob = lzma.compress(buf.getvalue(), preset=6)
+    lm_meta = {
+        "type": "dummy_hybrid_v1",
+        "d_model": int(lm.d_model),
+        "n_layers": int(lm.n_layers),
+        "n_heads": int(lm.n_heads),
+        "max_ctx": int(lm.max_ctx),
+        "max_batch_slack": int(lm.max_batch_slack),
+        "quant_mode": quant_mode,
+        "linear_names": linear_names,
+        "other_names": other_names,
+        "weights_len": len(blob),
+    }
+    return blob, lm_meta
+
+
+def _unpack_dummy_lm_weights(lm_meta: dict[str, Any], lm_weights_blob: bytes, so_path: Optional[Path] = None) -> Any:
+    """Reconstruct exact bit-identical LM (including INT4/INT8 inference caches) from `.h100` blob."""
+    import io
+    import torch
+    import torch.nn as nn
+    from .speculative_codec import DummyByteLM
+
+    assert lm_meta.get("type") == "dummy_hybrid_v1", f"Unsupported LM type: {lm_meta.get('type')}"
+    lm = DummyByteLM(
+        d_model=int(lm_meta["d_model"]),
+        n_layers=int(lm_meta["n_layers"]),
+        n_heads=int(lm_meta["n_heads"]),
+        max_ctx=int(lm_meta["max_ctx"]),
+        max_batch_slack=int(lm_meta["max_batch_slack"]),
+        seed=0,
+    )
+    quant_mode = str(lm_meta["quant_mode"])
+    lm.quant_mode = quant_mode
+    raw = lzma.decompress(lm_weights_blob)
+    buf = io.BytesIO(raw)
+
+    named_mods = dict(lm.named_modules())
+    with torch.no_grad():
+        for name in lm_meta["linear_names"]:
+            mod = named_mods[name]
+            assert isinstance(mod, nn.Linear)
+            if quant_mode == "int4":
+                w_p4 = np.ascontiguousarray(np.load(buf, allow_pickle=False))
+                w_sc = np.ascontiguousarray(np.load(buf, allow_pickle=False))
+                # Recompute exact zcorr directly from packed 4-bit weights
+                lo = (w_p4 & 0x0F).astype(np.int32) - 8
+                hi = ((w_p4 >> 4) & 0x0F).astype(np.int32) - 8
+                w_zcorr = np.ascontiguousarray((128 * (lo.sum(axis=1) + hi.sum(axis=1))).astype(np.int32))
+                lm._q4_cache[id(mod)] = (w_p4, w_sc, w_zcorr)
+            elif quant_mode == "int8":
+                w_i8 = np.ascontiguousarray(np.load(buf, allow_pickle=False))
+                w_sc = np.ascontiguousarray(np.load(buf, allow_pickle=False))
+                w_zcorr = np.ascontiguousarray((64 * w_i8.astype(np.int32).sum(axis=1)).astype(np.int32))
+                lm._q8_cache[id(mod)] = (w_i8, w_sc, w_zcorr)
+            else:
+                w_f32 = np.load(buf, allow_pickle=False)
+                mod.weight.copy_(torch.from_numpy(w_f32))
+            if mod.bias is not None:
+                b_f32 = np.load(buf, allow_pickle=False)
+                mod.bias.copy_(torch.from_numpy(b_f32))
+
+        named_params = dict(lm.named_parameters())
+        for pname in lm_meta["other_names"]:
+            arr = np.load(buf, allow_pickle=False)
+            named_params[pname].copy_(torch.from_numpy(arr))
+
+    lm.eval()
+    if so_path is not None:
+        lm.attach_cpp_det_lib(so_path)
+    return lm
+
+
+# ---------------------------------------------------------------------------
 # Fast Codec Helpers: LZMA-6, PPMd7 (`pyppmd`), and C++ B12v4 + Streaming PPMd O25
 # ---------------------------------------------------------------------------
 def _try_import_pyppmd():
@@ -244,6 +355,7 @@ def write_h100_archive(
     manifest: dict[str, Any],
     bodies_blob: bytes,
     side_blobs: list[bytes],
+    lm_weights_blob: bytes = b"",
 ) -> int:
     assert len(raw_sha256) == 32
     man_bytes = lzma.compress(json.dumps(manifest, separators=(",", ":")).encode("utf-8"), preset=6)
@@ -254,6 +366,8 @@ def write_h100_archive(
         f.write(raw_sha256)
         f.write(struct.pack("<I", len(man_bytes)))
         f.write(man_bytes)
+        if lm_weights_blob:
+            f.write(lm_weights_blob)
         f.write(bodies_blob)
         for sb in side_blobs:
             if sb:
@@ -261,7 +375,7 @@ def write_h100_archive(
     return out_path.stat().st_size
 
 
-def read_h100_archive(in_path: Path) -> tuple[int, bytes, dict[str, Any], bytes, list[bytes]]:
+def read_h100_archive(in_path: Path) -> tuple[int, bytes, dict[str, Any], bytes, list[bytes], bytes]:
     with open(in_path, "rb") as f:
         magic = f.read(8)
         assert magic == H100_MAGIC, f"Invalid .h100 magic: {magic!r}"
@@ -269,6 +383,9 @@ def read_h100_archive(in_path: Path) -> tuple[int, bytes, dict[str, Any], bytes,
         raw_sha256 = f.read(32)
         (man_len,) = struct.unpack("<I", f.read(4))
         manifest = json.loads(lzma.decompress(f.read(man_len)).decode("utf-8"))
+        lm_len = int((manifest.get("lm") or {}).get("weights_len", 0))
+        lm_weights_blob = f.read(lm_len) if lm_len > 0 else b""
+        assert len(lm_weights_blob) == lm_len, "Truncated lm_weights payload in .h100!"
         b_len = int(manifest["bodies"]["comp_len"])
         bodies_blob = f.read(b_len)
         assert len(bodies_blob) == b_len, "Truncated bodies payload in .h100!"
@@ -278,7 +395,7 @@ def read_h100_archive(in_path: Path) -> tuple[int, bytes, dict[str, Any], bytes,
             sb = f.read(s_len) if s_len > 0 else b""
             assert len(sb) == s_len, f"Truncated side payload `{sm['name']}` in .h100!"
             side_blobs.append(sb)
-    return raw_size, raw_sha256, manifest, bodies_blob, side_blobs
+    return raw_size, raw_sha256, manifest, bodies_blob, side_blobs, lm_weights_blob
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +411,11 @@ def compress_file(
     bodies_ppmd_order: int = 25,
     bodies_ppmd_mem_mb: int = 6144,
     bucket_iw_targets: bool = False,
+    lm: Optional[Any] = None,
+    lm_quant_mode: str = "int4",
+    lm_ppmd_skip_tau: float = 0.90,
+    lm_tile_k: int = 8,
+    lm_warmup_prefix_len: int = 0,
     verbose: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -313,10 +435,14 @@ def compress_file(
 
     # Stage 2: Side-Stream Squeeze v2
     t2 = time.perf_counter()
+    empty_side_names = sorted(k for k, v in streams.items() if len(v) == 0)
     non_empty_sides = {k: v for k, v in streams.items() if len(v) > 0}
     sq_sides = encode_side_streams_v2(non_empty_sides, bucket_iw_targets=bucket_iw_targets)
     if verbose:
         print(f"  [2/4] Side Squeeze v2 in {time.perf_counter()-t2:.1f}s -> {len(non_empty_sides)} -> {len(sq_sides)} streams", flush=True)
+
+    lm_weights_blob = b""
+    lm_meta: Optional[dict[str, Any]] = None
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -344,7 +470,7 @@ def compress_file(
         if verbose:
             print(f"  [3/4] Sides compressed in {time.perf_counter()-t3:.1f}s -> {side_tot:,d} B ({len(side_metas)} streams)", flush=True)
 
-        # Stage 4: Compress bodies
+        # Stage 4: Compress bodies (Pre-LM B12v4+PPMd O25 OR LM-assisted lazy-prefill B12v4+PPMd+LM!)
         t4 = time.perf_counter()
         eff_bod_mem = min(bodies_ppmd_mem_mb, max(64, int(len(bodies_raw) // 25_000) * 16))
         eff_bod_tb = min(bodies_table_bits, 19 if len(bodies_raw) < 2_000_000 else (21 if len(bodies_raw) < 20_000_000 else bodies_table_bits))
@@ -354,37 +480,108 @@ def compress_file(
             "ppmd_mem_mb": eff_bod_mem,
             "adaptive_tau": 7.5,
         }
-        bodies_blob, bodies_meta = _compress_one_stream(
-            "bodies", bodies_raw,
-            allow_b12=allow_b12,
-            b12_min_bytes=1,
-            b12_params=bod_params,
-            work_dir=work,
-            repo_root=repo_root,
-        )
-        if verbose:
-            print(
-                f"  [4/4] Bodies compressed ({bodies_meta['codec']}) in {time.perf_counter()-t4:.1f}s -> {len(bodies_blob):,d} B",
-                flush=True,
-            )
 
-    manifest = {
+        if lm is not None:
+            from .speculative_codec import CppB12V4Session, PyMirrorCodecSession, encode_with_lm
+
+            lm_weights_blob, lm_meta = _pack_dummy_lm_weights(lm, quant_mode=lm_quant_mode)
+            if allow_b12 and so is not None:
+                lm.attach_cpp_det_lib(so)
+                ac_tmp = work / "bodies_lm.b12"
+                sess = CppB12V4Session(
+                    so, is_decode=False, expected_n=len(bodies_raw), out_ac_path=ac_tmp,
+                    has_lm_mode=True, ppmd_order=int(bod_params["ppmd_order"]),
+                    ppmd_mem_mb=int(bod_params["ppmd_mem_mb"]), ppmd_use_disk=False,
+                    adaptive_tau=float(bod_params["adaptive_tau"]), table_bits=int(bod_params["table_bits"]),
+                )
+                try:
+                    bodies_blob, lm_stats = encode_with_lm(
+                        bodies_raw, lm, sess, tile_k=lm_tile_k, ppmd_skip_tau=lm_ppmd_skip_tau,
+                        fixed_pad_k=0, warmup_prefix_len=lm_warmup_prefix_len, lazy_prefill=True,
+                    )
+                finally:
+                    sess.close()
+                bod_codec = "b12v4_lm"
+                bod_params_full = {
+                    **bod_params,
+                    "ppmd_skip_tau": float(lm_ppmd_skip_tau),
+                    "warmup_prefix_len": int(lm_warmup_prefix_len),
+                }
+            else:
+                sess_py = PyMirrorCodecSession(is_decode=False, expected_n=len(bodies_raw), has_lm_mode=True)
+                fixed_pad = max(lm_tile_k, 8)
+                bodies_blob, lm_stats = encode_with_lm(
+                    bodies_raw, lm, sess_py, tile_k=lm_tile_k, ppmd_skip_tau=lm_ppmd_skip_tau,
+                    fixed_pad_k=fixed_pad, warmup_prefix_len=lm_warmup_prefix_len, lazy_prefill=True,
+                )
+                bod_codec = "pymirror_lm"
+                bod_params_full = {
+                    "ppmd_skip_tau": float(lm_ppmd_skip_tau),
+                    "warmup_prefix_len": int(lm_warmup_prefix_len),
+                    "fixed_pad_k": int(fixed_pad),
+                }
+            bodies_meta = {
+                "name": "bodies",
+                "raw_len": len(bodies_raw),
+                "codec": bod_codec,
+                "comp_len": len(bodies_blob),
+                "params": bod_params_full,
+            }
+            if verbose:
+                print(
+                    f"  [4/4] Bodies compressed ({bod_codec}, quant={lm_quant_mode}, tau={lm_ppmd_skip_tau}) "
+                    f"in {time.perf_counter()-t4:.1f}s -> {len(bodies_blob):,d} B "
+                    f"(lm_w={len(lm_weights_blob):,d} B, gated={lm_stats.lm_gated_bytes:,d}/{lm_stats.n_bytes:,d}, "
+                    f"calls={lm_stats.lm_forward_calls:,d})",
+                    flush=True,
+                )
+        else:
+            bodies_blob, bodies_meta = _compress_one_stream(
+                "bodies", bodies_raw,
+                allow_b12=allow_b12,
+                b12_min_bytes=1,
+                b12_params=bod_params,
+                work_dir=work,
+                repo_root=repo_root,
+            )
+            if verbose:
+                print(
+                    f"  [4/4] Bodies compressed ({bodies_meta['codec']}) in {time.perf_counter()-t4:.1f}s -> {len(bodies_blob):,d} B",
+                    flush=True,
+                )
+
+    manifest: dict[str, Any] = {
         "format": "h100-v1",
         "layer1": "v20",
         "side_squeeze_v2": True,
         "bucket_iw_targets": bucket_iw_targets,
+        "empty_sides": empty_side_names,
         "bodies": bodies_meta,
         "sides": side_metas,
     }
-    arc_size = write_h100_archive(output_h100, raw_size, raw_sha, manifest, bodies_blob, side_blobs)
+    if lm_meta is not None:
+        manifest["lm"] = lm_meta
+    arc_size = write_h100_archive(
+        output_h100, raw_size, raw_sha, manifest, bodies_blob, side_blobs, lm_weights_blob=lm_weights_blob
+    )
     dt = time.perf_counter() - t0
     if verbose:
+        hdr_b = arc_size - len(bodies_blob) - side_tot - len(lm_weights_blob)
+        lm_str = f" + lm_w={len(lm_weights_blob):,d}" if lm_weights_blob else ""
         print(
             f"==> [H100 DONE] {raw_size:,d} B -> {arc_size:,d} B ({arc_size/1e6:.3f} MB | "
-            f"{arc_size*8/max(raw_size,1):.4f} bpb_raw) [bodies={len(bodies_blob):,d} + sides={side_tot:,d} + hdr={arc_size-len(bodies_blob)-side_tot:,d}] in {dt:.1f}s",
+            f"{arc_size*8/max(raw_size,1):.4f} bpb_raw) [bodies={len(bodies_blob):,d} + sides={side_tot:,d}{lm_str} + hdr={hdr_b:,d}] in {dt:.1f}s",
             flush=True,
         )
-    return {"raw_size": raw_size, "archive_size": arc_size, "bodies_comp": len(bodies_blob), "sides_comp": side_tot, "sha256": raw_sha.hex(), "sec": dt}
+    return {
+        "raw_size": raw_size,
+        "archive_size": arc_size,
+        "bodies_comp": len(bodies_blob),
+        "sides_comp": side_tot,
+        "lm_weights_comp": len(lm_weights_blob),
+        "sha256": raw_sha.hex(),
+        "sec": dt,
+    }
 
 
 def decompress_file(
@@ -392,10 +589,12 @@ def decompress_file(
     output_path: Path,
     repo_root: Path,
     ppmd_use_disk: bool = False,
+    spec_k: int = 8,
+    draft_min_conf: float = 0.45,
     verbose: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    raw_size, expected_sha, manifest, bodies_blob, side_blobs = read_h100_archive(input_h100)
+    raw_size, expected_sha, manifest, bodies_blob, side_blobs, lm_weights_blob = read_h100_archive(input_h100)
     if verbose:
         print(
             f"[H100 Decompress] {input_h100} ({input_h100.stat().st_size:,d} B) -> target {raw_size:,d} B "
@@ -403,7 +602,8 @@ def decompress_file(
             flush=True,
         )
 
-    needs_cpp = manifest["bodies"]["codec"] == "b12v4" or any(m["codec"] == "b12v4" for m in manifest["sides"])
+    bod_codec = manifest["bodies"]["codec"]
+    needs_cpp = bod_codec in ("b12v4", "b12v4_lm") or any(m["codec"] == "b12v4" for m in manifest["sides"])
     with tempfile.TemporaryDirectory() as td:
         so = compile_layer4_cpp(Path(td), repo_root) if needs_cpp else None
 
@@ -421,15 +621,55 @@ def decompress_file(
         else:
             v20_sides = sq_sides
 
-        # 3) Decode bodies
+        # 3) Decode bodies (Pre-LM OR LM-assisted lazy-prefill + speculative PPMd decode!)
         t2 = time.perf_counter()
-        bodies_raw = _decompress_one_stream(bodies_blob, manifest["bodies"], so_path=so, ppmd_use_disk=ppmd_use_disk)
-        if verbose:
-            print(f"  [2/3] Decoded bodies ({len(bodies_raw):,d} B) in {time.perf_counter()-t2:.1f}s", flush=True)
+        if bod_codec in ("b12v4_lm", "pymirror_lm"):
+            from .speculative_codec import CppB12V4Session, PyMirrorCodecSession, decode_speculative_with_lm
+
+            bp = manifest["bodies"].get("params", {})
+            lm_obj = _unpack_dummy_lm_weights(manifest["lm"], lm_weights_blob, so_path=so if bod_codec == "b12v4_lm" else None)
+            tau = float(bp.get("ppmd_skip_tau", 0.0))
+            w_len = int(bp.get("warmup_prefix_len", 0))
+            if bod_codec == "b12v4_lm":
+                assert so is not None, "C++ library required to decode `b12v4_lm` stream!"
+                sess = CppB12V4Session(
+                    so, is_decode=True, ac_bytes=bodies_blob, has_lm_mode=True,
+                    ppmd_order=int(bp["ppmd_order"]), ppmd_mem_mb=int(bp["ppmd_mem_mb"]),
+                    ppmd_use_disk=ppmd_use_disk, adaptive_tau=float(bp.get("adaptive_tau", 7.5)),
+                    table_bits=int(bp["table_bits"]),
+                )
+                try:
+                    bodies_raw, dec_stats = decode_speculative_with_lm(
+                        bodies_blob, lm_obj, sess, spec_k=spec_k, ppmd_skip_tau=tau,
+                        fixed_pad_k=0, draft_min_conf=draft_min_conf, warmup_prefix_len=w_len, lazy_prefill=True,
+                    )
+                finally:
+                    sess.close()
+            else:
+                sess_py = PyMirrorCodecSession(is_decode=True, ac_bytes=bodies_blob, has_lm_mode=True)
+                fixed_pad = int(bp.get("fixed_pad_k", 0))
+                bodies_raw, dec_stats = decode_speculative_with_lm(
+                    bodies_blob, lm_obj, sess_py, spec_k=min(spec_k, fixed_pad) if fixed_pad > 0 else spec_k,
+                    ppmd_skip_tau=tau, fixed_pad_k=fixed_pad, draft_min_conf=draft_min_conf,
+                    warmup_prefix_len=w_len, lazy_prefill=True,
+                )
+            if verbose:
+                print(
+                    f"  [2/3] Decoded bodies ({bod_codec}, {len(bodies_raw):,d} B) in {time.perf_counter()-t2:.1f}s "
+                    f"(calls={dec_stats.lm_forward_calls:,d}, B/call={dec_stats.bytes_per_lm_call:.2f}, "
+                    f"gated={dec_stats.lm_gated_bytes:,d}, lm_head_saved={100*dec_stats.lm_head_saved_frac:.1f}%)",
+                    flush=True,
+                )
+        else:
+            bodies_raw = _decompress_one_stream(bodies_blob, manifest["bodies"], so_path=so, ppmd_use_disk=ppmd_use_disk)
+            if verbose:
+                print(f"  [2/3] Decoded bodies ({len(bodies_raw):,d} B) in {time.perf_counter()-t2:.1f}s", flush=True)
 
     # 4) Inverse Layer 1 V20
     t3 = time.perf_counter()
     full_streams = dict(v20_sides)
+    for k in manifest.get("empty_sides", []):
+        full_streams.setdefault(k, b"")
     full_streams["bodies"] = bodies_raw
     raw_out = decode_layer1_v20(full_streams, Layer1V20Config())
     got_sha = hashlib.sha256(raw_out).digest()

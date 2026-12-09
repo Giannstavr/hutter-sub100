@@ -263,6 +263,86 @@ def test_5_cpp_b12v4_speculative_if_available() -> None:
         )
 
 
+def test_6_lazy_deferred_prefill_and_h100_lm() -> None:
+    print("\n[TEST 6] Lazy Deferred Context Prefill (Eager==Lazy) + End-to-End `.h100` LM Archive...")
+    from src.codec.hutter_archiver import compress_file, decompress_file
+
+    raw = load_real_bodies_slice(n_bytes=1500, offset=1_000_000)
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    lm = DummyByteLM(d_model=64, n_layers=2, n_heads=4, max_ctx=64, max_batch_slack=32, seed=42)
+
+    for qm in ("int4", "int8", "fp32"):
+        lm.set_quant_mode(qm)
+        fpad = 8  # PyTorch MKL _bmm_nt on Windows (no C++ det_bmm_nt) requires constant M=fixed_pad_k!
+        s_e = PyMirrorCodecSession(is_decode=False, expected_n=len(raw), has_lm_mode=True)
+        ac_e, st_e = encode_with_lm(raw, lm, s_e, tile_k=8, ppmd_skip_tau=0.60, fixed_pad_k=fpad, lazy_prefill=False)
+        s_l = PyMirrorCodecSession(is_decode=False, expected_n=len(raw), has_lm_mode=True)
+        ac_l, st_l = encode_with_lm(raw, lm, s_l, tile_k=8, ppmd_skip_tau=0.60, fixed_pad_k=fpad, lazy_prefill=True)
+        assert ac_e == ac_l, f"{qm}: Eager vs Lazy .b12 bitstream mismatch!"
+
+        s_dn = PyMirrorCodecSession(is_decode=True, ac_bytes=ac_l, has_lm_mode=True)
+        rec_n, st_dn = decode_naive_with_lm(ac_l, lm, s_dn, ppmd_skip_tau=0.60, fixed_pad_k=fpad, lazy_prefill=True)
+        assert rec_n == raw and st_dn.sha256 == raw_sha, f"{qm}: Lazy naive decode failed!"
+
+        s_ds = PyMirrorCodecSession(is_decode=True, ac_bytes=ac_l, has_lm_mode=True)
+        rec_s, st_ds = decode_speculative_with_lm(
+            ac_l, lm, s_ds, spec_k=8, ppmd_skip_tau=0.60, fixed_pad_k=fpad, draft_min_conf=0.40, lazy_prefill=True
+        )
+        assert rec_s == raw and st_ds.sha256 == raw_sha, f"{qm}: Lazy speculative decode failed!"
+        assert st_e.lm_gated_bytes == st_l.lm_gated_bytes == st_dn.lm_gated_bytes == st_ds.lm_gated_bytes
+        print(
+            f"  [{qm.upper():<4s}] Eager==Lazy ({len(ac_l):,d} B) | gated={st_ds.lm_gated_bytes}/{len(raw)} | "
+            f"naive_calls={st_dn.lm_forward_calls} | spec_calls={st_ds.lm_forward_calls} | "
+            f"head_saved={100*st_ds.lm_head_saved_frac:.1f}%"
+        )
+
+    sample_xml = (
+        b"<mediawiki>\n"
+        + b"".join(
+            (
+                f"  <page>\n"
+                f"    <title>Test {i}</title>\n"
+                f"    <id>{100+i}</id>\n"
+                f"    <revision>\n"
+                f"      <id>{500+i}</id>\n"
+                f"      <timestamp>2006-03-01T12:00:{i%60:02d}Z</timestamp>\n"
+                f"      <contributor>\n"
+                f"        <username>User{i%3}</username>\n"
+                f"        <id>{10+i%3}</id>\n"
+                f"      </contributor>\n"
+                f'      <text xml:space="preserve">The town of [[Town {i}]] is in [[County {i%2}]]. '
+                f"Population: {200+i*11}.\n[[Category:Towns]]</text>\n"
+                f"    </revision>\n"
+                f"  </page>\n"
+            ).encode("utf-8")
+            for i in range(15)
+        )
+        + b"</mediawiki>\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        xin = p / "in.xml"
+        xin.write_bytes(sample_xml)
+        h_lm = p / "with_lm.h100"
+        xout_lm = p / "out_lm.xml"
+        c_res = compress_file(
+            xin, h_lm, repo_root=REPO_ROOT, use_b12=False,
+            lm=lm, lm_quant_mode="int4", lm_ppmd_skip_tau=0.60, lm_tile_k=8, verbose=False,
+        )
+        decompress_file(h_lm, xout_lm, repo_root=REPO_ROOT, spec_k=8, draft_min_conf=0.40, verbose=False)
+        assert xout_lm.read_bytes() == sample_xml, "End-to-end .h100 LM round-trip failed!"
+        # Also verify Pre-LM (no LM) backwards compatibility
+        h_no = p / "no_lm.h100"
+        xout_no = p / "out_no.xml"
+        compress_file(xin, h_no, repo_root=REPO_ROOT, use_b12=False, verbose=False)
+        decompress_file(h_no, xout_no, repo_root=REPO_ROOT, verbose=False)
+        assert xout_no.read_bytes() == sample_xml, "Pre-LM .h100 round-trip failed!"
+        print(
+            f"  PASS: Single-file `.h100` WITH packed INT4 LM weights ({c_res['lm_weights_comp']:,d} B) "
+            f"+ lazy-prefill round-tripped 100% SHA-256 BIT-EXACT!"
+        )
+
+
 def main() -> None:
     t0 = time.perf_counter()
     test_1_determinism_and_sliding_window()
@@ -270,6 +350,7 @@ def main() -> None:
     test_3_causal_confidence_gating()
     test_4_hard_byte_training_pipeline()
     test_5_cpp_b12v4_speculative_if_available()
+    test_6_lazy_deferred_prefill_and_h100_lm()
     print(f"\nALL DUMMY-LM PRE-TRAINING CHECKS PASSED in {time.perf_counter() - t0:.2f}s!")
 
 
