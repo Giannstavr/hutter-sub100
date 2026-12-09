@@ -1086,7 +1086,6 @@ def run_full_stack_on_winner(
             fw_probs_u16=l3.fw_probs_u16,
             adaptive_tau=7.5,
             table_bits=20,
-            trace_start_byte=0,
             trace_n_bytes=n,
             work_dir=work,
             repo_root=REPO_ROOT,

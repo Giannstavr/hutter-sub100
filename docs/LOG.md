@@ -132,4 +132,13 @@ All 1 GB runs executed on Kaggle CPU (`enwik9`, `sha256=159b85351e5f76e6...`). F
   - **`bpe_4096` (`V=4096`, `7.87M`, `597` steps):** `Hard bpb=4.0571` | `wt=2.754 MB` → **DROPPED** (strictly beaten by `bpe_2048` on both loss and weights).
 - **Next:** Run equal-steps (`2,000` steps) tiebreaker (`byte_masked` vs `bpe_2048` + exact `BytePrefixTrie`), BOTH through real C++ `B12v4+PPMd O25 @ tau=0.90`, then auto-run full stacked `DynamicEval TTT + B10 RetoMaton + B11 Fast-Weight Lane 4 + B12v4 + B14 BITLSTM-48 INT8` on the winner!
 
+### F. Phase 2 — Equal-Steps Tiebreaker (`byte_masked` vs `bpe_2048` + `BytePrefixTrie`) & Stacked TTT/B10/B11 (`af964c6`, Kaggle `2× T4`)
+- **UNANIMOUS WINNER: `bpe_2048` + Zero-Leakage Telescoping `BytePrefixTrie`!** (Same `2,000` steps, `25 MB` train, true per-out-channel INT4 weights, real C++ `B12v4 + PPMd O25 @ tau=0.90` on identical `256 KB` held-out val):
+  - **`byte_masked` (`V=256`, `6.39M`):** `Hard bpb=3.7748` | `all_lm=3.4328` | `B12+LM=3.0567` (`-18.22%`, `proj bodies=99.52 MB`) | `wt=2.335 MB` → **`Fused+2xWt = 104.19 MB`** (`1.000×` CPU MACs, `205 KB/s` train)
+  - **`bpe_2048` (`V=2048`, `7.08M`, `1.807 B/tok`, `5.1 KB` vocab):** **`Hard bpb=3.2562`** (`-0.519 bpb`!) | **`all_lm=3.1768`** | **`B12+LM=2.9438` (`-21.24%`!, `proj bodies=95.85 MB`)** | `wt=2.681 MB` → **`Fused+2xWt = 101.21 MB`** (**`-2.98 MB` NET WIN**, **`0.606×` CPU MACs (`1.65×` faster!)**, **`360 KB/s` train (`1.75×` faster!)**)
+- **0-Byte Post-LM Stacking on `bpe_2048` (`512 KB` held-out val, `Pre-LM = 3.4453 bpb_s`):**
+  - **Stage 2 (`DynamicEval Online TTT`, 0 B):** Standalone byte bpb `3.4404 → 2.9878` (**`-0.4526 bpb` FREE!**); C++ `B12v4+O25 + LM+TTT @ tau=0.90` = **`2.7260 bpb_s`** (`-20.88%`, `96.29 MB` proj bodies!)
+  - **Stage 3 (`B10 RetoMaton SEMCACHE` + `B11 Fast-Weight`, 0 B):** Stacked cleanly ON TOP of TTT: `2.9894 → 2.8751` (**`-0.1143 bpb` MORE FREE**, `70.3%` follower hit rate!) + `B11_FW = 2.9378` (`-0.0516 bpb` for Lane 4!).
+  - *(Fixed 1-line `trace_start_byte` kwarg bug in Stage 4 `run_layer4_b12_b13` call to run Stages 4–5 cleanly!)*
+
 
