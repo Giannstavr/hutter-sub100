@@ -171,6 +171,8 @@ def _rd_surrogate_matrix(w: Any) -> Any:
 def compute_rd_entropy_loss(params: dict[str, Any]) -> Any:
     """Sum outlier-preserving RD-QAT penalty across all quantized 2D weight matrices."""
     tot = _rd_surrogate_matrix(params["emb"])
+    if "val_emb" in params:
+        tot = tot + _rd_surrogate_matrix(params["val_emb"])
     for lp in params["layers"]:
         for k in ("qkv_proj", "out_proj", "w_gate_up", "w_down"):
             tot = tot + _rd_surrogate_matrix(lp[k])
@@ -304,7 +306,11 @@ def forward_logits(
 
     emb_w = _q_int4_ste(params["emb"]) if qat_active else params["emb"]
     e0 = emb_w[x_ids].astype(jnp.bfloat16)
-    ve_tok = params["val_emb"][x_ids].astype(jnp.bfloat16) if (cfg.use_val_emb and "val_emb" in params) else None
+    if cfg.use_val_emb and "val_emb" in params:
+        ve_w = _q_int4_ste(params["val_emb"]) if qat_active else params["val_emb"]
+        ve_tok = ve_w[x_ids].astype(jnp.bfloat16)
+    else:
+        ve_tok = None
 
     block_fn = (
         jax.checkpoint(_single_block, static_argnums=(6, 7))
@@ -481,7 +487,7 @@ def export_int4_stats_and_pack(
 
     for k in sorted(flat.keys()):
         arr = flat[k]
-        is_q = (k == "emb") or (k.startswith("layer_") and arr.ndim == 2)
+        is_q = (k in ("emb", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2)
         if is_q:
             amax = np.max(np.abs(arr), axis=1, keepdims=True)
             scale = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
@@ -546,7 +552,7 @@ def save_checkpoint_npz(
         payload["__wt_stats_json__"] = np.array(json.dumps(wt_stats), dtype=object)
         # Also store exact quantized int8 [-7..7] & float32 scales directly inside the .npz!
         for k, arr in flat.items():
-            if (k == "emb") or (k.startswith("layer_") and arr.ndim == 2):
+            if (k in ("emb", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2):
                 amax = np.max(np.abs(arr), axis=1, keepdims=True)
                 sc = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
                 inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)

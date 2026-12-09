@@ -295,10 +295,10 @@ def prepare_or_load_bpe2048_dataset(
 
 
 # ============================================================================
-# Async Background Batch Prefetcher (Pins TPU v5e-8 Utilization Near 100%!)
+# Async Full-Coverage Epoch Batch Prefetcher (100% of 352 MB Every Epoch!)
 # ============================================================================
 class AsyncScanBatchLoader:
-    """Samples `[scan_steps, global_batch, ctx_len]` batches in a background thread, sharded across all TPU chips."""
+    """Shuffles non-overlapping `ctx_len` blocks across 100% of `bodies.bin` every epoch (random phase shift per epoch!)."""
 
     def __init__(
         self,
@@ -317,17 +317,49 @@ class AsyncScanBatchLoader:
         self.ctx_len = ctx_len
         self.scan_data_sh = scan_data_sh
         self.rng = np.random.default_rng(seed)
-        self.max_start = max(1, len(train_ids) - ctx_len - 2)
+        self.n_toks = len(train_ids)
+        self.ar = np.arange(ctx_len + 1, dtype=np.int64)
+        self._block_starts = self._new_epoch_order()
+        self._cursor = 0
         self.q: queue.Queue[Any] = queue.Queue(maxsize=2)
         self.stop_ev = threading.Event()
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
+    def _new_epoch_order(self) -> np.ndarray:
+        """Build a full-coverage shuffled list of block starts covering 100% of the stream with shifted boundaries."""
+        max_end = self.n_toks - self.ctx_len - 1
+        if max_end <= 0:
+            return np.zeros((1,), dtype=np.int64)
+        shift = int(self.rng.integers(0, min(self.ctx_len, max_end + 1)))
+        starts = np.arange(shift, max_end + 1, self.ctx_len, dtype=np.int64)
+        if shift > 0:
+            # Include the prefix [0..ctx_len] so even the first `shift` tokens are covered!
+            starts = np.concatenate([np.array([0], dtype=np.int64), starts])
+        if len(starts) == 0 or starts[-1] < max_end:
+            # Include the exact tail [max_end..n_toks] so 100.000% of bytes up to EOF are covered!
+            starts = np.concatenate([starts, np.array([max_end], dtype=np.int64)])
+        return self.rng.permutation(starts)
+
+    def _next_starts(self, count: int) -> np.ndarray:
+        out = np.empty(count, dtype=np.int64)
+        filled = 0
+        while filled < count:
+            rem = len(self._block_starts) - self._cursor
+            if rem <= 0:
+                self._block_starts = self._new_epoch_order()
+                self._cursor = 0
+                rem = len(self._block_starts)
+            take = min(count - filled, rem)
+            out[filled : filled + take] = self._block_starts[self._cursor : self._cursor + take]
+            self._cursor += take
+            filled += take
+        return out
+
     def _make_one(self) -> tuple[Any, Any, Any]:
         tot_b = self.scan_steps * self.global_batch
-        starts = self.rng.integers(0, self.max_start, size=tot_b)
-        ar = np.arange(self.ctx_len + 1, dtype=np.int64)
-        idx = starts[:, None] + ar[None, :]
+        starts = self._next_starts(tot_b)
+        idx = starts[:, None] + self.ar[None, :]
         win_ids = self.train_ids[idx]
         win_w = self.train_w[idx]
 
@@ -358,7 +390,7 @@ class AsyncScanBatchLoader:
 
 
 # ============================================================================
-# Unified Training Stage Runner (100% Continuous 352 MB MDL + Patience Early Stop!)
+# Unified Training Stage Runner (100% Continuous 352 MB MDL + Plateau LR + Early Stop!)
 # ============================================================================
 def run_training_stage(
     stage_name: str,
@@ -369,16 +401,19 @@ def run_training_stage(
     max_epochs: float,
     eval_every_epochs: float,
     patience: int,
+    lr_patience: int,
     base_lr: float,
     min_lr_ratio: float,
-    warmup_frac: float,
+    warmup_steps: int,
     global_batch: int,
     scan_steps: int,
     qat_active: bool,
     rd_strength: float,
+    weight_decay: float,
     seed: int,
+    resume_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run Stage 1 (BF16) or Stage 2 (INT4 RD-QAT) on 100.00% of `bodies.bin`, tracking exact full-corpus MDL!"""
+    """Run Stage 1 (BF16) or Stage 2 (INT4 RD-QAT) on 100.00% of `bodies.bin` until early stopping triggers!"""
     devs = jax.devices()
     mesh = Mesh(np.array(devs), ("data",))
     rep_sh = NamedSharding(mesh, P())
@@ -389,17 +424,33 @@ def run_training_stage(
     steps_per_epoch = max(scan_steps, int(round(n_train_toks / toks_per_step)))
     eval_interval_scans = max(1, int(round((eval_every_epochs * steps_per_epoch) / scan_steps)))
     eval_interval_steps = eval_interval_scans * scan_steps
-    max_scans = max(eval_interval_scans, int(math.ceil((max_epochs * steps_per_epoch) / scan_steps)))
-    total_steps = max_scans * scan_steps
-    warmup_steps = max(scan_steps, int(round(total_steps * warmup_frac)))
+    # `max_epochs <= 0` means UNLIMITED: run purely until Plateau LR Decay + Early Stopping converges!
+    max_scans = (
+        max(eval_interval_scans, int(math.ceil((max_epochs * steps_per_epoch) / scan_steps)))
+        if max_epochs > 0.0
+        else 10**9
+    )
+    warmup_steps = max(scan_steps, warmup_steps)
+    min_lr = base_lr * min_lr_ratio
+    rd_ramp_steps = max(float(scan_steps), 0.5 * steps_per_epoch)
 
+    # Restore stateful resume info when continuing across hardware (e.g. L4 -> H100 / TPU v5e-8)
+    ep_offset = float(resume_meta.get("epoch", 0.0)) if resume_meta else 0.0
+    step_offset = int(resume_meta.get("step", 0)) if resume_meta else 0
+    lr_cap = float(resume_meta.get("lr", base_lr)) if resume_meta else base_lr
+    best_metric = float(resume_meta.get("tracked_metric", float("inf"))) if resume_meta else float("inf")
+    is_resumed = resume_meta is not None and step_offset > 0
+
+    cap_str = f"max_ep={max_epochs}" if max_epochs > 0.0 else "UNLIMITED (early-stop driven)"
     print(f"\n{'='*104}", flush=True)
     print(
-        f"[{stage_name}] 100% FULL-352MB MDL MODE | qat={qat_active} | rd_str={rd_strength} | "
-        f"lr={base_lr:.2e} -> {base_lr*min_lr_ratio:.2e} | max_epochs={max_epochs} ({total_steps:,d} st, {steps_per_epoch:,d} st/ep) | "
-        f"ckpt every {eval_interval_steps:,d} st | patience={patience} | bs={global_batch}x{cfg.ctx_len} (scan={scan_steps})",
+        f"[{stage_name}] 100% FULL-352MB MDL | qat={qat_active} | rd_str={rd_strength:.2e} | wd={weight_decay} | "
+        f"lr={lr_cap:.2e} (plateau x0.5 @ pat={lr_patience}, min={min_lr:.1e}) | {cap_str} | "
+        f"ckpt every {eval_interval_steps:,d} st ({eval_every_epochs} ep) | stop_pat={patience} | bs={global_batch}x{cfg.ctx_len} (scan={scan_steps})",
         flush=True,
     )
+    if is_resumed:
+        print(f"  [RESUMED] From ep={ep_offset:.2f} (step={step_offset:,d}) | lr={lr_cap:.2e} | best_metric={best_metric:.4f}", flush=True)
     print(f"{'='*104}", flush=True)
 
     opt_state = init_adamw_state(params_init)
@@ -413,7 +464,7 @@ def run_training_stage(
             (_, ce), grads = jax.value_and_grad(compute_weighted_ce_loss, has_aux=True)(
                 pp, xb, yb, wb, cfg, qat_active, rd_v
             )
-            pp_new, oo_new, _ = adamw_step(pp, oo, grads, lr_v)
+            pp_new, oo_new, _ = adamw_step(pp, oo, grads, lr_v, weight_decay=weight_decay)
             return (pp_new, oo_new), ce
 
         (p_out, o_out), ces = lax.scan(_body, (p_c, o_c), (xs, ys, ws))
@@ -433,7 +484,6 @@ def run_training_stage(
     gated_prelm_bits = float(meta["gated_prelm_bits"])
     vocab_mb = float(meta["vocab_xz_bytes"]) / 1e6
     b_per_tok = float(meta["train_b_per_tok"])
-    # Scale to exact 352,001,901 B bodies.bin (1.000x on full run, proportional on --quick)
     scale_352 = 352_001_901.0 / max(total_n, 1.0)
     FROZEN_SIDES_MB = 15.614152
 
@@ -446,10 +496,10 @@ def run_training_stage(
     flops_per_tok = estimate_flops_per_token(cfg)
     _, peak_tflops = detect_peak_tflops()
 
-    best_metric = float("inf")
-    best_step = 0
-    best_info: dict[str, Any] = {}
+    best_step = step_offset
+    best_info: dict[str, Any] = dict(resume_meta) if is_resumed and resume_meta else {}
     no_improve = 0
+    lr_bad = 0
     history: list[dict[str, Any]] = []
 
     best_path = ckpt_dir / f"{stage_name}_best.npz"
@@ -464,11 +514,12 @@ def run_training_stage(
         if tqdm is None:
             return None
         rem_scans = min(eval_interval_scans, max_scans - next_scan_idx + 1)
-        ep_start = ((next_scan_idx - 1) * scan_steps) / max(steps_per_epoch, 1)
-        ep_end = min(max_epochs, ((next_scan_idx - 1 + rem_scans) * scan_steps) / max(steps_per_epoch, 1))
+        ep_start = ep_offset + ((next_scan_idx - 1) * scan_steps) / max(steps_per_epoch, 1)
+        ep_end = ep_offset + ((next_scan_idx - 1 + rem_scans) * scan_steps) / max(steps_per_epoch, 1)
+        cap_tag = f"/{max_epochs:.0f}" if max_epochs > 0.0 else ""
         return tqdm(
             total=rem_scans * scan_steps,
-            desc=f"[{stage_name}] ep {ep_start:.1f}->{ep_end:.1f}/{max_epochs:.0f}",
+            desc=f"[{stage_name}] ep {ep_start:.1f}->{ep_end:.1f}{cap_tag}",
             unit="st",
             dynamic_ncols=True,
             mininterval=1.0,
@@ -477,21 +528,24 @@ def run_training_stage(
         )
 
     try:
-        for scan_idx in range(1, max_scans + 1):
+        scan_idx = 0
+        while scan_idx < max_scans:
+            scan_idx += 1
             if pbar is None and scan_idx > 1:
                 pbar = _open_epoch_pbar(scan_idx)
 
-            cur_step = scan_idx * scan_steps
-            # Cosine LR schedule with linear warmup
-            if cur_step <= warmup_steps:
-                lr_now = base_lr * (cur_step / max(warmup_steps, 1))
-            else:
-                prog = min(1.0, (cur_step - warmup_steps) / max(1, total_steps - warmup_steps))
-                lr_now = base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            local_step = scan_idx * scan_steps
+            cur_step = step_offset + local_step
 
-            # Ramp RD-QAT penalty gently over first 10% of Stage 2 so INT4 stabilizes cleanly
+            # Infinite-horizon LR: short linear warmup -> current plateau `lr_cap` (halved automatically on plateau!)
+            if (not is_resumed) and (local_step <= warmup_steps):
+                lr_now = lr_cap * (local_step / max(warmup_steps, 1))
+            else:
+                lr_now = lr_cap
+
+            # Ramp exact MDL RD-QAT penalty gently over first 0.5 epochs of Stage 2
             if qat_active and rd_strength > 0.0:
-                rd_now = rd_strength * min(1.0, cur_step / max(1.0, 0.10 * total_steps))
+                rd_now = rd_strength * min(1.0, cur_step / rd_ramp_steps)
             else:
                 rd_now = 0.0
 
@@ -531,7 +585,7 @@ def run_training_stage(
                     refresh=False,
                 )
 
-            # End-of-Epoch / Interval Checkpoint + Early Stopping directly on 100% Training MDL!
+            # End-of-Epoch / Interval Checkpoint + Plateau LR Halving + Early Stopping!
             if (scan_idx % eval_interval_scans == 0) or (scan_idx == max_scans):
                 if pbar is not None:
                     pbar.close()
@@ -548,7 +602,7 @@ def run_training_stage(
                 tail_bpt = float(np.mean(interval_bpts[-tail_n:]))
                 ep_hyb_bpb, ep_bodies_mb = _bpt_to_hybrid_bpb_and_mb(ep_bpt)
                 tail_hyb_bpb, tail_bodies_mb = _bpt_to_hybrid_bpb_and_mb(tail_bpt)
-                ep_now = cur_step / max(steps_per_epoch, 1)
+                ep_now = ep_offset + (local_step / max(steps_per_epoch, 1))
 
                 # Pull host copy of params for atomic checkpointing & Stage 2 INT4 weight compression check
                 p_host = jax.device_get(p_rep)
@@ -561,24 +615,35 @@ def run_training_stage(
                     # Track Stage 2 directly on TRUE INT4 100% corpus MDL (bodies + 1x compressed INT4 weights + vocab)!
                     mdl_mb = tail_bodies_mb + wt_mb + vocab_mb
                     tracked_metric = ep_bodies_mb + wt_mb + vocab_mb
+                    min_delta = 0.005  # 5 KB meaningful MDL improvement
                 else:
                     mdl_mb = tail_bodies_mb
                     tracked_metric = ep_hyb_bpb
+                    min_delta = 1e-4
 
                 proj_1gb_mb = mdl_mb + FROZEN_SIDES_MB
-                is_best = tracked_metric < best_metric - 1e-4
+                is_best = tracked_metric < best_metric - min_delta
+                lr_note = ""
                 if is_best:
                     best_metric = tracked_metric
                     best_step = cur_step
                     no_improve = 0
+                    lr_bad = 0
                 else:
                     no_improve += 1
+                    lr_bad += 1
+                    if lr_bad >= lr_patience and lr_cap > min_lr * 1.01:
+                        new_lr = max(min_lr, lr_cap * 0.5)
+                        lr_note = f" [LR {lr_cap:.1e}->{new_lr:.1e}]"
+                        lr_cap = new_lr
+                        lr_bad = 0
 
                 rec = {
                     "stage": stage_name,
                     "step": int(cur_step),
                     "epoch": float(ep_now),
-                    "lr": float(lr_now),
+                    "lr": float(lr_cap),
+                    "tracked_metric": float(tracked_metric),
                     "train_ep_bpt": float(ep_bpt),
                     "train_tail_bpt": float(tail_bpt),
                     "train_ep_hyb_bpb": float(ep_hyb_bpb),
@@ -609,7 +674,7 @@ def run_training_stage(
                     sz_tag = f" | bodies={tail_bodies_mb:.2f}MB + INT4wt={wt_mb:.2f}MB ({shannon_bpp:.2f}b/p) + sides=15.61 -> 1GB~{proj_1gb_mb:.2f}MB"
                 else:
                     sz_tag = f" | bodies={tail_bodies_mb:.2f}MB (ep={ep_bodies_mb:.2f}MB) | +sides~{proj_1gb_mb:.2f}MB"
-                star = " *BEST*" if is_best else f" (pat {no_improve}/{patience})"
+                star = " *BEST*" if is_best else f" (pat {no_improve}/{patience}){lr_note}"
                 print(
                     f"  ep={ep_now:5.2f} st={cur_step:6d} | bpt={ep_bpt:.4f} (tail={tail_bpt:.4f}) | "
                     f"hyb={tail_hyb_bpb:.4f} bpb{sz_tag} | {tf_int:5.1f} TF ({mb_s:4.2f} MB/s){star}",
@@ -621,7 +686,7 @@ def run_training_stage(
 
                 if no_improve >= patience:
                     print(
-                        f"  ==> [EARLY STOPPING] No improvement for {patience} consecutive epochs! "
+                        f"  ==> [EARLY STOPPING] No improvement for {patience} consecutive evals! "
                         f"Best was step={best_step} ({best_metric:.4f}). Reloading `{best_path.name}`!",
                         flush=True,
                     )
@@ -631,8 +696,9 @@ def run_training_stage(
             pbar.close()
         loader.close()
 
-    # Reload exact best checkpoint before returning!
-    best_params, _, _ = load_checkpoint_npz(best_path)
+    # Reload exact best checkpoint before returning (fall back to last if resumed run never beat prior best)
+    load_target = best_path if best_path.exists() else last_path
+    best_params, _, _ = load_checkpoint_npz(load_target)
     return best_params, {"stage": stage_name, "best": best_info, "history": history}
 
 
@@ -649,22 +715,23 @@ def main() -> None:
     ap.add_argument("--lora-rank", type=int, default=8)
     ap.add_argument("--ctx-len", type=int, default=1024)
     ap.add_argument("--no-remat", action="store_true")
-    # TPU batch & scan loop
-    ap.add_argument("--global-batch", type=int, default=512, help="Global batch across all 8 TPU chips (default 512 = 64/chip)")
-    ap.add_argument("--scan-steps", type=int, default=20, help="Fused lax.scan steps per TPU dispatch (default 20)")
-    ap.add_argument("--eval-per-dev-bs", type=int, default=32)
-    # Stage 1 (BF16 Base Model) + Early Stopping
-    ap.add_argument("--stage1-max-epochs", type=float, default=25.0)
-    ap.add_argument("--stage1-eval-every", type=float, default=1.0, help="Eval & checkpoint every N epochs in Stage 1")
-    ap.add_argument("--stage1-lr", type=float, default=1.2e-3)
-    ap.add_argument("--patience", type=int, default=4, help="Early stopping patience (default 4 evals)")
-    # Stage 2 (INT4 Proximal RD-QAT Refinement) + Own Early Stopping
-    ap.add_argument("--stage2-max-epochs", type=float, default=8.0)
+    # Batch & scan loop
+    ap.add_argument("--global-batch", type=int, default=512, help="Global batch across all devices (32 on 1xL4, 256-512 on 8xTPU)")
+    ap.add_argument("--scan-steps", type=int, default=20, help="Fused lax.scan steps per dispatch (10 on 1xL4, 20 on 8xTPU)")
+    # Stage 1 (BF16 Base Model) — Unlimited epochs driven purely by Plateau LR Decay + Early Stopping!
+    ap.add_argument("--stage1-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (stops purely via early stopping!)")
+    ap.add_argument("--stage1-eval-every", type=float, default=1.0, help="Checkpoint & check plateau every N epochs")
+    ap.add_argument("--stage1-lr", type=float, default=1.0e-3)
+    ap.add_argument("--warmup-steps", type=int, default=500)
+    ap.add_argument("--lr-patience", type=int, default=2, help="Halve LR after this many non-improving epochs")
+    ap.add_argument("--patience", type=int, default=4, help="Early stopping patience (consecutive non-improving epochs)")
+    # Stage 2 (INT4 Proximal RD-QAT Refinement) — Unlimited epochs + Exact Data-Scaled MDL Lagrangian!
+    ap.add_argument("--stage2-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (stops purely via early stopping!)")
     ap.add_argument("--stage2-eval-every", type=float, default=0.5)
     ap.add_argument("--stage2-lr", type=float, default=3.0e-4)
-    ap.add_argument("--rd-strength", type=float, default=0.0025)
+    ap.add_argument("--rd-mult", type=float, default=1.5, help="Exact MDL multiplier on (10000*ln2 / active_tokens)")
     ap.add_argument("--only-stage2", action="store_true", help="Skip Stage 1 and refine directly from --stage1-ckpt!")
-    ap.add_argument("--stage1-ckpt", type=str, default="", help="Optional path to saved stage1_bf16_best.npz")
+    ap.add_argument("--stage1-ckpt", type=str, default="", help="Optional path to resume Stage 1 or feed --only-stage2")
     # Paths & quick local CPU verification
     ap.add_argument("--data-dir", type=str, default="", help="Optional explicit path to enwik9-v20-prelm-1gb dir")
     ap.add_argument("--max-bytes", type=int, default=0, help="0 = ALL 352,001,901 bytes of bodies.bin!")
@@ -688,11 +755,12 @@ def main() -> None:
         args.ctx_len = 64
         args.global_batch = max(4, n_dev)
         args.scan_steps = 2
-        args.eval_per_dev_bs = 4
+        args.warmup_steps = 4
         args.stage1_max_epochs = 0.25
         args.stage1_eval_every = 0.10
         args.stage2_max_epochs = 0.20
         args.stage2_eval_every = 0.10
+        args.lr_patience = 1
         args.patience = 2
 
     print(f"[TPU/GPU Trainer] backend={jax.default_backend()} | hw={hw_name} ({peak_tf:.0f} TF peak) | devices={n_dev}", flush=True)
@@ -719,6 +787,11 @@ def main() -> None:
         max_bytes=args.max_bytes,
     )
 
+    # Exact theoretical Rate-Distortion Lagrangian scaled to `active_tokens`:
+    #   L_MDL = active_tokens * CE_bits + sum(weight_bits)  ==>  lambda_exact = 10000 * ln(2) / active_tokens!
+    exact_rd_strength = args.rd_mult * (10_000.0 * math.log(2.0)) / max(float(ds["meta"]["active_tokens"]), 1.0)
+    print(f"[MDL] Exact Stage-2 RD-QAT lambda = {exact_rd_strength:.3e} (rd_mult={args.rd_mult}, active_toks={ds['meta']['active_tokens']:,d})", flush=True)
+
     cfg = TPULMConfig(
         vocab_size=args.vocab_size,
         d_model=args.d_model,
@@ -732,7 +805,7 @@ def main() -> None:
         use_remat=not args.no_remat,
     )
 
-    summary: dict[str, Any] = {"config": asdict(cfg), "dataset": ds["meta"]}
+    summary: dict[str, Any] = {"config": asdict(cfg), "dataset": ds["meta"], "exact_rd_strength": exact_rd_strength}
 
     # Stage 1: BF16 Base LM Training (or load existing stage1_bf16_best.npz)
     if args.only_stage2:
@@ -743,9 +816,11 @@ def main() -> None:
         print(f"[Stage 1 SKIPPED] Loaded best BF16 checkpoint from {s1_path} (hyb_bpb={s1_meta.get('train_tail_hyb_bpb')})", flush=True)
         summary["stage1"] = {"loaded_from": str(s1_path), "meta": s1_meta}
     else:
+        resume_meta: dict[str, Any] | None = None
         if args.stage1_ckpt and Path(args.stage1_ckpt).exists():
-            init_p, _, _ = load_checkpoint_npz(Path(args.stage1_ckpt))
-            print(f"[Stage 1 RESUME] Loaded initial weights from {args.stage1_ckpt}", flush=True)
+            init_p, cfg_loaded, resume_meta = load_checkpoint_npz(Path(args.stage1_ckpt))
+            cfg = TPULMConfig(**{**asdict(cfg_loaded), "use_remat": not args.no_remat})
+            print(f"[Stage 1 RESUME] Loaded weights + state from {args.stage1_ckpt}", flush=True)
         else:
             init_p = init_params(cfg, seed=args.seed)
         print(f"[Model] Phase2LoopedBPE: {count_params(init_p)/1e6:.2f}M unique params ({cfg.n_unique_layers}x{cfg.n_loops}={cfg.n_eff_layers} eff layers!)", flush=True)
@@ -758,18 +833,21 @@ def main() -> None:
             max_epochs=args.stage1_max_epochs,
             eval_every_epochs=args.stage1_eval_every,
             patience=args.patience,
+            lr_patience=args.lr_patience,
             base_lr=args.stage1_lr,
-            min_lr_ratio=0.05,
-            warmup_frac=0.05,
+            min_lr_ratio=0.02,
+            warmup_steps=args.warmup_steps,
             global_batch=args.global_batch,
             scan_steps=args.scan_steps,
             qat_active=False,
             rd_strength=0.0,
+            weight_decay=0.01,
             seed=args.seed,
+            resume_meta=resume_meta,
         )
         summary["stage1"] = s1_res
 
-    # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (starts from best BF16 checkpoint!)
+    # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (starts from best BF16 checkpoint, wd=0 so RD-QAT rules!)
     _, s2_res = run_training_stage(
         stage_name="stage2_int4",
         params_init=best_s1_params,
@@ -779,13 +857,15 @@ def main() -> None:
         max_epochs=args.stage2_max_epochs,
         eval_every_epochs=args.stage2_eval_every,
         patience=args.patience,
+        lr_patience=args.lr_patience,
         base_lr=args.stage2_lr,
-        min_lr_ratio=0.05,
-        warmup_frac=0.05,
+        min_lr_ratio=0.02,
+        warmup_steps=max(args.scan_steps, args.warmup_steps // 2),
         global_batch=args.global_batch,
         scan_steps=args.scan_steps,
         qat_active=True,
-        rd_strength=args.rd_strength,
+        rd_strength=exact_rd_strength,
+        weight_decay=0.0,
         seed=args.seed + 999,
     )
     summary["stage2"] = s2_res
