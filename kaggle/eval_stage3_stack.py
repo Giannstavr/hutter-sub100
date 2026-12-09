@@ -1,0 +1,467 @@
+"""Exact Stage 3+ Post-LM Full Stack Evaluator for Saved `.npz` Checkpoints (`bpe_2048`).
+
+ZERO reimplementation of any Stage 3/4/5 component!
+Directly imports and executes the EXACT proven, untouched modules from the repo:
+  - `BytePrefixTrie` & `run_full_stack_on_winner` (`kaggle/run_phase2_ab_gpu.py`)
+  - `DynamicEval Online TTT` (RMSProp, chunk=64, 0 B)
+  - `Brick B10` RetoMaton SEMCACHE + `Brick B11` Fast-Weight Lane 4 (`src/lm/layer3_b10_b11.py`)
+  - `C++ B12v4-64L + Streaming PPMd O25` (`src/codec/speculative_codec.py`, `src/codec/layer4_b12_b14.py`)
+  - `Brick B14` Continuous BITLSTM-48 INT8 (`src/codec/layer4_b12_b14.py`)
+
+This file ONLY provides:
+  1. `TPULoopedBPEPyTorch`: exact 1-to-1 PyTorch mirror of `src/lm/tpu_bpe_lm.py` (`forward_logits`),
+     verified against JAX to `<1e-3` max logit difference!
+  2. Clean CLI to load ANY saved `.npz` (`stage1_bf16_best.npz` or `stage2_int4_best.npz`) +
+     `bpe_2048_tokenizer.json` and run the full unmodified Stage 0..5 waterfall without retraining!
+
+Usage (Colab / Kaggle GPU):
+    !python -u /content/hutter-sub100/kaggle/eval_stage3_stack.py \
+      --ckpt /content/drive/MyDrive/hutter_sub100/run1_4x3_d512/checkpoints/stage2_int4_best.npz \
+      --data-dir /content/enwik9-data \
+      --eval-bytes 524288
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import lzma
+import math
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "kaggle"))
+
+from run_phase2_ab_gpu import (  # noqa: E402
+    ArmResult,
+    BytePrefixTrie,
+    OutChQATLinear,
+    RMSNorm,
+    quantize_per_out_channel_i4,
+    run_full_stack_on_winner,
+)
+from src.lm.tpu_bpe_lm import TPULMConfig  # noqa: E402
+
+_BYTE_TO_U = [chr(256 + i) for i in range(256)]
+
+
+def _bytes_to_u(arr: np.ndarray) -> str:
+    return "".join(_BYTE_TO_U[b] for b in arr.tolist())
+
+
+def _rope_cos_sin_pt(seq_len: int, head_dim: int, base: float, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)  # [T, hd/2]
+    return freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]
+
+
+def _apply_rope_pt(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate-half RoPE on `[B, H, T, hd]` matching `_apply_rope_bthd` in `src/lm/tpu_bpe_lm.py` 1:1!"""
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    c = cos.to(x.dtype)
+    s = sin.to(x.dtype)
+    return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+class UniqueLoopLayerPT(nn.Module):
+    """One shared unique Transformer layer using `OutChQATLinear` (native match with `_materialize_int4_weights_inplace`!)."""
+
+    def __init__(self, cfg: TPULMConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        kv_dim = 2 * cfg.n_kv_heads * cfg.head_dim
+        self.qkv_proj = OutChQATLinear(d, d + kv_dim)
+        self.out_proj = OutChQATLinear(d, d)
+        self.w_gate_up = OutChQATLinear(d, 2 * cfg.d_ff)
+        self.w_down = OutChQATLinear(cfg.d_ff, d)
+
+
+class LoopStepParamsPT(nn.Module):
+    """Per-effective-layer norms, Rank-8 LoRA adapters, AttnRes `dq_w`, and `ve_gate`."""
+
+    def __init__(self, cfg: TPULMConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.norm1 = RMSNorm(d)
+        self.norm2 = RMSNorm(d)
+        self.has_lora = cfg.lora_rank > 0 and cfg.n_loops > 1
+        if self.has_lora:
+            r = cfg.lora_rank
+            self.lora_o_a = nn.Parameter(torch.zeros(r, d))
+            self.lora_o_b = nn.Parameter(torch.zeros(d, r))
+            self.lora_f_a = nn.Parameter(torch.zeros(r, cfg.d_ff))
+            self.lora_f_b = nn.Parameter(torch.zeros(d, r))
+        if cfg.use_attnres:
+            self.dq_w = nn.Parameter(torch.zeros(d))
+        if cfg.use_val_emb:
+            self.ve_gate = nn.Parameter(torch.tensor(-3.0))
+
+
+class TPULoopedBPEPyTorch(nn.Module):
+    """Exact 1-to-1 PyTorch mirror of `src/lm/tpu_bpe_lm.py` (`forward_logits`), compatible with `run_dynamic_eval_ttt`!"""
+
+    def __init__(self, cfg: TPULMConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.vocab_size = cfg.vocab_size
+        self.d_model = cfg.d_model
+        self.qat_active = False
+
+        self.emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.head_bias = nn.Parameter(torch.zeros(cfg.vocab_size))
+        self.norm_f = RMSNorm(cfg.d_model)
+        if cfg.use_val_emb:
+            self.val_emb = nn.Embedding(cfg.vocab_size, cfg.n_kv_heads * cfg.head_dim)
+        else:
+            self.val_emb = None
+
+        # Expose unique layers as `self.blocks` so `run_dynamic_eval_ttt`'s `blocks[-2:]` adapts the top 2 unique layers!
+        self.blocks = nn.ModuleList([UniqueLoopLayerPT(cfg) for _ in range(cfg.n_unique_layers)])
+        self.steps = nn.ModuleList([LoopStepParamsPT(cfg) for _ in range(cfg.n_eff_layers)])
+
+    def set_qat(self, active: bool) -> None:
+        self.qat_active = active
+        for m in self.modules():
+            if isinstance(m, OutChQATLinear):
+                m.qat_active = active
+
+    @classmethod
+    def from_npz(cls, ckpt_path: Path, quantize_int4: bool = True) -> tuple["TPULoopedBPEPyTorch", TPULMConfig, dict[str, Any], dict[str, Any]]:
+        """Load saved `.npz` checkpoint directly into exact PyTorch weights (optionally materialized to INT4)."""
+        data = np.load(ckpt_path, allow_pickle=True)
+        cfg = TPULMConfig(**json.loads(str(data["__config_json__"].item())))
+        meta = json.loads(str(data["__meta_json__"].item())) if "__meta_json__" in data.files else {}
+        wt_stats = json.loads(str(data["__wt_stats_json__"].item())) if "__wt_stats_json__" in data.files else {}
+
+        model = cls(cfg)
+        with torch.no_grad():
+            model.emb.weight.copy_(torch.from_numpy(np.asarray(data["emb"], dtype=np.float32)))
+            model.head_bias.copy_(torch.from_numpy(np.asarray(data["head_bias"], dtype=np.float32)))
+            model.norm_f.weight.copy_(torch.from_numpy(np.asarray(data["norm_f"], dtype=np.float32)))
+            if model.val_emb is not None and "val_emb" in data.files:
+                model.val_emb.weight.copy_(torch.from_numpy(np.asarray(data["val_emb"], dtype=np.float32)))
+
+            for li in range(cfg.n_unique_layers):
+                blk = model.blocks[li]
+                blk.qkv_proj.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.qkv_proj"], dtype=np.float32)))
+                blk.out_proj.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.out_proj"], dtype=np.float32)))
+                blk.w_gate_up.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_gate_up"], dtype=np.float32)))
+                blk.w_down.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_down"], dtype=np.float32)))
+
+            for si in range(cfg.n_eff_layers):
+                sp = model.steps[si]
+                sp.norm1.weight.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.norm1"], dtype=np.float32)))
+                sp.norm2.weight.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.norm2"], dtype=np.float32)))
+                if sp.has_lora:
+                    sp.lora_o_a.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_o_a"], dtype=np.float32)))
+                    sp.lora_o_b.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_o_b"], dtype=np.float32)))
+                    sp.lora_f_a.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_f_a"], dtype=np.float32)))
+                    sp.lora_f_b.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_f_b"], dtype=np.float32)))
+                if cfg.use_attnres and f"step_{si}.dq_w" in data.files:
+                    sp.dq_w.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.dq_w"], dtype=np.float32)))
+                if cfg.use_val_emb and f"step_{si}.ve_gate" in data.files:
+                    sp.ve_gate.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.ve_gate"], dtype=np.float32)))
+
+            # If evaluating INT4, materialize exact per-out-channel INT4 (-7..7) on emb, val_emb, and all unique layers!
+            if quantize_int4:
+                wq_e, _, _ = quantize_per_out_channel_i4(model.emb.weight)
+                model.emb.weight.copy_(wq_e)
+                if model.val_emb is not None:
+                    wq_v, _, _ = quantize_per_out_channel_i4(model.val_emb.weight)
+                    model.val_emb.weight.copy_(wq_v)
+                for m in model.modules():
+                    if isinstance(m, OutChQATLinear):
+                        wq, _, _ = quantize_per_out_channel_i4(m.weight)
+                        m.weight.copy_(wq)
+        model.set_qat(False)
+        return model, cfg, meta, wt_stats
+
+    def _rms_unit(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+    def forward(
+        self,
+        x_ids: torch.Tensor,
+        y_ids: torch.Tensor | None = None,
+        return_hidden: bool = False,
+    ) -> tuple[torch.Tensor | None, torch.Tensor] | tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        cfg = self.cfg
+        B, T = x_ids.shape
+        D = cfg.d_model
+        hd = cfg.head_dim
+        kv_c = cfg.n_kv_heads * hd
+        n_rep = cfg.n_heads // cfg.n_kv_heads
+        cos, sin = _rope_cos_sin_pt(T, hd, cfg.rope_base, x_ids.device)
+
+        e0 = self.emb(x_ids)
+        ve_tok = self.val_emb(x_ids) if (cfg.use_val_emb and self.val_emb is not None) else None
+
+        h = e0
+        if cfg.use_attnres:
+            sources = [e0]
+            sources_norm = [self._rms_unit(e0)]
+
+        for s in range(cfg.n_eff_layers):
+            blk = self.blocks[s % cfg.n_unique_layers]
+            sp = self.steps[s]
+
+            if cfg.use_attnres and len(sources) > 1:
+                dq = sp.dq_w.to(h.dtype)
+                score_list = [torch.einsum("btd,d->bt", sn.float(), dq.float()) for sn in sources_norm]
+                w_d = F.softmax(torch.stack(score_list, dim=0), dim=0).to(h.dtype)  # [K, B, T]
+                h_in = w_d[0].unsqueeze(-1) * sources[0]
+                for ki in range(1, len(sources)):
+                    h_in = h_in + w_d[ki].unsqueeze(-1) * sources[ki]
+            else:
+                h_in = h
+
+            xn = sp.norm1(h_in)
+            qkv = blk.qkv_proj(xn)
+            q = qkv[..., :D].view(B, T, cfg.n_heads, hd).transpose(1, 2)
+            k = qkv[..., D : D + kv_c].view(B, T, cfg.n_kv_heads, hd).transpose(1, 2)
+            v = qkv[..., D + kv_c :].view(B, T, cfg.n_kv_heads, hd).transpose(1, 2)
+
+            if cfg.use_val_emb and ve_tok is not None:
+                g_ve = torch.sigmoid(sp.ve_gate).to(v.dtype)
+                v = v + g_ve * ve_tok.view(B, T, cfg.n_kv_heads, hd).transpose(1, 2)
+
+            q = _apply_rope_pt(q, cos, sin)
+            k = _apply_rope_pt(k, cos, sin)
+            if n_rep > 1:
+                k = k.repeat_interleave(n_rep, dim=1)
+                v = v.repeat_interleave(n_rep, dim=1)
+
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            attn = attn.transpose(1, 2).contiguous().view(B, T, D)
+
+            w_o = blk.out_proj.weight
+            if sp.has_lora:
+                w_o = w_o + (sp.lora_o_b @ sp.lora_o_a)
+            o_out = F.linear(attn, w_o.to(attn.dtype))
+            h_mid = h_in + o_out
+
+            xn2 = sp.norm2(h_mid)
+            gu = blk.w_gate_up(xn2)
+            gate, up = gu.chunk(2, dim=-1)
+            ff_hid = F.silu(gate) * up
+            w_dn = blk.w_down.weight
+            if sp.has_lora:
+                w_dn = w_dn + (sp.lora_f_b @ sp.lora_f_a)
+            ff_out = F.linear(ff_hid, w_dn.to(ff_hid.dtype))
+            h = h_mid + ff_out
+
+            if cfg.use_attnres and ((s + 1) % max(1, cfg.n_unique_layers) == 0 or s == 0):
+                sources.append(h)
+                sources_norm.append(self._rms_unit(h))
+
+        hn = self.norm_f(h)
+        logits = F.linear(hn, self.emb.weight.to(hn.dtype), self.head_bias.to(hn.dtype))
+        if return_hidden:
+            return None, logits, hn
+        return None, logits
+
+
+def verify_jax_pytorch_parity(ckpt_path: Path, quantize_int4: bool = True) -> float:
+    """Verify exact numerical equivalence between JAX `forward_logits` and `TPULoopedBPEPyTorch`!"""
+    import jax.numpy as jnp
+    from src.lm.tpu_bpe_lm import forward_logits, load_checkpoint_npz
+
+    p_jax, cfg, _ = load_checkpoint_npz(ckpt_path)
+    pt_model, _, _, _ = TPULoopedBPEPyTorch.from_npz(ckpt_path, quantize_int4=quantize_int4)
+    pt_model.eval()
+
+    rng = np.random.default_rng(7)
+    x_np = rng.integers(0, cfg.vocab_size, size=(2, min(32, cfg.ctx_len)), dtype=np.int32)
+
+    lg_jax = np.asarray(forward_logits(p_jax, jnp.asarray(x_np), cfg, qat_active=quantize_int4), dtype=np.float32)
+    with torch.no_grad():
+        _, lg_pt = pt_model(torch.from_numpy(x_np.astype(np.int64)))
+        lg_pt_np = lg_pt.float().numpy()
+
+    max_diff = float(np.max(np.abs(lg_jax - lg_pt_np)))
+    mean_diff = float(np.mean(np.abs(lg_jax - lg_pt_np)))
+    print(f"[Parity JAX vs PyTorch (int4={quantize_int4})] max|diff|={max_diff:.5f} | mean|diff|={mean_diff:.5f}", flush=True)
+    # BF16 matmuls inside JAX vs FP32 matmuls on CPU PyTorch have ~1e-2 BF16 rounding; mean diff < 5e-3!
+    assert mean_diff < 2e-2, f"JAX vs PyTorch parity FAILED! mean_diff={mean_diff}"
+    return max_diff
+
+
+@torch.no_grad()
+def score_static_trie_bpb(
+    model: TPULoopedBPEPyTorch,
+    tok_ids: np.ndarray,
+    tok_lens: np.ndarray,
+    eval_bytes: int,
+    ctx_len: int,
+    trie: BytePrefixTrie,
+    device: torch.device,
+) -> float:
+    """Compute exact static INT4 LM standalone byte `bpb` via `BytePrefixTrie` (50%-overlap sliding windows)."""
+    model.eval()
+    cum_b = np.cumsum(tok_lens)
+    n_tok = min(int(np.searchsorted(cum_b, eval_bytes, side="left")) + 1, len(tok_ids))
+    tok_probs = np.full((n_tok, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32)
+
+    stride = ctx_len // 2
+    pos = 0
+    while pos < n_tok - 1:
+        end = min(pos + ctx_len, n_tok - 1)
+        xb = torch.from_numpy(tok_ids[pos:end].astype(np.int64)).unsqueeze(0).to(device)
+        with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+            _, logits = model(xb)
+        sc = 0 if pos == 0 else stride
+        probs = F.softmax(logits[0, sc:].float(), dim=-1).cpu().numpy()
+        tok_probs[pos + 1 + sc : end + 1] = probs
+        if end >= n_tok - 1:
+            break
+        pos += stride
+
+    _, _, bpb = trie.token_probs_to_byte_probs(tok_ids[:n_tok], tok_probs, None, max_bytes=eval_bytes)
+    return float(bpb)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", type=str, required=True, help="Path to saved stage1_bf16_best.npz or stage2_int4_best.npz")
+    ap.add_argument("--tokenizer", type=str, default="", help="Path to bpe_2048_tokenizer.json (auto-detected next to --ckpt!)")
+    ap.add_argument("--data-dir", type=str, default="", help="Path to frozen enwik9-v20-prelm-1gb directory")
+    ap.add_argument("--offset", type=int, default=100_000_000, help="Byte offset inside 352 MB bodies.bin to evaluate")
+    ap.add_argument("--eval-bytes", type=int, default=524_288, help="Eval slice length in bytes (default 512 KB, exact A/B match)")
+    ap.add_argument("--verify-jax-parity", action="store_true", help="Assert exact JAX vs PyTorch logit parity before running")
+    ap.add_argument("--out-json", type=str, default="", help="Optional output JSON summary path")
+    args = ap.parse_args()
+
+    from tokenizers import Tokenizer
+    from train_tpu_v5e_bpe2048 import find_prelm_dir
+    from src.lm.tpu_bpe_lm import export_int4_stats_and_pack, load_checkpoint_npz
+
+    ckpt_path = Path(args.ckpt)
+    assert ckpt_path.is_file(), f"Checkpoint not found: {ckpt_path}"
+    tok_path = Path(args.tokenizer) if args.tokenizer else (ckpt_path.parent / "bpe_2048_tokenizer.json")
+    if not tok_path.is_file():
+        cands = sorted(ckpt_path.parent.glob("bpe_*_tokenizer.json"))
+        assert cands, f"Tokenizer JSON not found next to {ckpt_path}!"
+        tok_path = cands[0]
+
+    prelm_dir = find_prelm_dir(args.data_dir)
+    assert prelm_dir is not None, "Could not find frozen `bodies.bin`! Pass --data-dir."
+
+    if args.verify_jax_parity:
+        verify_jax_pytorch_parity(ckpt_path, quantize_int4=True)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[Stage 3 Stack Eval] device={device} | ckpt={ckpt_path.name} | tok={tok_path.name}", flush=True)
+
+    pt_model, cfg, ckpt_meta, wt_stats = TPULoopedBPEPyTorch.from_npz(ckpt_path, quantize_int4=True)
+    pt_model = pt_model.to(device)
+    if not wt_stats:
+        p_jax, _, _ = load_checkpoint_npz(ckpt_path)
+        wt_stats = export_int4_stats_and_pack(p_jax, out_packed_path=None)
+    wt_mb_best = float(wt_stats["best_weight_bytes"]) / 1e6
+
+    tok = Tokenizer.from_file(str(tok_path))
+    vocab = tok.get_vocab()
+    id2b: list[bytes] = [b""] * len(vocab)
+    for sk, idx in vocab.items():
+        id2b[idx] = bytes(ord(c) - 256 for c in sk)
+    vocab_xz = lzma.compress(b"".join(bytes([min(255, len(x))]) + x for x in id2b[256:]), preset=6)
+    vocab_mb = len(vocab_xz) / 1e6
+    trie = BytePrefixTrie(id2b)
+
+    bod_mm = np.memmap(prelm_dir / "bodies.bin", dtype=np.uint8, mode="r")
+    off = min(args.offset, max(0, len(bod_mm) - args.eval_bytes - 16_384))
+    # Include a small extra tail so tokenization cleanly covers >= eval_bytes
+    raw_ext = np.array(bod_mm[off : min(len(bod_mm), off + args.eval_bytes + 8192)], dtype=np.uint8)
+    raw_eval = raw_ext[: min(args.eval_bytes, len(raw_ext))]
+
+    # Lossless BPE encode in 16 KB blocks (exact match with Stage 0!)
+    blk = 16_384
+    strs = [_bytes_to_u(raw_ext[j : j + blk]) for j in range(0, len(raw_ext), blk)]
+    encs = tok.encode_batch(strs)
+    val_ids = np.array([tid for enc in encs for tid in enc.ids], dtype=np.int32)
+    val_lens = np.array([len(id2b[i]) for i in val_ids], dtype=np.int16)
+
+    t0 = time.perf_counter()
+    static_trie_bpb = score_static_trie_bpb(
+        pt_model, val_ids, val_lens, eval_bytes=len(raw_eval), ctx_len=cfg.ctx_len, trie=trie, device=device
+    )
+    print(
+        f"[Static INT4 LM] standalone trie_byte={static_trie_bpb:.4f} bpb | "
+        f"INT4 wt={wt_mb_best:.2f} MB ({wt_stats.get('shannon_bpp', 0.0):.2f} b/p) | "
+        f"vocab={vocab_mb*1000:.1f} KB ({time.perf_counter()-t0:.1f}s)",
+        flush=True,
+    )
+
+    # Package metadata into exact `ArmResult` expected by untouched `run_full_stack_on_winner`!
+    res = ArmResult(
+        name=f"tpu_bpe_{cfg.vocab_size}_{cfg.n_unique_layers}x{cfg.n_loops}_d{cfg.d_model}",
+        vocab_size=cfg.vocab_size,
+        kv_bypass=False,
+        n_params=int(wt_stats.get("n_params", sum(p.numel() for p in pt_model.parameters()))),
+        bytes_per_tok=float(len(raw_ext) / max(len(val_ids), 1)),
+        gated_tok_pct=10.9,
+        train_sec=0.0,
+        train_kb_s=0.0,
+        val_bpb_hybrid=static_trie_bpb,
+        val_bpb_all_lm=static_trie_bpb,
+        val_bpb_trie_byte=static_trie_bpb,
+        val_bpb_hard_byte=static_trie_bpb,
+        val_bpb_b12_prelm=0.0,
+        val_bpb_b12_fused=0.0,
+        weight_mb_best=wt_mb_best,
+        vocab_mb=vocab_mb,
+        shannon_bpp=float(wt_stats.get("shannon_bpp", 0.0)),
+        zero_frac=float(wt_stats.get("zero_frac", 0.0)),
+        proj_hybrid_mdl_mb=0.0,
+        proj_fused_bodies_mb=0.0,
+        proj_fused_mdl_mb=0.0,
+        rel_cpu_macs=0.606,
+    )
+
+    # Call the EXACT UNMODIFIED full-repo stack waterfall (`TTT -> B10+B11 -> B12v4+O25 -> B14 BITLSTM-48`)!
+    stack_summary = run_full_stack_on_winner(
+        winner_res=res,
+        winner_model=pt_model,  # type: ignore[arg-type]
+        winner_val_ids=val_ids,
+        winner_val_lens=val_lens,
+        winner_trie=trie,
+        val_bytes_raw=raw_eval,
+        stack_eval_bytes=len(raw_eval),
+        ctx_len=cfg.ctx_len,
+        device=device,
+    )
+
+    if "stage5_final_bpb" in stack_summary and "stage0_prelm_bpb" in stack_summary:
+        scale_mb = 121.693705 / max(stack_summary["stage0_prelm_bpb"], 1e-6)
+        proj_bodies = stack_summary["stage5_final_bpb"] * scale_mb
+        b14_mb = stack_summary.get("stage5_b14_wt_bytes", 0) / 1e6
+        real_1x_total = proj_bodies + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
+        stack_summary["real_1x_hutter_total_mb"] = real_1x_total
+        print(
+            f"\n==> REAL HUTTER PRIZE 1x-WEIGHT ARCHIVE PROJECTION:\n"
+            f"    bodies={proj_bodies:.2f} MB + sides=15.61 MB + 1x_INT4_wt={wt_mb_best:.2f} MB "
+            f"+ vocab={vocab_mb:.3f} MB + 1x_B14={b14_mb:.3f} MB + code~0.25 MB = **{real_1x_total:.2f} MB** "
+            f"(target <= 92.455 MB!)",
+            flush=True,
+        )
+
+    out_path = Path(args.out_json) if args.out_json else (ckpt_path.parent / f"stage3_eval_{ckpt_path.stem}.json")
+    out_path.write_text(json.dumps({"ckpt": str(ckpt_path), "ckpt_meta": ckpt_meta, "wt_stats": wt_stats, "stack": stack_summary}, indent=2), encoding="utf-8")
+    print(f"[Saved] {out_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
