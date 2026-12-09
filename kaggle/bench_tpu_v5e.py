@@ -43,7 +43,26 @@ from src.lm.tpu_bpe_lm import (
     save_checkpoint_npz,
 )
 
-PEAK_TFLOPS_PER_V5E = 197.0  # Official TPU v5e BF16 peak TFLOPS per chip (8 chips = 1,576 TFLOPS!)
+def detect_peak_tflops() -> tuple[str, float]:
+    """Auto-detect peak BF16 TFLOPS across TPU v6e/v5e and NVIDIA H100/A100/L4/T4."""
+    devs = jax.devices()
+    n = len(devs)
+    desc = str(devs[0]).lower() + " " + str(getattr(devs[0], "device_kind", "")).lower()
+    if "v6e" in desc or "trillium" in desc:
+        return f"TPU v6e-{n}", 918.0 * n
+    if "v5" in desc:
+        return f"TPU v5e-{n}", 197.0 * n
+    if "h100" in desc:
+        return f"NVIDIA H100 x{n}", 989.0 * n
+    if "a100" in desc:
+        return f"NVIDIA A100 x{n}", 312.0 * n
+    if "l4" in desc:
+        return f"NVIDIA L4 x{n}", 121.0 * n
+    if "t4" in desc:
+        return f"NVIDIA T4 x{n}", 65.0 * n
+    if jax.default_backend() == "tpu":
+        return f"TPU x{n}", 197.0 * n
+    return f"{jax.default_backend().upper()} x{n}", 1.0 * n
 
 
 def _peak_hbm_gb() -> float:
@@ -134,8 +153,8 @@ def benchmark_config(
     min_per_352m_epoch = (352.0 / max(bodies_mb_s, 1e-9)) / 60.0
 
     achieved_tflops = (toks_per_sec * flops_per_tok) / 1e12
-    peak_tflops = PEAK_TFLOPS_PER_V5E * n_dev
-    mfu_pct = 100.0 * achieved_tflops / peak_tflops if jax.default_backend() == "tpu" else 0.0
+    _, peak_tflops = detect_peak_tflops()
+    mfu_pct = 100.0 * achieved_tflops / max(peak_tflops, 1e-6) if jax.default_backend() in ("tpu", "gpu") else 0.0
     peak_hbm = _peak_hbm_gb()
     est_2x_wt_mb = 2.0 * (n_params * 2.8 / 8e6)
 
@@ -165,9 +184,10 @@ def main() -> None:
     args = ap.parse_args()
 
     devs = jax.devices()
-    print(f"[JAX] backend={jax.default_backend()} | devices={len(devs)} ({devs[0]})", flush=True)
-    if jax.default_backend() == "tpu":
-        print(f"[TPU v5e-8] Theoretical BF16 Peak = {PEAK_TFLOPS_PER_V5E * len(devs):.0f} TFLOPS | Total HBM = {16 * len(devs)} GB", flush=True)
+    hw_name, peak_tf = detect_peak_tflops()
+    print(f"[JAX] backend={jax.default_backend()} | hw={hw_name} | devices={len(devs)} ({getattr(devs[0], 'device_kind', devs[0])})", flush=True)
+    if jax.default_backend() in ("tpu", "gpu"):
+        print(f"[{hw_name}] Theoretical BF16 Peak = {peak_tf:.0f} TFLOPS", flush=True)
 
     # 0) Verify .npz save/load + INT4 export round-trip!
     print("\n=== CHECK 0: Framework-Agnostic `.npz` Checkpoint & INT4 Export Parity ===", flush=True)
@@ -189,15 +209,18 @@ def main() -> None:
         print("\nQUICK JAX CHECK PASSED!", flush=True)
         return
 
-    print("\n=== TPU v5e-8 UTILIZATION & MFU BENCHMARK (ALL 8 CHIPS, REAL `bpe_2048` SHAPES) ===", flush=True)
-    # Compare: (1) scan=1 vs scan=20 dispatch overhead, (2) ctx=512 vs ctx=1024, (3) 4x3 Looped vs 6x2 Looped, (4) Stage 1 BF16 vs Stage 2 INT4 RD-QAT!
+    print(f"\n=== {hw_name} UTILIZATION & MFU BENCHMARK (REAL `bpe_2048` SHAPES) ===", flush=True)
+    # Single-chip (v6e-1 32GB / H100 80GB) uses bs=64/128/256; 8-chip TPU v5e-8 uses bs=256/512!
+    n_d = len(devs)
+    bs_med = 128 if n_d == 1 else 256
+    bs_big = 256 if n_d == 1 else 512
     suite = [
-        ("C1_4x3_d512_c512_sc1",  TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), 512,  1, False),
-        ("C1_4x3_d512_c512_sc20", TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), 512, 20, False),
-        ("C2_4x3_d512_c1024_b256",TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  256, 20, False),
-        ("C3_4x3_d512_c1024_b512",TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  512, 20, False),
-        ("C3_STAGE2_INT4_RDQAT",  TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  512, 20, True),
-        ("C4_6x2_d512_c1024_b512",TPULMConfig(d_model=512, n_unique_layers=6, n_loops=2, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  512, 20, False),
+        (f"C1_4x3_d512_c512_b{bs_big}_sc1",  TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big,  1, False),
+        (f"C1_4x3_d512_c512_b{bs_big}_sc20", TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 20, False),
+        (f"C2_4x3_d512_c1024_b{bs_med}",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, False),
+        (f"C3_4x3_d512_c1024_b{bs_big}",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_big, 20, False),
+        (f"C3_STAGE2_INT4_b{bs_med}",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, True),
+        (f"C4_6x2_d512_c1024_b{bs_med}",     TPULMConfig(d_model=512, n_unique_layers=6, n_loops=2, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, False),
     ]
     for lbl, cfg, gbs, sc, qat in suite:
         try:
@@ -205,7 +228,7 @@ def main() -> None:
         except Exception as exc:
             print(f"  [FAIL] {lbl}: {type(exc).__name__}: {exc}", flush=True)
 
-    print("\nTPU v5e-8 BENCHMARK COMPLETE! Pick the highest-MFU config with HBM < 14 GB for `train_tpu_v5e_bpe2048.py`!", flush=True)
+    print(f"\n{hw_name} BENCHMARK COMPLETE! Pick the highest-MFU config that fits HBM for `train_tpu_v5e_bpe2048.py`!", flush=True)
 
 
 if __name__ == "__main__":

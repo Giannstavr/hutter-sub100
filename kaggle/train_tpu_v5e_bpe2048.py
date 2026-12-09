@@ -71,8 +71,39 @@ def _bytes_to_u(arr: np.ndarray) -> str:
     return "".join(_BYTE_TO_U[b] for b in arr.tolist())
 
 
-def find_prelm_dir() -> Path | None:
-    for root in (Path("/kaggle/input"), Path("/kaggle/working"), REPO_ROOT / "data"):
+def detect_peak_tflops() -> tuple[str, float]:
+    devs = jax.devices()
+    n = len(devs)
+    desc = str(devs[0]).lower() + " " + str(getattr(devs[0], "device_kind", "")).lower()
+    if "v6e" in desc or "trillium" in desc:
+        return f"TPU v6e-{n}", 918.0 * n
+    if "v5" in desc:
+        return f"TPU v5e-{n}", 197.0 * n
+    if "h100" in desc:
+        return f"NVIDIA H100 x{n}", 989.0 * n
+    if "a100" in desc:
+        return f"NVIDIA A100 x{n}", 312.0 * n
+    if "l4" in desc:
+        return f"NVIDIA L4 x{n}", 121.0 * n
+    return f"{jax.default_backend().upper()} x{n}", (197.0 * n if jax.default_backend() == "tpu" else 1.0)
+
+
+def find_prelm_dir(explicit_dir: str = "") -> Path | None:
+    if explicit_dir:
+        p = Path(explicit_dir)
+        if (p / "bodies.bin").is_file():
+            return p
+        for hit in p.rglob("bodies.bin"):
+            if hit.is_file() and hit.stat().st_size >= 1_000_000:
+                return hit.parent
+    search_roots = (
+        Path("/kaggle/input"),
+        Path("/kaggle/working"),
+        Path("/content"),
+        Path.home() / ".cache" / "kagglehub",
+        REPO_ROOT / "data",
+    )
+    for root in search_roots:
         if not root.exists():
             continue
         for p in root.rglob("bodies.bin"):
@@ -575,7 +606,7 @@ def run_training_stage(
     val_raw_bytes = ds["meta"]["val_raw_bytes"]
     b_per_tok = ds["meta"]["train_b_per_tok"]
     flops_per_tok = estimate_flops_per_token(cfg)
-    peak_tflops = 197.0 * n_dev
+    _, peak_tflops = detect_peak_tflops()
 
     best_path = ckpt_dir / f"{stage_name}_best.npz"
     last_path = ckpt_dir / f"{stage_name}_last.npz"
@@ -624,7 +655,7 @@ def run_training_stage(
                 steps_in_int = loss_n * scan_steps
                 toks_s = (steps_in_int * toks_per_step) / dt_int
                 mb_s = (toks_s * b_per_tok) / 1e6
-                mfu = 100.0 * (toks_s * flops_per_tok / 1e12) / peak_tflops if jax.default_backend() == "tpu" else 0.0
+                mfu = 100.0 * (toks_s * flops_per_tok / 1e12) / max(peak_tflops, 1e-6) if jax.default_backend() in ("tpu", "gpu") else 0.0
                 tr_bpt = (loss_acc / max(loss_n, 1)) / math.log(2.0)
 
                 t_ev0 = time.perf_counter()
@@ -740,13 +771,15 @@ def main() -> None:
     ap.add_argument("--only-stage2", action="store_true", help="Skip Stage 1 and refine directly from --stage1-ckpt!")
     ap.add_argument("--stage1-ckpt", type=str, default="", help="Optional path to saved stage1_bf16_best.npz")
     # Paths & quick local CPU verification
+    ap.add_argument("--data-dir", type=str, default="", help="Optional explicit path to enwik9-v20-prelm-1gb dir")
     ap.add_argument("--max-bytes", type=int, default=0, help="0 = ALL 352,001,901 bytes of bodies.bin!")
-    ap.add_argument("--out-dir", type=str, default="", help="Output checkpoints dir (default /kaggle/working/checkpoints)")
+    ap.add_argument("--out-dir", type=str, default="", help="Output dir (e.g. /content/drive/MyDrive/hutter_sub100/run1)")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--quick", action="store_true", help="Tiny local CPU smoke test verifying Stage 0 + 1 + 2 + early stop + checkpoints")
     args = ap.parse_args()
 
     n_dev = jax.local_device_count()
+    hw_name, peak_tf = detect_peak_tflops()
     if args.quick:
         args.max_bytes = 256_000
         args.vocab_size = 512
@@ -766,11 +799,18 @@ def main() -> None:
         args.stage2_eval_every = 0.10
         args.patience = 2
 
-    print(f"[TPU Trainer] backend={jax.default_backend()} | devices={n_dev} ({jax.devices()[0]})", flush=True)
-    prelm_dir = find_prelm_dir()
-    assert prelm_dir is not None, "Could not find frozen `bodies.bin` under /kaggle/input, /kaggle/working, or data/!"
+    print(f"[TPU/GPU Trainer] backend={jax.default_backend()} | hw={hw_name} ({peak_tf:.0f} TF peak) | devices={n_dev}", flush=True)
+    prelm_dir = find_prelm_dir(args.data_dir)
+    assert prelm_dir is not None, "Could not find frozen `bodies.bin`! Pass --data-dir or download via kagglehub."
 
-    base_work = Path(args.out_dir) if args.out_dir else (Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_ROOT / "runs" / "tpu_smoke")
+    if args.out_dir:
+        base_work = Path(args.out_dir)
+    elif Path("/kaggle/working").exists():
+        base_work = Path("/kaggle/working")
+    elif Path("/content").exists():
+        base_work = Path("/content/hutter_runs")
+    else:
+        base_work = REPO_ROOT / "runs" / "tpu_smoke"
     ckpt_dir = base_work / "checkpoints"
     cache_dir = base_work / "bpe2048_cache"
 
