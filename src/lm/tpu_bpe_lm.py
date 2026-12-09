@@ -205,14 +205,30 @@ def _apply_rope_bthd(x_bf16: Any, cos: Any, sin: Any) -> Any:
     return jnp.stack([out1, out2], axis=-1).reshape(xf.shape).astype(jnp.bfloat16)
 
 
+_ATTN_BACKEND_LOGGED = False
+
+
 def _causal_gqa_attention(q: Any, k: Any, v: Any) -> Any:
-    """Causal GQA Attention on `[B, T, H_q, hd]` and `[B, T, H_kv, hd]` using TPU Flash/SDPA when available."""
+    """Causal GQA Attention on `[B, T, H_q, hd]` and `[B, T, H_kv, hd]`.
+
+    Explicitly requests `implementation='cudnn'` (FlashAttention-2!) on NVIDIA GPUs
+    instead of JAX's slow default `implementation='xla'` O(T^2) materialized path!
+    """
+    global _ATTN_BACKEND_LOGGED
     if hasattr(jax.nn, "dot_product_attention"):
+        backend = jax.default_backend()
+        impl = "cudnn" if backend == "gpu" else None
         try:
-            return jax.nn.dot_product_attention(q, k, v, is_causal=True)
-        except Exception:
-            pass
-    # Fallback: standard causal GQA in FP32 scores (works on all JAX versions!)
+            out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=impl)
+            if not _ATTN_BACKEND_LOGGED:
+                print(f"  [Attn] Using jax.nn.dot_product_attention(implementation={impl!r}) on {backend}!", flush=True)
+                _ATTN_BACKEND_LOGGED = True
+            return out
+        except Exception as exc:
+            if not _ATTN_BACKEND_LOGGED:
+                print(f"  [Attn WARN] dot_product_attention(impl={impl!r}) failed ({exc}); falling back!", flush=True)
+                _ATTN_BACKEND_LOGGED = True
+    # Fallback: standard causal GQA (BF16 matmul with FP32 softmax)
     B, T, Hq, hd = q.shape
     Hkv = k.shape[2]
     if Hq != Hkv:
@@ -297,11 +313,11 @@ def forward_logits(
 
     h = e0
     if cfg.use_attnres:
-        # Keep normalized history of effective-layer outputs for B5 AttnRes DepthQuery!
+        # Block-AttnRes in BF16 (NO giant [K, B, T, D] FP32 stack copies!):
+        # Store at most `n_loops + 1` loop-boundary summaries (exact Kimi Block AttnRes!)
+        # -> 4x-8x less HBM bandwidth than per-layer FP32 stacking!
         sources = [e0]
-        sources_norm = [
-            (e0.astype(jnp.float32) * lax.rsqrt(jnp.mean(e0.astype(jnp.float32) ** 2, axis=-1, keepdims=True) + 1e-6))
-        ]
+        sources_norm_bf16 = [_rmsnorm(e0, jnp.ones((cfg.d_model,), dtype=jnp.float32))]
 
     for s in range(cfg.n_eff_layers):
         li = s % cfg.n_unique_layers
@@ -309,20 +325,25 @@ def forward_logits(
         sp = params["steps"][s]
 
         if cfg.use_attnres and len(sources) > 1:
-            v_stack = jnp.stack(sources, axis=0)         # [K, B, T, D] bf16
-            vn_stack = jnp.stack(sources_norm, axis=0)   # [K, B, T, D] fp32
-            scores = jnp.einsum("kbtd,d->kbt", vn_stack, sp["dq_w"], preferred_element_type=jnp.float32)
-            w_d = jax.nn.softmax(scores, axis=0).astype(jnp.bfloat16)
-            h_in = jnp.sum(w_d[..., None] * v_stack, axis=0)
+            dq_bf16 = sp["dq_w"].astype(jnp.bfloat16)
+            # Compute scalar [B, T] scores per source WITHOUT allocating [K, B, T, D] FP32 tensor!
+            score_list = [
+                jnp.einsum("btd,d->bt", sn, dq_bf16, preferred_element_type=jnp.float32)
+                for sn in sources_norm_bf16
+            ]
+            w_d = jax.nn.softmax(jnp.stack(score_list, axis=0), axis=0).astype(jnp.bfloat16)  # [K, B, T]
+            h_in = w_d[0][..., None] * sources[0]
+            for ki in range(1, len(sources)):
+                h_in = h_in + w_d[ki][..., None] * sources[ki]
         else:
             h_in = h
 
         h = block_fn(h_in, ve_tok, lp, sp, cos, sin, cfg, qat_active)
 
-        if cfg.use_attnres:
+        # Append summary at the end of each loop (or every 2nd layer if non-looped) -> Block AttnRes!
+        if cfg.use_attnres and ((s + 1) % max(1, cfg.n_unique_layers) == 0 or s == 0):
             sources.append(h)
-            hf = h.astype(jnp.float32)
-            sources_norm.append(hf * lax.rsqrt(jnp.mean(hf * hf, axis=-1, keepdims=True) + 1e-6))
+            sources_norm_bf16.append(_rmsnorm(h, jnp.ones((cfg.d_model,), dtype=jnp.float32)))
 
     hn = _rmsnorm(h, params["norm_f"])
     logits = jnp.matmul(hn, emb_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)

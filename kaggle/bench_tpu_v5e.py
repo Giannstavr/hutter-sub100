@@ -15,11 +15,15 @@ Usage on Kaggle TPU v5e-8 notebook:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+# Prevent JAX from hoarding 75% VRAM so we see TRUE peak memory & PyTorch head-to-head runs cleanly!
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import numpy as np
 
@@ -178,6 +182,121 @@ def benchmark_config(
     }
 
 
+def benchmark_pytorch_gpu_same_model(cfg: TPULMConfig, bs: int, use_compile: bool = True) -> None:
+    """Head-to-head PyTorch 2.x BF16 + FlashAttention-2 SDPA (+ torch.compile) on the EXACT SAME model!"""
+    try:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+    except ImportError:
+        return
+    if not torch.cuda.is_available():
+        return
+
+    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+
+    class _PTBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            d, hd, h_kv, ff = cfg.d_model, cfg.head_dim, cfg.n_kv_heads, cfg.d_ff
+            self.q = nn.Linear(d, d, bias=False)
+            self.kv = nn.Linear(d, 2 * h_kv * hd, bias=False)
+            self.o = nn.Linear(d, d, bias=False)
+            self.g = nn.Linear(d, ff, bias=False)
+            self.u = nn.Linear(d, ff, bias=False)
+            self.dn = nn.Linear(ff, d, bias=False)
+
+        def forward(self, x: torch.Tensor, n1: torch.Tensor, n2: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            hd = cfg.head_dim
+            xn = x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(x.dtype) * n1
+            q = self.q(xn).view(B, T, cfg.n_heads, hd).transpose(1, 2)
+            kv = self.kv(xn).view(B, T, 2, cfg.n_kv_heads, hd)
+            k = kv[:, :, 0].transpose(1, 2)
+            v = kv[:, :, 1].transpose(1, 2)
+            # RoPE
+            def _rope(z: torch.Tensor) -> torch.Tensor:
+                z1, z2 = z[..., ::2], z[..., 1::2]
+                return torch.stack([z1 * cos - z2 * sin, z1 * sin + z2 * cos], dim=-1).flatten(-2)
+            q, k = _rope(q), _rope(k)
+            if cfg.n_heads != cfg.n_kv_heads:
+                rep = cfg.n_heads // cfg.n_kv_heads
+                k = k.repeat_interleave(rep, dim=1)
+                v = v.repeat_interleave(rep, dim=1)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).contiguous().view(B, T, D)
+            h = x + self.o(a)
+            xn2 = h * torch.rsqrt(h.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(h.dtype) * n2
+            return h + self.dn(F.silu(self.g(xn2)) * self.u(xn2))
+
+    class _PTLooped(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+            self.layers = nn.ModuleList([_PTBlock() for _ in range(cfg.n_unique_layers)])
+            self.n1 = nn.ParameterList([nn.Parameter(torch.ones(cfg.d_model)) for _ in range(cfg.n_eff_layers)])
+            self.n2 = nn.ParameterList([nn.Parameter(torch.ones(cfg.d_model)) for _ in range(cfg.n_eff_layers)])
+            self.nf = nn.Parameter(torch.ones(cfg.d_model))
+            self.hb = nn.Parameter(torch.zeros(cfg.vocab_size))
+            inv_f = 1.0 / (cfg.rope_base ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim))
+            freqs = torch.outer(torch.arange(cfg.ctx_len, dtype=torch.float32), inv_f)
+            self.register_buffer("cos", torch.cos(freqs)[None, None, :, :].to(torch.bfloat16))
+            self.register_buffer("sin", torch.sin(freqs)[None, None, :, :].to(torch.bfloat16))
+
+        def forward(self, x_ids: torch.Tensor, y_ids: torch.Tensor) -> torch.Tensor:
+            h = self.emb(x_ids)
+            for s in range(cfg.n_eff_layers):
+                blk = self.layers[s % cfg.n_unique_layers]
+                h = blk(h, self.n1[s], self.n2[s], self.cos, self.sin)
+            hn = h * torch.rsqrt(h.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(h.dtype) * self.nf
+            logits = F.linear(hn, self.emb.weight, self.hb)
+            return F.cross_entropy(logits.reshape(-1, cfg.vocab_size).float(), y_ids.reshape(-1))
+
+    m = _PTLooped().to(device=device, dtype=torch.bfloat16)
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3, fused=True)
+    fn = torch.compile(m) if use_compile else m
+    x = torch.randint(0, cfg.vocab_size, (bs, cfg.ctx_len), device=device)
+    y = torch.randint(0, cfg.vocab_size, (bs, cfg.ctx_len), device=device)
+
+    t_c0 = time.perf_counter()
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss = fn(x, y)
+        loss.backward()
+        opt.step()
+    torch.cuda.synchronize()
+    comp_s = time.perf_counter() - t_c0
+
+    torch.cuda.reset_peak_memory_stats()
+    n_it = 15
+    t0 = time.perf_counter()
+    for _ in range(n_it):
+        opt.zero_grad(set_to_none=True)
+        loss = fn(x, y)
+        loss.backward()
+        opt.step()
+    torch.cuda.synchronize()
+    dt = time.perf_counter() - t0
+
+    ms = (dt / n_it) * 1000.0
+    toks_s = (n_it * bs * cfg.ctx_len) / dt
+    mb_s = (toks_s * 1.81) / 1e6
+    ep_m = (352.0 / mb_s) / 60.0
+    flops_t = estimate_flops_per_token(cfg)
+    tf = (toks_s * flops_t) / 1e12
+    _, peak_tf = detect_peak_tflops()
+    mfu = 100.0 * tf / max(peak_tf, 1.0)
+    peak_gb = torch.cuda.max_memory_allocated() / (1024.0 ** 3)
+    lbl = f"PT_{'compile' if use_compile else 'eager'}_c{cfg.ctx_len}_b{bs}"
+    print(
+        f"  {lbl:<26s} | {sum(p.numel() for p in m.parameters())/1e6:5.2f}M ({cfg.n_eff_layers:2d}L) | bs={bs:3d}x{cfg.ctx_len:4d} (PT   ) | "
+        f"comp={comp_s:4.1f}s | {ms:6.1f}ms/st | {toks_s/1e6:5.2f}M tok/s ({mb_s:5.2f} MB/s) | "
+        f"1ep={ep_m:5.2f}m | {tf:6.1f} TF (MFU={mfu:4.1f}%) | VRAM={peak_gb:4.1f}GB",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="Tiny CPU verification mode (verifies JAX code + .npz save/load)")
@@ -216,20 +335,29 @@ def main() -> None:
     bs_med = 32 if is_small_gpu else (128 if n_d == 1 else 256)
     bs_big = 64 if is_small_gpu else (256 if n_d == 1 else 512)
     suite = [
-        (f"C1_4x3_d512_c512_b{bs_big}_sc1",  TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big,  1, False),
-        (f"C1_4x3_d512_c512_b{bs_big}_sc20", TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 20, False),
-        (f"C2_4x3_d512_c1024_b{bs_med}",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, False),
-        (f"C3_4x3_d512_c1024_b{bs_big}",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_big, 20, False),
-        (f"C3_STAGE2_INT4_b{bs_med}",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, True),
-        (f"C4_6x2_d512_c1024_b{bs_med}",     TPULMConfig(d_model=512, n_unique_layers=6, n_loops=2, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 20, False),
+        (f"JAX_c512_b{bs_big}_norem",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 10, False),
+        (f"JAX_c1024_b{bs_med}_norem",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_med, 10, False),
+        (f"JAX_c1024_b{bs_med}_remat",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 10, False),
+        (f"JAX_c1024_b{bs_big}_remat",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_big, 10, False),
+        (f"JAX_INT4_c1024_b{bs_med}",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 10, True),
     ]
     for lbl, cfg, gbs, sc, qat in suite:
         try:
-            benchmark_config(lbl, cfg, global_batch=gbs, scan_steps=sc, n_measure_iters=3, qat_active=qat)
+            benchmark_config(lbl, cfg, global_batch=gbs, scan_steps=sc, n_measure_iters=2, qat_active=qat)
         except Exception as exc:
             print(f"  [FAIL] {lbl}: {type(exc).__name__}: {exc}", flush=True)
 
-    print(f"\n{hw_name} BENCHMARK COMPLETE! Pick the highest-MFU config that fits HBM for `train_tpu_v5e_bpe2048.py`!", flush=True)
+    # If running on NVIDIA GPU (L4/A100/H100), ALSO benchmark PyTorch 2.x BF16 FlashAttention-2 + torch.compile on the EXACT SAME model!
+    if jax.default_backend() == "gpu":
+        print(f"\n=== {hw_name} PYTORCH 2.x BF16 FLASH-SDPA (+ torch.compile) HEAD-TO-HEAD (EXACT SAME 4x3 d=512 MODEL!) ===", flush=True)
+        for c_l, b_s, cmp in ((512, bs_big, False), (512, bs_big, True), (1024, bs_med, False), (1024, bs_med, True)):
+            try:
+                cfg_pt = TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=c_l, use_remat=False)
+                benchmark_pytorch_gpu_same_model(cfg_pt, bs=b_s, use_compile=cmp)
+            except Exception as exc:
+                print(f"  [FAIL PT c={c_l} b={b_s}]: {type(exc).__name__}: {exc}", flush=True)
+
+    print(f"\n{hw_name} BENCHMARK COMPLETE!", flush=True)
 
 
 if __name__ == "__main__":
