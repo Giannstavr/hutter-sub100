@@ -42,6 +42,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "kaggle"))
@@ -321,6 +326,7 @@ def score_static_trie_bpb(
 
     stride = ctx_len // 2
     pos = 0
+    pbar = tqdm(total=max(1, n_tok - 1), desc="[Static INT4 LM]", unit="tok", dynamic_ncols=True, mininterval=0.5, file=sys.stdout) if tqdm is not None else None
     while pos < n_tok - 1:
         end = min(pos + ctx_len, n_tok - 1)
         xb = torch.from_numpy(tok_ids[pos:end].astype(np.int64)).unsqueeze(0).to(device)
@@ -329,9 +335,13 @@ def score_static_trie_bpb(
         sc = 0 if pos == 0 else stride
         probs = F.softmax(logits[0, sc:].float(), dim=-1).cpu().numpy()
         tok_probs[pos + 1 + sc : end + 1] = probs
+        if pbar is not None:
+            pbar.update(min(end, n_tok - 1) - pbar.n)
         if end >= n_tok - 1:
             break
         pos += stride
+    if pbar is not None:
+        pbar.close()
 
     _, _, bpb = trie.token_probs_to_byte_probs(tok_ids[:n_tok], tok_probs, None, max_bytes=eval_bytes)
     return float(bpb)

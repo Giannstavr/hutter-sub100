@@ -41,6 +41,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from tqdm import tqdm as _tqdm
+except ImportError:  # pragma: no cover
+    _tqdm = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -900,6 +905,11 @@ def run_dynamic_eval_ttt(
 
     # Strictly causal chunk-by-chunk forward + RMSProp update over tokens [1 .. n_tok_need - 1]
     pos = 0
+    _pbar_ttt = (
+        _tqdm(total=max(1, n_tok_need - 1), desc="  [Stage 2: DynamicEval TTT]", unit="tok", dynamic_ncols=True, mininterval=0.5, leave=False, file=sys.stdout)
+        if _tqdm is not None
+        else None
+    )
     while pos < n_tok_need - 1:
         end = min(pos + chunk_toks, n_tok_need - 1)
         win_start = max(0, end - ctx_len)
@@ -933,7 +943,12 @@ def run_dynamic_eval_ttt(
                 p.data.mul_(ttt_decay).add_(anc, alpha=1.0 - ttt_decay)
                 p.data.sub_(ttt_lr * g / (v.sqrt() + 1e-4))
 
+        if _pbar_ttt is not None:
+            _pbar_ttt.update(end - pos)
+            _pbar_ttt.set_postfix(loss=f"{float(loss.item())/math.log(2.0):.3f}bpt", refresh=False)
         pos = end
+    if _pbar_ttt is not None:
+        _pbar_ttt.close()
 
     if is_bpe:
         assert trie is not None
@@ -1066,9 +1081,19 @@ def run_full_stack_on_winner(
             so, is_decode=False, expected_n=n, out_ac_path=work / "ttt_tau90.b12",
             has_lm_mode=True, ppmd_order=25, ppmd_mem_mb=512, table_bits=20,
         )
+        _pbar_b12 = (
+            _tqdm(total=n, desc="  [Stage 2B: C++ B12v4+O25 @ tau=0.90]", unit="B", unit_scale=True, dynamic_ncols=True, mininterval=0.5, leave=False, file=sys.stdout)
+            if _tqdm is not None
+            else None
+        )
         for i in range(n):
             _, pm = s_ttt.peek_ppmd()
             s_ttt.encode_byte(raw_bytes[i], None if pm >= 0.90 else ttt_u16[i])
+            if _pbar_b12 is not None and (i & 4095) == 4095:
+                _pbar_b12.update(4096)
+        if _pbar_b12 is not None:
+            _pbar_b12.update(n - _pbar_b12.n)
+            _pbar_b12.close()
         ac_ttt = s_ttt.finish_enc()
         s_ttt.close()
         bpb_s2 = len(ac_ttt) * 8.0 / n
