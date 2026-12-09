@@ -297,6 +297,37 @@ def benchmark_pytorch_gpu_same_model(cfg: TPULMConfig, bs: int, use_compile: boo
     )
 
 
+def _measure_gemm_roofline() -> None:
+    """3-second hardware GEMM ceiling check: true sustained BF16 vs FP16 vs FP8 TFLOPS on this exact chip!"""
+    M, K, N = 32768, 512, 3072  # Exact shape of our fused w_gate_up matmul!
+    flops = 2.0 * M * K * N
+    print("\n=== HARDWARE GEMM ROOFLINE CHECK (Exact `w_gate_up` shape [32768, 512] x [512, 3072]) ===", flush=True)
+    for name, dt, acc in (
+        ("BF16 (fp32 acc)", jnp.bfloat16, jnp.float32),
+        ("FP16 (fp32 acc)", jnp.float16, jnp.float32),
+        ("FP16 (fp16 acc)", jnp.float16, jnp.float16),
+        ("FP8 e4m3 (fp32 acc)", getattr(jnp, "float8_e4m3fn", None), jnp.float32),
+    ):
+        if dt is None:
+            continue
+        try:
+            a = jax.random.normal(jax.random.PRNGKey(0), (M, K), dtype=jnp.float32).astype(dt)
+            b = jax.random.normal(jax.random.PRNGKey(1), (K, N), dtype=jnp.float32).astype(dt)
+            fn = jax.jit(lambda x, y: jnp.matmul(x, y, preferred_element_type=acc))
+            out = fn(a, b)
+            jax.block_until_ready(out)
+            n_it = 30
+            t0 = time.perf_counter()
+            for _ in range(n_it):
+                out = fn(a, b)
+            jax.block_until_ready(out)
+            dt_s = (time.perf_counter() - t0) / n_it
+            tf = (flops / dt_s) / 1e12
+            print(f"  {name:<22s} | {dt_s*1000:6.2f} ms | {tf:6.1f} TFLOPS sustained!", flush=True)
+        except Exception as exc:
+            print(f"  {name:<22s} | unsupported ({type(exc).__name__})", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="Tiny CPU verification mode (verifies JAX code + .npz save/load)")
@@ -328,34 +359,28 @@ def main() -> None:
         print("\nQUICK JAX CHECK PASSED!", flush=True)
         return
 
-    print(f"\n=== {hw_name} UTILIZATION & MFU BENCHMARK (REAL `bpe_2048` SHAPES) ===", flush=True)
-    # Single-chip L4 (24GB) uses bs=32/64; v6e-1/H100 (32-80GB) uses bs=128/256; 8-chip TPU v5e-8 uses bs=256/512!
+    print(f"\n=== {hw_name} FUSED UTILIZATION & MFU BENCHMARK (Fused QKV + GateUp + Weight-Merged LoRA + cuDNN Flash!) ===", flush=True)
+    _measure_gemm_roofline()
+    print("", flush=True)
+    # Single-chip L4 (24GB): test bs=32, 64, 96 WITHOUT remat to saturate VRAM & Tensor Cores!
     n_d = len(devs)
     is_small_gpu = ("l4" in hw_name.lower() or "t4" in hw_name.lower())
     bs_med = 32 if is_small_gpu else (128 if n_d == 1 else 256)
     bs_big = 64 if is_small_gpu else (256 if n_d == 1 else 512)
+    bs_max = 96 if is_small_gpu else (384 if n_d == 1 else 768)
     suite = [
-        (f"JAX_c512_b{bs_big}_norem",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 10, False),
-        (f"JAX_c1024_b{bs_med}_norem",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_med, 10, False),
-        (f"JAX_c1024_b{bs_med}_remat",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 10, False),
-        (f"JAX_c1024_b{bs_big}_remat",       TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_big, 10, False),
-        (f"JAX_INT4_c1024_b{bs_med}",        TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=True),  bs_med, 10, True),
+        (f"FUSED_c512_b{bs_big}_norem",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=512,  use_remat=False), bs_big, 10, False),
+        (f"FUSED_c1024_b{bs_med}_norem",    TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_med, 10, False),
+        (f"FUSED_c1024_b{bs_big}_norem",    TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_big, 10, False),
+        (f"FUSED_c1024_b{bs_max}_norem",    TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_max, 10, False),
+        (f"FUSED_c1024_b{bs_big}_noAR",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False, use_attnres=False), bs_big, 10, False),
+        (f"FUSED_INT4_c1024_b{bs_big}",     TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=1024, use_remat=False), bs_big, 10, True),
     ]
     for lbl, cfg, gbs, sc, qat in suite:
         try:
             benchmark_config(lbl, cfg, global_batch=gbs, scan_steps=sc, n_measure_iters=2, qat_active=qat)
         except Exception as exc:
             print(f"  [FAIL] {lbl}: {type(exc).__name__}: {exc}", flush=True)
-
-    # If running on NVIDIA GPU (L4/A100/H100), ALSO benchmark PyTorch 2.x BF16 FlashAttention-2 + torch.compile on the EXACT SAME model!
-    if jax.default_backend() == "gpu":
-        print(f"\n=== {hw_name} PYTORCH 2.x BF16 FLASH-SDPA (+ torch.compile) HEAD-TO-HEAD (EXACT SAME 4x3 d=512 MODEL!) ===", flush=True)
-        for c_l, b_s, cmp in ((512, bs_big, False), (512, bs_big, True), (1024, bs_med, False), (1024, bs_med, True)):
-            try:
-                cfg_pt = TPULMConfig(d_model=512, n_unique_layers=4, n_loops=3, n_heads=8, n_kv_heads=2, d_ff=1536, ctx_len=c_l, use_remat=False)
-                benchmark_pytorch_gpu_same_model(cfg_pt, bs=b_s, use_compile=cmp)
-            except Exception as exc:
-                print(f"  [FAIL PT c={c_l} b={b_s}]: {type(exc).__name__}: {exc}", flush=True)
 
     print(f"\n{hw_name} BENCHMARK COMPLETE!", flush=True)
 

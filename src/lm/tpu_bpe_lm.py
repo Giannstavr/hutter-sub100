@@ -90,11 +90,10 @@ def init_params(cfg: TPULMConfig, seed: int = 2026) -> dict[str, Any]:
     for _ in range(cfg.n_unique_layers):
         layers.append(
             {
-                "q_proj": _norm_init(next_k(), (d, d), 0.02),
-                "kv_proj": _norm_init(next_k(), (kv_dim, d), 0.02),
+                # Fused Q+K+V (`[d + 2*n_kv*hd, d]`) and Fused Gate+Up (`[2*d_ff, d]`) -> halves activation VRAM reads!
+                "qkv_proj": _norm_init(next_k(), (d + kv_dim, d), 0.02),
                 "out_proj": _norm_init(next_k(), (d, d), res_std),
-                "w_gate": _norm_init(next_k(), (cfg.d_ff, d), 0.02),
-                "w_up": _norm_init(next_k(), (cfg.d_ff, d), 0.02),
+                "w_gate_up": _norm_init(next_k(), (2 * cfg.d_ff, d), 0.02),
                 "w_down": _norm_init(next_k(), (d, cfg.d_ff), res_std),
             }
         )
@@ -173,7 +172,7 @@ def compute_rd_entropy_loss(params: dict[str, Any]) -> Any:
     """Sum outlier-preserving RD-QAT penalty across all quantized 2D weight matrices."""
     tot = _rd_surrogate_matrix(params["emb"])
     for lp in params["layers"]:
-        for k in ("q_proj", "kv_proj", "out_proj", "w_gate", "w_up", "w_down"):
+        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_down"):
             tot = tot + _rd_surrogate_matrix(lp[k])
     return tot
 
@@ -193,16 +192,14 @@ def _rope_cos_sin(seq_len: int, head_dim: int, base: float = 10000.0) -> tuple[A
     inv_freq = 1.0 / (base ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim))
     pos = jnp.arange(seq_len, dtype=jnp.float32)
     freqs = jnp.outer(pos, inv_freq)  # [T, hd/2]
-    return jnp.cos(freqs)[None, :, None, :], jnp.sin(freqs)[None, :, None, :]  # [1, T, 1, hd/2]
+    return jnp.cos(freqs)[None, :, None, :].astype(jnp.bfloat16), jnp.sin(freqs)[None, :, None, :].astype(jnp.bfloat16)
 
 
 def _apply_rope_bthd(x_bf16: Any, cos: Any, sin: Any) -> Any:
-    """Apply RoPE to `[B, T, H, hd]` in FP32 and cast back to BF16."""
-    xf = x_bf16.astype(jnp.float32)
-    x1, x2 = xf[..., ::2], xf[..., 1::2]
-    out1 = x1 * cos - x2 * sin
-    out2 = x1 * sin + x2 * cos
-    return jnp.stack([out1, out2], axis=-1).reshape(xf.shape).astype(jnp.bfloat16)
+    """Rotate-half RoPE directly in BF16 (zero FP32 upcast/stack traffic!)."""
+    half = x_bf16.shape[-1] // 2
+    x1, x2 = x_bf16[..., :half], x_bf16[..., half:]
+    return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
 
 
 _ATTN_BACKEND_LOGGED = False
@@ -258,12 +255,14 @@ def _single_block(
 ) -> Any:
     B, T, D = h_bf16.shape
     hd = cfg.head_dim
+    kv_c = cfg.n_kv_heads * hd
 
     xn = _rmsnorm(h_bf16, sp["norm1"])
-    q = _linear_bf16(xn, lp["q_proj"], qat_active).reshape(B, T, cfg.n_heads, hd)
-    kv = _linear_bf16(xn, lp["kv_proj"], qat_active).reshape(B, T, 2, cfg.n_kv_heads, hd)
-    k = kv[:, :, 0]
-    v = kv[:, :, 1]
+    # 1) Fused Q+K+V matmul (1 activation read instead of 2!)
+    qkv = _linear_bf16(xn, lp["qkv_proj"], qat_active)
+    q = qkv[..., :D].reshape(B, T, cfg.n_heads, hd)
+    k = qkv[..., D : D + kv_c].reshape(B, T, cfg.n_kv_heads, hd)
+    v = qkv[..., D + kv_c :].reshape(B, T, cfg.n_kv_heads, hd)
 
     if cfg.use_val_emb and ve_tok_bf16 is not None:
         g_ve = jax.nn.sigmoid(sp["ve_gate"]).astype(jnp.bfloat16)
@@ -273,20 +272,22 @@ def _single_block(
     k = _apply_rope_bthd(k, cos, sin)
     attn = _causal_gqa_attention(q, k, v).reshape(B, T, D)
 
-    o_out = _linear_bf16(attn, lp["out_proj"], qat_active)
+    # 2) Weight-space LoRA merge (`W_eff = W_o + B @ A`) -> ZERO extra [B, T, D] activation reads!
+    w_o = _q_int4_ste(lp["out_proj"]) if qat_active else lp["out_proj"]
     if "lora_o_a" in sp:
-        la = jnp.matmul(attn, sp["lora_o_a"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-        o_out = o_out + jnp.matmul(la, sp["lora_o_b"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        w_o = w_o + jnp.matmul(sp["lora_o_b"], sp["lora_o_a"])
+    o_out = jnp.matmul(attn, w_o.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     h_mid = h_bf16 + o_out
 
+    # 3) Fused Gate+Up SwiGLU matmul (1 activation read instead of 2!) + weight-merged LoRA on w_down!
     xn2 = _rmsnorm(h_mid, sp["norm2"])
-    gate = jax.nn.silu(_linear_bf16(xn2, lp["w_gate"], qat_active).astype(jnp.float32)).astype(jnp.bfloat16)
-    up = _linear_bf16(xn2, lp["w_up"], qat_active)
-    ff_hid = gate * up
-    ff_out = _linear_bf16(ff_hid, lp["w_down"], qat_active)
+    gu = _linear_bf16(xn2, lp["w_gate_up"], qat_active)
+    gate, up = jnp.split(gu, 2, axis=-1)
+    ff_hid = jax.nn.silu(gate) * up
+    w_dn = _q_int4_ste(lp["w_down"]) if qat_active else lp["w_down"]
     if "lora_f_a" in sp:
-        lf = jnp.matmul(ff_hid, sp["lora_f_a"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-        ff_out = ff_out + jnp.matmul(lf, sp["lora_f_b"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        w_dn = w_dn + jnp.matmul(sp["lora_f_b"], sp["lora_f_a"])
+    ff_out = jnp.matmul(ff_hid, w_dn.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
     return h_mid + ff_out
 
@@ -360,13 +361,11 @@ def compute_weighted_ce_loss(
     qat_active: bool = False,
     rd_strength: float = 0.0,
 ) -> tuple[Any, Any]:
-    """Static-shape weighted cross-entropy loss + optional Proximal RD-QAT penalty.
-
-    100% static tensor shapes (ZERO dynamic indexing!) so XLA compiles ONCE and pins TPU v5e-8 MFU!
-    """
+    """Static-shape weighted cross-entropy using fused logsumexp (no giant log_softmax allocation!)."""
     logits = forward_logits(params, x_ids, cfg, qat_active=qat_active)  # [B, T, V] fp32
-    logp = jax.nn.log_softmax(logits, axis=-1)
-    nll = -jnp.take_along_axis(logp, y_ids[..., None], axis=-1)[..., 0]  # [B, T]
+    lse = jax.nn.logsumexp(logits, axis=-1)
+    y_logit = jnp.take_along_axis(logits, y_ids[..., None], axis=-1)[..., 0]
+    nll = lse - y_logit
     w = weights.astype(jnp.float32)
     ce = jnp.sum(nll * w) / jnp.maximum(jnp.sum(w), 1e-6)
     if qat_active:
@@ -452,7 +451,7 @@ def unflatten_np_to_params(flat: dict[str, np.ndarray], cfg: TPULMConfig) -> dic
 
     for li in range(cfg.n_unique_layers):
         lp = {}
-        for k in ("q_proj", "kv_proj", "out_proj", "w_gate", "w_up", "w_down"):
+        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_down"):
             lp[k] = jnp.asarray(flat[f"layer_{li}.{k}"], dtype=jnp.float32)
         params["layers"].append(lp)
 
