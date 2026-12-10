@@ -412,8 +412,10 @@ def run_training_stage(
     weight_decay: float,
     seed: int,
     resume_meta: dict[str, Any] | None = None,
+    cosine_cooldown: bool = False,
+    min_delta_mb: float = 0.03,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run Stage 1 (BF16) or Stage 2 (INT4 RD-QAT) on 100.00% of `bodies.bin` until early stopping triggers!"""
+    """Run Stage 1 (BF16) or Stage 2 (INT4 RD-QAT) on 100.00% of `bodies.bin` until early stopping or WSD cooldown finishes!"""
     devs = jax.devices()
     mesh = Mesh(np.array(devs), ("data",))
     rep_sh = NamedSharding(mesh, P())
@@ -430,22 +432,23 @@ def run_training_stage(
         if max_epochs > 0.0
         else 10**9
     )
+    total_local_steps = max_scans * scan_steps
     warmup_steps = max(scan_steps, warmup_steps)
     min_lr = base_lr * min_lr_ratio
     rd_ramp_steps = max(float(scan_steps), 0.5 * steps_per_epoch)
 
-    # Restore stateful resume info when continuing across hardware (e.g. L4 -> H100 / TPU v5e-8)
+    # Restore stateful resume info when continuing across hardware (respect explicit lower `base_lr`!)
     ep_offset = float(resume_meta.get("epoch", 0.0)) if resume_meta else 0.0
     step_offset = int(resume_meta.get("step", 0)) if resume_meta else 0
-    lr_cap = float(resume_meta.get("lr", base_lr)) if resume_meta else base_lr
+    lr_cap = min(base_lr, float(resume_meta.get("lr", base_lr))) if resume_meta else base_lr
     best_metric = float(resume_meta.get("tracked_metric", float("inf"))) if resume_meta else float("inf")
     is_resumed = resume_meta is not None and step_offset > 0
 
-    cap_str = f"max_ep={max_epochs}" if max_epochs > 0.0 else "UNLIMITED (early-stop driven)"
+    cap_str = f"WSD-COSINE {max_epochs} ep" if (cosine_cooldown and max_epochs > 0.0) else (f"max_ep={max_epochs}" if max_epochs > 0.0 else "UNLIMITED (early-stop driven)")
     print(f"\n{'='*104}", flush=True)
     print(
         f"[{stage_name}] 100% FULL-352MB MDL | qat={qat_active} | rd_str={rd_strength:.2e} | wd={weight_decay} | "
-        f"lr={lr_cap:.2e} (plateau x0.5 @ pat={lr_patience}, min={min_lr:.1e}) | {cap_str} | "
+        f"lr={lr_cap:.2e} (min={min_lr:.1e}, min_delta={min_delta_mb:.3f}MB) | {cap_str} | "
         f"ckpt every {eval_interval_steps:,d} st ({eval_every_epochs} ep) | stop_pat={patience} | bs={global_batch}x{cfg.ctx_len} (scan={scan_steps})",
         flush=True,
     )
@@ -537,9 +540,13 @@ def run_training_stage(
             local_step = scan_idx * scan_steps
             cur_step = step_offset + local_step
 
-            # Infinite-horizon LR: short linear warmup -> current plateau `lr_cap` (halved automatically on plateau!)
+            # LR schedule: either WSD Cosine Cooldown (`cosine_cooldown=True`) OR Infinite-Horizon Plateau Halving!
             if (not is_resumed) and (local_step <= warmup_steps):
                 lr_now = lr_cap * (local_step / max(warmup_steps, 1))
+            elif cosine_cooldown and max_epochs > 0.0:
+                w_off = 0 if is_resumed else warmup_steps
+                prog = min(1.0, max(0.0, (local_step - w_off) / max(1, total_local_steps - w_off)))
+                lr_now = min_lr + (lr_cap - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
             else:
                 lr_now = lr_cap
 
@@ -615,11 +622,11 @@ def run_training_stage(
                     # Track Stage 2 directly on TRUE INT4 100% corpus MDL (bodies + 1x compressed INT4 weights + vocab)!
                     mdl_mb = tail_bodies_mb + wt_mb + vocab_mb
                     tracked_metric = ep_bodies_mb + wt_mb + vocab_mb
-                    min_delta = 0.005  # 5 KB meaningful MDL improvement
+                    min_delta = min_delta_mb
                 else:
                     mdl_mb = tail_bodies_mb
                     tracked_metric = ep_hyb_bpb
-                    min_delta = 1e-4
+                    min_delta = (min_delta_mb * 8e6) / 352_001_901.0
 
                 proj_1gb_mb = mdl_mb + FROZEN_SIDES_MB
                 is_best = tracked_metric < best_metric - min_delta
@@ -632,7 +639,7 @@ def run_training_stage(
                 else:
                     no_improve += 1
                     lr_bad += 1
-                    if lr_bad >= lr_patience and lr_cap > min_lr * 1.01:
+                    if (not cosine_cooldown) and lr_bad >= lr_patience and lr_cap > min_lr * 1.01:
                         new_lr = max(min_lr, lr_cap * 0.5)
                         lr_note = f" [LR {lr_cap:.1e}->{new_lr:.1e}]"
                         lr_cap = new_lr
@@ -720,13 +727,16 @@ def main() -> None:
     ap.add_argument("--scan-steps", type=int, default=20, help="Fused lax.scan steps per dispatch (10 on 1xL4, 20 on 8xTPU)")
     # Stage 1 (BF16 Base Model) — Unlimited epochs driven purely by Plateau LR Decay + Early Stopping!
     ap.add_argument("--stage1-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (stops purely via early stopping!)")
+    ap.add_argument("--stage1-cooldown-epochs", type=float, default=0.0, help="If >0, run smooth WSD cosine cooldown over N epochs")
     ap.add_argument("--stage1-eval-every", type=float, default=1.0, help="Checkpoint & check plateau every N epochs")
     ap.add_argument("--stage1-lr", type=float, default=1.0e-3)
     ap.add_argument("--warmup-steps", type=int, default=500)
     ap.add_argument("--lr-patience", type=int, default=2, help="Halve LR after this many non-improving epochs")
     ap.add_argument("--patience", type=int, default=4, help="Early stopping patience (consecutive non-improving epochs)")
+    ap.add_argument("--min-delta-mb", type=float, default=0.03, help="Minimum MB improvement to reset plateau/patience (default 0.03 MB)")
     # Stage 2 (INT4 Proximal RD-QAT Refinement) — Unlimited epochs + Exact Data-Scaled MDL Lagrangian!
     ap.add_argument("--stage2-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (stops purely via early stopping!)")
+    ap.add_argument("--stage2-cooldown-epochs", type=float, default=0.0, help="If >0, run smooth WSD cosine cooldown over N epochs")
     ap.add_argument("--stage2-eval-every", type=float, default=0.5)
     ap.add_argument("--stage2-lr", type=float, default=3.0e-4)
     ap.add_argument("--rd-mult", type=float, default=1.5, help="Exact MDL multiplier on (10000*ln2 / active_tokens)")
@@ -824,13 +834,14 @@ def main() -> None:
         else:
             init_p = init_params(cfg, seed=args.seed)
         print(f"[Model] Phase2LoopedBPE: {count_params(init_p)/1e6:.2f}M unique params ({cfg.n_unique_layers}x{cfg.n_loops}={cfg.n_eff_layers} eff layers!)", flush=True)
+        s1_epochs = args.stage1_cooldown_epochs if args.stage1_cooldown_epochs > 0.0 else args.stage1_max_epochs
         best_s1_params, s1_res = run_training_stage(
             stage_name="stage1_bf16",
             params_init=init_p,
             cfg=cfg,
             ds=ds,
             ckpt_dir=ckpt_dir,
-            max_epochs=args.stage1_max_epochs,
+            max_epochs=s1_epochs,
             eval_every_epochs=args.stage1_eval_every,
             patience=args.patience,
             lr_patience=args.lr_patience,
@@ -844,17 +855,20 @@ def main() -> None:
             weight_decay=0.01,
             seed=args.seed,
             resume_meta=resume_meta,
+            cosine_cooldown=(args.stage1_cooldown_epochs > 0.0),
+            min_delta_mb=args.min_delta_mb,
         )
         summary["stage1"] = s1_res
 
     # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (starts from best BF16 checkpoint, wd=0 so RD-QAT rules!)
+    s2_epochs = args.stage2_cooldown_epochs if args.stage2_cooldown_epochs > 0.0 else args.stage2_max_epochs
     _, s2_res = run_training_stage(
         stage_name="stage2_int4",
         params_init=best_s1_params,
         cfg=cfg,
         ds=ds,
         ckpt_dir=ckpt_dir,
-        max_epochs=args.stage2_max_epochs,
+        max_epochs=s2_epochs,
         eval_every_epochs=args.stage2_eval_every,
         patience=args.patience,
         lr_patience=args.lr_patience,
@@ -867,6 +881,8 @@ def main() -> None:
         rd_strength=exact_rd_strength,
         weight_decay=0.0,
         seed=args.seed + 999,
+        cosine_cooldown=(args.stage2_cooldown_epochs > 0.0),
+        min_delta_mb=args.min_delta_mb,
     )
     summary["stage2"] = s2_res
 
