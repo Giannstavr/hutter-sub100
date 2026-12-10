@@ -63,6 +63,7 @@ from src.lm.tpu_bpe_lm import (
     init_adamw_state,
     init_params,
     load_checkpoint_npz,
+    muon_adamw_step,
     save_checkpoint_npz,
 )
 
@@ -413,7 +414,9 @@ def run_training_stage(
     seed: int,
     resume_meta: dict[str, Any] | None = None,
     cosine_cooldown: bool = False,
-    min_delta_mb: float = 0.03,
+    min_delta_mb: float = 0.05,
+    optimizer_name: str = "adamw",
+    muon_lr_ratio: float = 20.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run Stage 1 (BF16) or Stage 2 (INT4 RD-QAT) on 100.00% of `bodies.bin` until early stopping or WSD cooldown finishes!"""
     devs = jax.devices()
@@ -445,9 +448,10 @@ def run_training_stage(
     is_resumed = resume_meta is not None and step_offset > 0
 
     cap_str = f"WSD-COSINE {max_epochs} ep" if (cosine_cooldown and max_epochs > 0.0) else (f"max_ep={max_epochs}" if max_epochs > 0.0 else "UNLIMITED (early-stop driven)")
+    opt_tag = f"MUON(x{muon_lr_ratio:.0f})+AdamW" if optimizer_name == "muon" else "AdamW"
     print(f"\n{'='*104}", flush=True)
     print(
-        f"[{stage_name}] 100% FULL-352MB MDL | qat={qat_active} | rd_str={rd_strength:.2e} | wd={weight_decay} | "
+        f"[{stage_name}] 100% FULL-352MB MDL | opt={opt_tag} | qat={qat_active} | rd_str={rd_strength:.2e} | wd={weight_decay} | "
         f"lr={lr_cap:.2e} (min={min_lr:.1e}, min_delta={min_delta_mb:.3f}MB) | {cap_str} | "
         f"ckpt every {eval_interval_steps:,d} st ({eval_every_epochs} ep) | stop_pat={patience} | bs={global_batch}x{cfg.ctx_len} (scan={scan_steps})",
         flush=True,
@@ -460,6 +464,8 @@ def run_training_stage(
     p_rep = jax.device_put(params_init, rep_sh)
     o_rep = jax.device_put(opt_state, rep_sh)
 
+    use_muon = (optimizer_name == "muon") and (not qat_active)
+
     def _scan_step(p_c: Any, o_c: Any, xs: Any, ys: Any, ws: Any, lr_v: Any, rd_v: Any) -> tuple[Any, Any, Any]:
         def _body(carry: tuple[Any, Any], batch: tuple[Any, Any, Any]) -> tuple[tuple[Any, Any], Any]:
             pp, oo = carry
@@ -467,7 +473,12 @@ def run_training_stage(
             (_, ce), grads = jax.value_and_grad(compute_weighted_ce_loss, has_aux=True)(
                 pp, xb, yb, wb, cfg, qat_active, rd_v
             )
-            pp_new, oo_new, _ = adamw_step(pp, oo, grads, lr_v, weight_decay=weight_decay)
+            if use_muon:
+                pp_new, oo_new, _ = muon_adamw_step(
+                    pp, oo, grads, lr_v, muon_lr_ratio=muon_lr_ratio, weight_decay=weight_decay
+                )
+            else:
+                pp_new, oo_new, _ = adamw_step(pp, oo, grads, lr_v, weight_decay=weight_decay)
             return (pp_new, oo_new), ce
 
         (p_out, o_out), ces = lax.scan(_body, (p_c, o_c), (xs, ys, ws))
@@ -727,10 +738,20 @@ def main() -> None:
     ap.add_argument("--n-loops", type=int, default=3)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--n-kv-heads", type=int, default=2)
-    ap.add_argument("--d-ff", type=int, default=1536)
+    ap.add_argument("--d-ff", type=int, default=0, help="0 = auto (1536 for swiglu, 2304 for relu2!)")
     ap.add_argument("--lora-rank", type=int, default=8)
     ap.add_argument("--ctx-len", type=int, default=1024)
     ap.add_argument("--no-remat", action="store_true")
+    # V2 Architecture & Optimizer Preset + Individual Ablation Flags (Changes 1-5!)
+    ap.add_argument("--v2", action="store_true", help="Enable ALL V2 upgrades: Muon + ReLU^2(2304) + Untied emb + logit_scale + Conv1d(k=4) + d_in/d_out!")
+    ap.add_argument("--ffn-type", type=str, default="", choices=["", "swiglu", "relu2"])
+    ap.add_argument("--untie-emb", action="store_true")
+    ap.add_argument("--use-logit-scale", action="store_true")
+    ap.add_argument("--conv-kernel", type=int, default=-1, help="-1 = auto (4 if --v2 else 0)")
+    ap.add_argument("--use-step-scales", action="store_true")
+    ap.add_argument("--optimizer", type=str, default="", choices=["", "adamw", "muon"], help="Stage 1 optimizer (Stage 2 QAT always AdamW)")
+    ap.add_argument("--muon-lr-ratio", type=float, default=20.0, help="Muon LR = stage1_lr * ratio (default 20.0 -> 0.02 at 1e-3)")
+    ap.add_argument("--tokenizer", type=str, default="", help="Optional existing bpe_2048_tokenizer.json to copy & reuse for instant cache parity")
     # Batch & scan loop
     ap.add_argument("--global-batch", type=int, default=512, help="Global batch across all devices (32 on 1xL4, 256-512 on 8xTPU)")
     ap.add_argument("--scan-steps", type=int, default=20, help="Fused lax.scan steps per dispatch (10 on 1xL4, 20 on 8xTPU)")
@@ -762,6 +783,16 @@ def main() -> None:
 
     n_dev = jax.local_device_count()
     hw_name, peak_tf = detect_peak_tflops()
+
+    # Resolve V2 preset vs explicit flags cleanly (Run 1 defaults preserved 100% when --v2 is omitted!)
+    ffn_type = args.ffn_type if args.ffn_type else ("relu2" if args.v2 else "swiglu")
+    untie_emb = bool(args.untie_emb or args.v2)
+    use_logit_scale = bool(args.use_logit_scale or args.v2)
+    conv_kernel = args.conv_kernel if args.conv_kernel >= 0 else (4 if args.v2 else 0)
+    use_step_scales = bool(args.use_step_scales or args.v2)
+    stage1_opt = args.optimizer if args.optimizer else ("muon" if args.v2 else "adamw")
+    d_ff = args.d_ff if args.d_ff > 0 else (2304 if ffn_type == "relu2" else 1536)
+
     if args.quick:
         args.max_bytes = 256_000
         args.vocab_size = 512
@@ -770,7 +801,7 @@ def main() -> None:
         args.n_loops = 2
         args.n_heads = 4
         args.n_kv_heads = 2
-        args.d_ff = 128
+        d_ff = 192 if ffn_type == "relu2" else 128
         args.ctx_len = 64
         args.global_batch = max(4, n_dev)
         args.scan_steps = 2
@@ -797,6 +828,16 @@ def main() -> None:
     ckpt_dir = base_work / "checkpoints"
     cache_dir = Path(args.cache_dir) if args.cache_dir else (Path("/content/bpe2048_cache") if Path("/content").exists() else base_work / "bpe2048_cache")
 
+    # Optionally copy an existing frozen tokenizer into this new run's ckpt_dir for instant cache reuse & 1:1 parity!
+    if args.tokenizer:
+        src_tok = Path(args.tokenizer)
+        assert src_tok.is_file(), f"Tokenizer not found: {src_tok}"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        dst_tok = ckpt_dir / f"bpe_{args.vocab_size}_tokenizer.json"
+        if not dst_tok.exists():
+            dst_tok.write_bytes(src_tok.read_bytes())
+            print(f"[Stage 0] Copied frozen tokenizer {src_tok} -> {dst_tok} for 100% cache reuse!", flush=True)
+
     # Stage 0: Global BPE Tokenizer + 100.00% Continuous Stream Cache
     ds = prepare_or_load_bpe2048_dataset(
         prelm_dir=prelm_dir,
@@ -818,13 +859,18 @@ def main() -> None:
         n_loops=args.n_loops,
         n_heads=args.n_heads,
         n_kv_heads=args.n_kv_heads,
-        d_ff=args.d_ff,
+        d_ff=d_ff,
         lora_rank=args.lora_rank,
         ctx_len=args.ctx_len,
         use_remat=not args.no_remat,
+        ffn_type=ffn_type,
+        untie_emb=untie_emb,
+        use_logit_scale=use_logit_scale,
+        conv_kernel=conv_kernel,
+        use_step_scales=use_step_scales,
     )
 
-    summary: dict[str, Any] = {"config": asdict(cfg), "dataset": ds["meta"], "exact_rd_strength": exact_rd_strength}
+    summary: dict[str, Any] = {"config": asdict(cfg), "stage1_optimizer": stage1_opt, "dataset": ds["meta"], "exact_rd_strength": exact_rd_strength}
 
     # Stage 1: BF16 Base LM Training (or load existing stage1_bf16_best.npz)
     if args.only_stage2:
@@ -842,7 +888,12 @@ def main() -> None:
             print(f"[Stage 1 RESUME] Loaded weights + state from {args.stage1_ckpt}", flush=True)
         else:
             init_p = init_params(cfg, seed=args.seed)
-        print(f"[Model] Phase2LoopedBPE: {count_params(init_p)/1e6:.2f}M unique params ({cfg.n_unique_layers}x{cfg.n_loops}={cfg.n_eff_layers} eff layers!)", flush=True)
+        print(
+            f"[Model] Phase2LoopedBPE: {count_params(init_p)/1e6:.2f}M unique params "
+            f"({cfg.n_unique_layers}x{cfg.n_loops}={cfg.n_eff_layers} eff layers | ffn={cfg.ffn_type}({cfg.d_ff}) | "
+            f"untie={cfg.untie_emb} | gamma={cfg.use_logit_scale} | conv={cfg.conv_kernel} | step_scales={cfg.use_step_scales})",
+            flush=True,
+        )
         s1_epochs = args.stage1_cooldown_epochs if args.stage1_cooldown_epochs > 0.0 else args.stage1_max_epochs
         best_s1_params, s1_res = run_training_stage(
             stage_name="stage1_bf16",
@@ -866,10 +917,12 @@ def main() -> None:
             resume_meta=resume_meta,
             cosine_cooldown=(args.stage1_cooldown_epochs > 0.0),
             min_delta_mb=args.min_delta_mb,
+            optimizer_name=stage1_opt,
+            muon_lr_ratio=args.muon_lr_ratio,
         )
         summary["stage1"] = s1_res
 
-    # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (starts from best BF16 checkpoint, wd=0 so RD-QAT rules!)
+    # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (always AdamW, wd=0 so RD-QAT rules!)
     s2_epochs = args.stage2_cooldown_epochs if args.stage2_cooldown_epochs > 0.0 else args.stage2_max_epochs
     _, s2_res = run_training_stage(
         stage_name="stage2_int4",
@@ -892,6 +945,7 @@ def main() -> None:
         seed=args.seed + 999,
         cosine_cooldown=(args.stage2_cooldown_epochs > 0.0),
         min_delta_mb=args.min_delta_mb,
+        optimizer_name="adamw",
     )
     summary["stage2"] = s2_res
 

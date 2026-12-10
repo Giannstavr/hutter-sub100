@@ -53,6 +53,12 @@ class TPULMConfig:
     use_attnres: bool = True
     use_val_emb: bool = True
     rope_base: float = 10000.0
+    # V2 Architecture Upgrades (default values match Run 1 100% for backward checkpoint compatibility!)
+    ffn_type: str = "swiglu"       # "swiglu" (3 mats) or "relu2" (2 mats: max(0, x)^2, +50% neurons at 0 extra params!)
+    untie_emb: bool = False        # Separate `lm_head` [V, d] from input `emb` [V, d]
+    use_logit_scale: bool = False  # Single unquantized FP32 scalar `logit_scale` (gamma, init=1.0)
+    conv_kernel: int = 0           # Causal depthwise Conv1d kernel size after qkv_proj (0=off, 4=Canon 4-gram!)
+    use_step_scales: bool = False  # INT4-safe per-step `d_in`/`d_out` scaling vectors on `out_proj` & `w_down`
 
     @property
     def n_eff_layers(self) -> int:
@@ -88,17 +94,21 @@ def init_params(cfg: TPULMConfig, seed: int = 2026) -> dict[str, Any]:
 
     layers = []
     for _ in range(cfg.n_unique_layers):
-        layers.append(
-            {
-                # Fused Q+K+V (`[d + 2*n_kv*hd, d]`) and Fused Gate+Up (`[2*d_ff, d]`) -> halves activation VRAM reads!
-                "qkv_proj": _norm_init(next_k(), (d + kv_dim, d), 0.02),
-                "out_proj": _norm_init(next_k(), (d, d), res_std),
-                "w_gate_up": _norm_init(next_k(), (2 * cfg.d_ff, d), 0.02),
-                "w_down": _norm_init(next_k(), (d, cfg.d_ff), res_std),
-            }
-        )
+        lp: dict[str, Any] = {
+            # Fused Q+K+V (`[d + 2*n_kv*hd, d]`) -> halves activation VRAM reads!
+            "qkv_proj": _norm_init(next_k(), (d + kv_dim, d), 0.02),
+            "out_proj": _norm_init(next_k(), (d, d), res_std),
+            "w_down": _norm_init(next_k(), (d, cfg.d_ff), res_std),
+        }
+        if cfg.ffn_type == "relu2":
+            # ReLU^2 uses 2 matrices (w_up + w_down) instead of 3 -> +50% neurons at identical params!
+            lp["w_up"] = _norm_init(next_k(), (cfg.d_ff, d), 0.02)
+        else:
+            lp["w_gate_up"] = _norm_init(next_k(), (2 * cfg.d_ff, d), 0.02)
+        layers.append(lp)
 
     steps = []
+    qkv_dim = d + kv_dim
     for _ in range(cfg.n_eff_layers):
         st: dict[str, Any] = {
             "norm1": jnp.ones((d,), dtype=jnp.float32),
@@ -110,6 +120,18 @@ def init_params(cfg: TPULMConfig, seed: int = 2026) -> dict[str, Any]:
             st["lora_o_b"] = jnp.zeros((d, r), dtype=jnp.float32)
             st["lora_f_a"] = _norm_init(next_k(), (r, cfg.d_ff), 0.02)
             st["lora_f_b"] = jnp.zeros((d, r), dtype=jnp.float32)
+        if cfg.use_step_scales:
+            # INT4-safe per-step multiplicative scaling vectors (d_out * W_q * d_in + B @ A):
+            # Identity init = 1.0 -> zero step-0 disruption and 100% compatible with C++ det_qgemm_i4_nt!
+            st["scale_o_in"] = jnp.ones((d,), dtype=jnp.float32)
+            st["scale_o_out"] = jnp.ones((d,), dtype=jnp.float32)
+            st["scale_f_in"] = jnp.ones((cfg.d_ff,), dtype=jnp.float32)
+            st["scale_f_out"] = jnp.ones((d,), dtype=jnp.float32)
+        if cfg.conv_kernel > 0:
+            # Causal depthwise Conv1d after qkv_proj, exact identity init [0, ..., 0, 1]
+            c_init = np.zeros((qkv_dim, cfg.conv_kernel), dtype=np.float32)
+            c_init[:, -1] = 1.0
+            st["conv_qkv"] = jnp.asarray(c_init, dtype=jnp.float32)
         if cfg.use_attnres:
             st["dq_w"] = jnp.zeros((d,), dtype=jnp.float32)
         if cfg.use_val_emb:
@@ -123,6 +145,10 @@ def init_params(cfg: TPULMConfig, seed: int = 2026) -> dict[str, Any]:
         "layers": layers,
         "steps": steps,
     }
+    if cfg.untie_emb:
+        params["lm_head"] = _norm_init(next_k(), (cfg.vocab_size, d), 0.02)
+    if cfg.use_logit_scale:
+        params["logit_scale"] = jnp.array(1.0, dtype=jnp.float32)
     if cfg.use_val_emb:
         params["val_emb"] = _norm_init(next_k(), (cfg.vocab_size, cfg.n_kv_heads * hd), 0.02)
     return params
@@ -136,8 +162,8 @@ def estimate_flops_per_token(cfg: TPULMConfig) -> float:
     """Exact forward+backward FLOPs per token (`6 * active_matmul_params + attention_flops`)."""
     d = cfg.d_model
     hd = cfg.head_dim
-    # Per effective layer matmul params: Q(d^2) + KV(2*n_kv*hd*d) + O(d^2) + SwiGLU(3*d*d_ff)
-    per_l = (2 * d * d) + (2 * cfg.n_kv_heads * hd * d) + (3 * d * cfg.d_ff)
+    ffn_mult = 2 if cfg.ffn_type == "relu2" else 3
+    per_l = (2 * d * d) + (2 * cfg.n_kv_heads * hd * d) + (ffn_mult * d * cfg.d_ff)
     if cfg.lora_rank > 0 and cfg.n_loops > 1:
         per_l += 2 * cfg.lora_rank * (d + cfg.d_ff)
     total_active_matmul_params = cfg.n_eff_layers * per_l + (cfg.vocab_size * d)
@@ -171,11 +197,14 @@ def _rd_surrogate_matrix(w: Any) -> Any:
 def compute_rd_entropy_loss(params: dict[str, Any]) -> Any:
     """Sum outlier-preserving RD-QAT penalty across all quantized 2D weight matrices."""
     tot = _rd_surrogate_matrix(params["emb"])
+    if "lm_head" in params:
+        tot = tot + _rd_surrogate_matrix(params["lm_head"])
     if "val_emb" in params:
         tot = tot + _rd_surrogate_matrix(params["val_emb"])
     for lp in params["layers"]:
-        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_down"):
-            tot = tot + _rd_surrogate_matrix(lp[k])
+        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_up", "w_down"):
+            if k in lp:
+                tot = tot + _rd_surrogate_matrix(lp[k])
     return tot
 
 
@@ -260,8 +289,16 @@ def _single_block(
     kv_c = cfg.n_kv_heads * hd
 
     xn = _rmsnorm(h_bf16, sp["norm1"])
-    # 1) Fused Q+K+V matmul (1 activation read instead of 2!)
+    # 1) Fused Q+K+V matmul (+ optional Causal Depthwise Conv1d Canon 4-gram mixing!)
     qkv = _linear_bf16(xn, lp["qkv_proj"], qat_active)
+    if cfg.conv_kernel > 0 and "conv_qkv" in sp:
+        K = cfg.conv_kernel
+        w_c = sp["conv_qkv"].astype(jnp.bfloat16)  # [C, K]
+        qkv_pad = jnp.pad(qkv, ((0, 0), (K - 1, 0), (0, 0)))
+        acc = qkv_pad[:, K - 1 : K - 1 + T, :] * w_c[None, None, :, K - 1]
+        for ki in range(K - 1):
+            acc = acc + qkv_pad[:, ki : ki + T, :] * w_c[None, None, :, ki]
+        qkv = acc
     q = qkv[..., :D].reshape(B, T, cfg.n_heads, hd)
     k = qkv[..., D : D + kv_c].reshape(B, T, cfg.n_kv_heads, hd)
     v = qkv[..., D + kv_c :].reshape(B, T, cfg.n_kv_heads, hd)
@@ -274,19 +311,27 @@ def _single_block(
     k = _apply_rope_bthd(k, cos, sin)
     attn = _causal_gqa_attention(q, k, v).reshape(B, T, D)
 
-    # 2) Weight-space LoRA merge (`W_eff = W_o + B @ A`) -> ZERO extra [B, T, D] activation reads!
+    # 2) Weight-space merged `d_out * W_o * d_in + B @ A` -> 1 dense BF16 GEMM on GPU, 100% INT4-safe on C++ CPU!
     w_o = _q_int4_ste(lp["out_proj"]) if qat_active else lp["out_proj"]
+    if cfg.use_step_scales and "scale_o_in" in sp:
+        w_o = sp["scale_o_out"][:, None] * w_o * sp["scale_o_in"][None, :]
     if "lora_o_a" in sp:
         w_o = w_o + jnp.matmul(sp["lora_o_b"], sp["lora_o_a"])
     o_out = jnp.matmul(attn, w_o.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     h_mid = h_bf16 + o_out
 
-    # 3) Fused Gate+Up SwiGLU matmul (1 activation read instead of 2!) + weight-merged LoRA on w_down!
+    # 3) FFN (`ReLU^2` 2-matrix OR `SwiGLU` 3-matrix) + weight-merged `d_out * W_down * d_in + B @ A`!
     xn2 = _rmsnorm(h_mid, sp["norm2"])
-    gu = _linear_bf16(xn2, lp["w_gate_up"], qat_active)
-    gate, up = jnp.split(gu, 2, axis=-1)
-    ff_hid = jax.nn.silu(gate) * up
+    if cfg.ffn_type == "relu2":
+        u = _linear_bf16(xn2, lp["w_up"], qat_active)
+        ff_hid = jnp.square(jax.nn.relu(u))
+    else:
+        gu = _linear_bf16(xn2, lp["w_gate_up"], qat_active)
+        gate, up = jnp.split(gu, 2, axis=-1)
+        ff_hid = jax.nn.silu(gate) * up
     w_dn = _q_int4_ste(lp["w_down"]) if qat_active else lp["w_down"]
+    if cfg.use_step_scales and "scale_f_in" in sp:
+        w_dn = sp["scale_f_out"][:, None] * w_dn * sp["scale_f_in"][None, :]
     if "lora_f_a" in sp:
         w_dn = w_dn + jnp.matmul(sp["lora_f_b"], sp["lora_f_a"])
     ff_out = jnp.matmul(ff_hid, w_dn.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
@@ -353,7 +398,13 @@ def forward_logits(
             sources_norm_bf16.append(_rmsnorm(h, jnp.ones((cfg.d_model,), dtype=jnp.float32)))
 
     hn = _rmsnorm(h, params["norm_f"])
-    logits = jnp.matmul(hn, emb_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+    if cfg.untie_emb and "lm_head" in params:
+        head_w = _q_int4_ste(params["lm_head"]) if qat_active else params["lm_head"]
+    else:
+        head_w = emb_w
+    logits = jnp.matmul(hn, head_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+    if cfg.use_logit_scale and "logit_scale" in params:
+        logits = logits * params["logit_scale"]
     logits = logits + params["head_bias"][None, None, :]
     return logits
 
@@ -417,10 +468,107 @@ def adamw_step(
     v_new = jax.tree_util.tree_map(lambda v, g: b2 * v + (1.0 - b2) * (g * g), opt_state["v"], grads)
 
     def _upd_p(p: Any, m: Any, v: Any) -> Any:
-        wd = weight_decay if p.ndim >= 2 else 0.0
+        wd = weight_decay if (p.ndim >= 2 and min(p.shape) >= 8) else 0.0
         return p - lr * ((m / bc1) / (jnp.sqrt(v / bc2) + eps) + wd * p)
 
     p_new = jax.tree_util.tree_map(_upd_p, params, m_new, v_new)
+    return p_new, {"m": m_new, "v": v_new, "step": step}, g_norm
+
+
+def _newton_schulz5(g: Any, steps: int = 5, eps: float = 1e-7) -> Any:
+    """5-step quintic Newton-Schulz spectral orthogonalization (Keller Jordan / Muon) in BF16 with FP32 acc."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = g.astype(jnp.bfloat16)
+    transposed = X.shape[0] > X.shape[1]
+    if transposed:
+        X = X.T
+    X = X / (jnp.linalg.norm(X) + eps)
+    for _ in range(steps):
+        A = jnp.matmul(X, X.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        B = b * A + c * jnp.matmul(A, A, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        X = a * X + jnp.matmul(B, X, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    if transposed:
+        X = X.T
+    # Exact muP aspect-ratio scaling sqrt(max(1, out_dim / in_dim)) so LR transfers across QKV / Out / FFN shapes!
+    scale = math.sqrt(max(1.0, float(g.shape[0]) / float(g.shape[1])))
+    return X.astype(jnp.float32) * scale
+
+
+def muon_adamw_step(
+    params: dict[str, Any],
+    opt_state: dict[str, Any],
+    grads: dict[str, Any],
+    lr: Any,
+    muon_lr_ratio: float = 20.0,
+    muon_momentum: float = 0.95,
+    weight_decay: float = 0.01,
+    b1: float = 0.9,
+    b2: float = 0.98,
+    eps: float = 1e-8,
+    grad_clip: float = 1.0,
+) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    """Hybrid Muon (hidden 2D layer matrices) + AdamW (embeddings, lm_head, LoRAs, Conv1d, 1D norms/scales)."""
+    g_leaves = jax.tree_util.tree_leaves(grads)
+    g_norm = jnp.sqrt(sum(jnp.sum(g * g) for g in g_leaves) + 1e-12)
+    clip_coef = jnp.minimum(1.0, grad_clip / g_norm)
+    grads = jax.tree_util.tree_map(lambda g: g * clip_coef, grads)
+
+    step = opt_state["step"] + 1
+    bc1 = 1.0 - (b1 ** step.astype(jnp.float32))
+    bc2 = 1.0 - (b2 ** step.astype(jnp.float32))
+    muon_lr = lr * muon_lr_ratio
+
+    def _adamw_leaf(p: Any, m: Any, v: Any, g: Any, apply_wd: bool) -> tuple[Any, Any, Any]:
+        m_n = b1 * m + (1.0 - b1) * g
+        v_n = b2 * v + (1.0 - b2) * (g * g)
+        wd = weight_decay if apply_wd else 0.0
+        p_n = p - lr * ((m_n / bc1) / (jnp.sqrt(v_n / bc2) + eps) + wd * p)
+        return p_n, m_n, v_n
+
+    def _muon_leaf(p: Any, m: Any, v: Any, g: Any) -> tuple[Any, Any, Any]:
+        m_n = muon_momentum * m + g
+        u = _newton_schulz5(g + muon_momentum * m_n)  # Nesterov orthogonalized direction
+        p_n = p - muon_lr * (u + weight_decay * p)
+        return p_n, m_n, v  # `v` unused for Muon matrices
+
+    p_new: dict[str, Any] = {}
+    m_new: dict[str, Any] = {}
+    v_new: dict[str, Any] = {}
+
+    for k, p_val in params.items():
+        if k == "layers":
+            lp_n, lm_n, lv_n = [], [], []
+            for li, lp in enumerate(p_val):
+                d_p, d_m, d_v = {}, {}, {}
+                for lk, lv in lp.items():
+                    pn, mn, vn = _muon_leaf(
+                        lv, opt_state["m"]["layers"][li][lk], opt_state["v"]["layers"][li][lk], grads["layers"][li][lk]
+                    )
+                    d_p[lk], d_m[lk], d_v[lk] = pn, mn, vn
+                lp_n.append(d_p)
+                lm_n.append(d_m)
+                lv_n.append(d_v)
+            p_new["layers"], m_new["layers"], v_new["layers"] = lp_n, lm_n, lv_n
+        elif k == "steps":
+            sp_n, sm_n, sv_n = [], [], []
+            for si, sp in enumerate(p_val):
+                d_p, d_m, d_v = {}, {}, {}
+                for sk, sv in sp.items():
+                    # Never apply L2 weight decay to 1D norms/scales OR identity-init depthwise conv_qkv!
+                    apply_wd = (sv.ndim >= 2) and (sk != "conv_qkv")
+                    pn, mn, vn = _adamw_leaf(
+                        sv, opt_state["m"]["steps"][si][sk], opt_state["v"]["steps"][si][sk], grads["steps"][si][sk], apply_wd
+                    )
+                    d_p[sk], d_m[sk], d_v[sk] = pn, mn, vn
+                sp_n.append(d_p)
+                sm_n.append(d_m)
+                sv_n.append(d_v)
+            p_new["steps"], m_new["steps"], v_new["steps"] = sp_n, sm_n, sv_n
+        else:
+            apply_wd = p_val.ndim >= 2
+            pn, mn, vn = _adamw_leaf(p_val, opt_state["m"][k], opt_state["v"][k], grads[k], apply_wd)
+            p_new[k], m_new[k], v_new[k] = pn, mn, vn
+
     return p_new, {"m": m_new, "v": v_new, "step": step}, g_norm
 
 
@@ -430,7 +578,7 @@ def adamw_step(
 def flatten_params_to_np(params_host: dict[str, Any]) -> dict[str, np.ndarray]:
     """Flatten nested JAX param dict -> clean string-keyed NumPy dict (loads in JAX, PyTorch, or C++!)."""
     flat: dict[str, np.ndarray] = {}
-    for k in ("emb", "head_bias", "norm_f", "val_emb"):
+    for k in ("emb", "lm_head", "head_bias", "norm_f", "logit_scale", "val_emb"):
         if k in params_host:
             flat[k] = np.asarray(params_host[k], dtype=np.float32)
     for li, lp in enumerate(params_host["layers"]):
@@ -443,7 +591,7 @@ def flatten_params_to_np(params_host: dict[str, Any]) -> dict[str, np.ndarray]:
 
 
 def unflatten_np_to_params(flat: dict[str, np.ndarray], cfg: TPULMConfig) -> dict[str, Any]:
-    """Reconstruct JAX param PyTree from saved `.npz` dict."""
+    """Reconstruct JAX param PyTree from saved `.npz` dict (supports both Run 1 and V2 checkpoints!)."""
     assert HAS_JAX
     params: dict[str, Any] = {
         "emb": jnp.asarray(flat["emb"], dtype=jnp.float32),
@@ -452,21 +600,28 @@ def unflatten_np_to_params(flat: dict[str, np.ndarray], cfg: TPULMConfig) -> dic
         "layers": [],
         "steps": [],
     }
-    if "val_emb" in flat:
-        params["val_emb"] = jnp.asarray(flat["val_emb"], dtype=jnp.float32)
+    for opt_top in ("lm_head", "logit_scale", "val_emb"):
+        if opt_top in flat:
+            params[opt_top] = jnp.asarray(flat[opt_top], dtype=jnp.float32)
 
+    layer_keys = ("qkv_proj", "out_proj", "w_up", "w_down") if cfg.ffn_type == "relu2" else ("qkv_proj", "out_proj", "w_gate_up", "w_down")
     for li in range(cfg.n_unique_layers):
         lp = {}
-        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_down"):
+        for k in layer_keys:
             lp[k] = jnp.asarray(flat[f"layer_{li}.{k}"], dtype=jnp.float32)
         params["layers"].append(lp)
 
+    opt_step_keys = (
+        "lora_o_a", "lora_o_b", "lora_f_a", "lora_f_b",
+        "scale_o_in", "scale_o_out", "scale_f_in", "scale_f_out",
+        "conv_qkv", "dq_w", "ve_gate",
+    )
     for si in range(cfg.n_eff_layers):
         sp: dict[str, Any] = {
             "norm1": jnp.asarray(flat[f"step_{si}.norm1"], dtype=jnp.float32),
             "norm2": jnp.asarray(flat[f"step_{si}.norm2"], dtype=jnp.float32),
         }
-        for opt_k in ("lora_o_a", "lora_o_b", "lora_f_a", "lora_f_b", "dq_w", "ve_gate"):
+        for opt_k in opt_step_keys:
             fk = f"step_{si}.{opt_k}"
             if fk in flat:
                 sp[opt_k] = jnp.asarray(flat[fk], dtype=jnp.float32)
@@ -478,7 +633,7 @@ def export_int4_stats_and_pack(
     params_host: dict[str, Any],
     out_packed_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Quantize all 2D layer + tied emb matrices to exact per-out-channel INT4 (-7..7) & compute real sizes!"""
+    """Quantize all 2D layer + emb/lm_head/val_emb matrices to exact per-out-channel INT4 (-7..7) & compute real sizes!"""
     flat = flatten_params_to_np(params_host)
     q_list: list[np.ndarray] = []
     scale_list: list[np.ndarray] = []
@@ -487,7 +642,7 @@ def export_int4_stats_and_pack(
 
     for k in sorted(flat.keys()):
         arr = flat[k]
-        is_q = (k in ("emb", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2)
+        is_q = (k in ("emb", "lm_head", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2)
         if is_q:
             amax = np.max(np.abs(arr), axis=1, keepdims=True)
             scale = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
@@ -552,7 +707,7 @@ def save_checkpoint_npz(
         payload["__wt_stats_json__"] = np.array(json.dumps(wt_stats), dtype=object)
         # Also store exact quantized int8 [-7..7] & float32 scales directly inside the .npz!
         for k, arr in flat.items():
-            if (k in ("emb", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2):
+            if (k in ("emb", "lm_head", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2):
                 amax = np.max(np.abs(arr), axis=1, keepdims=True)
                 sc = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
                 inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)

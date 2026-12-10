@@ -91,18 +91,23 @@ class UniqueLoopLayerPT(nn.Module):
         super().__init__()
         d = cfg.d_model
         kv_dim = 2 * cfg.n_kv_heads * cfg.head_dim
+        self.ffn_type = cfg.ffn_type
         self.qkv_proj = OutChQATLinear(d, d + kv_dim)
         self.out_proj = OutChQATLinear(d, d)
-        self.w_gate_up = OutChQATLinear(d, 2 * cfg.d_ff)
+        if cfg.ffn_type == "relu2":
+            self.w_up = OutChQATLinear(d, cfg.d_ff)
+        else:
+            self.w_gate_up = OutChQATLinear(d, 2 * cfg.d_ff)
         self.w_down = OutChQATLinear(cfg.d_ff, d)
 
 
 class LoopStepParamsPT(nn.Module):
-    """Per-effective-layer norms, Rank-8 LoRA adapters, AttnRes `dq_w`, and `ve_gate`."""
+    """Per-effective-layer norms, LoRAs, step scales, causal Conv1d, AttnRes `dq_w`, and `ve_gate`."""
 
     def __init__(self, cfg: TPULMConfig) -> None:
         super().__init__()
         d = cfg.d_model
+        qkv_dim = d + 2 * cfg.n_kv_heads * cfg.head_dim
         self.norm1 = RMSNorm(d)
         self.norm2 = RMSNorm(d)
         self.has_lora = cfg.lora_rank > 0 and cfg.n_loops > 1
@@ -112,6 +117,17 @@ class LoopStepParamsPT(nn.Module):
             self.lora_o_b = nn.Parameter(torch.zeros(d, r))
             self.lora_f_a = nn.Parameter(torch.zeros(r, cfg.d_ff))
             self.lora_f_b = nn.Parameter(torch.zeros(d, r))
+        self.has_step_scales = bool(cfg.use_step_scales)
+        if self.has_step_scales:
+            self.scale_o_in = nn.Parameter(torch.ones(d))
+            self.scale_o_out = nn.Parameter(torch.ones(d))
+            self.scale_f_in = nn.Parameter(torch.ones(cfg.d_ff))
+            self.scale_f_out = nn.Parameter(torch.ones(d))
+        self.conv_kernel = int(cfg.conv_kernel)
+        if self.conv_kernel > 0:
+            c_init = torch.zeros(qkv_dim, self.conv_kernel)
+            c_init[:, -1] = 1.0
+            self.conv_qkv = nn.Parameter(c_init)
         if cfg.use_attnres:
             self.dq_w = nn.Parameter(torch.zeros(d))
         if cfg.use_val_emb:
@@ -119,7 +135,7 @@ class LoopStepParamsPT(nn.Module):
 
 
 class TPULoopedBPEPyTorch(nn.Module):
-    """Exact 1-to-1 PyTorch mirror of `src/lm/tpu_bpe_lm.py` (`forward_logits`), compatible with `run_dynamic_eval_ttt`!"""
+    """Exact 1-to-1 PyTorch mirror of `src/lm/tpu_bpe_lm.py` (`forward_logits`), supports BOTH Run 1 and V2!"""
 
     def __init__(self, cfg: TPULMConfig) -> None:
         super().__init__()
@@ -129,6 +145,8 @@ class TPULoopedBPEPyTorch(nn.Module):
         self.qat_active = False
 
         self.emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.lm_head = OutChQATLinear(cfg.d_model, cfg.vocab_size) if cfg.untie_emb else None
+        self.logit_scale = nn.Parameter(torch.tensor(1.0)) if cfg.use_logit_scale else None
         self.head_bias = nn.Parameter(torch.zeros(cfg.vocab_size))
         self.norm_f = RMSNorm(cfg.d_model)
         if cfg.use_val_emb:
@@ -157,6 +175,10 @@ class TPULoopedBPEPyTorch(nn.Module):
         model = cls(cfg)
         with torch.no_grad():
             model.emb.weight.copy_(torch.from_numpy(np.asarray(data["emb"], dtype=np.float32)))
+            if model.lm_head is not None and "lm_head" in data.files:
+                model.lm_head.weight.copy_(torch.from_numpy(np.asarray(data["lm_head"], dtype=np.float32)))
+            if model.logit_scale is not None and "logit_scale" in data.files:
+                model.logit_scale.copy_(torch.from_numpy(np.asarray(data["logit_scale"], dtype=np.float32)))
             model.head_bias.copy_(torch.from_numpy(np.asarray(data["head_bias"], dtype=np.float32)))
             model.norm_f.weight.copy_(torch.from_numpy(np.asarray(data["norm_f"], dtype=np.float32)))
             if model.val_emb is not None and "val_emb" in data.files:
@@ -166,7 +188,10 @@ class TPULoopedBPEPyTorch(nn.Module):
                 blk = model.blocks[li]
                 blk.qkv_proj.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.qkv_proj"], dtype=np.float32)))
                 blk.out_proj.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.out_proj"], dtype=np.float32)))
-                blk.w_gate_up.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_gate_up"], dtype=np.float32)))
+                if cfg.ffn_type == "relu2":
+                    blk.w_up.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_up"], dtype=np.float32)))
+                else:
+                    blk.w_gate_up.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_gate_up"], dtype=np.float32)))
                 blk.w_down.weight.copy_(torch.from_numpy(np.asarray(data[f"layer_{li}.w_down"], dtype=np.float32)))
 
             for si in range(cfg.n_eff_layers):
@@ -178,12 +203,19 @@ class TPULoopedBPEPyTorch(nn.Module):
                     sp.lora_o_b.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_o_b"], dtype=np.float32)))
                     sp.lora_f_a.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_f_a"], dtype=np.float32)))
                     sp.lora_f_b.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.lora_f_b"], dtype=np.float32)))
+                if sp.has_step_scales:
+                    sp.scale_o_in.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.scale_o_in"], dtype=np.float32)))
+                    sp.scale_o_out.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.scale_o_out"], dtype=np.float32)))
+                    sp.scale_f_in.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.scale_f_in"], dtype=np.float32)))
+                    sp.scale_f_out.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.scale_f_out"], dtype=np.float32)))
+                if sp.conv_kernel > 0 and f"step_{si}.conv_qkv" in data.files:
+                    sp.conv_qkv.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.conv_qkv"], dtype=np.float32)))
                 if cfg.use_attnres and f"step_{si}.dq_w" in data.files:
                     sp.dq_w.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.dq_w"], dtype=np.float32)))
                 if cfg.use_val_emb and f"step_{si}.ve_gate" in data.files:
                     sp.ve_gate.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.ve_gate"], dtype=np.float32)))
 
-            # If evaluating INT4, materialize exact per-out-channel INT4 (-7..7) on emb, val_emb, and all unique layers!
+            # If evaluating INT4, materialize exact per-out-channel INT4 (-7..7) on emb, val_emb, lm_head, and all unique layers!
             if quantize_int4:
                 wq_e, _, _ = quantize_per_out_channel_i4(model.emb.weight)
                 model.emb.weight.copy_(wq_e)
@@ -239,6 +271,14 @@ class TPULoopedBPEPyTorch(nn.Module):
 
             xn = sp.norm1(h_in)
             qkv = blk.qkv_proj(xn)
+            if sp.conv_kernel > 0:
+                K = sp.conv_kernel
+                w_c = sp.conv_qkv.to(qkv.dtype)  # [C, K]
+                qkv_pad = F.pad(qkv, (0, 0, K - 1, 0))
+                acc = qkv_pad[:, K - 1 : K - 1 + T, :] * w_c[None, None, :, K - 1]
+                for ki in range(K - 1):
+                    acc = acc + qkv_pad[:, ki : ki + T, :] * w_c[None, None, :, ki]
+                qkv = acc
             q = qkv[..., :D].view(B, T, cfg.n_heads, hd).transpose(1, 2)
             k = qkv[..., D : D + kv_c].view(B, T, cfg.n_kv_heads, hd).transpose(1, 2)
             v = qkv[..., D + kv_c :].view(B, T, cfg.n_kv_heads, hd).transpose(1, 2)
@@ -257,16 +297,23 @@ class TPULoopedBPEPyTorch(nn.Module):
             attn = attn.transpose(1, 2).contiguous().view(B, T, D)
 
             w_o = blk.out_proj.weight
+            if sp.has_step_scales:
+                w_o = sp.scale_o_out[:, None] * w_o * sp.scale_o_in[None, :]
             if sp.has_lora:
                 w_o = w_o + (sp.lora_o_b @ sp.lora_o_a)
             o_out = F.linear(attn, w_o.to(attn.dtype))
             h_mid = h_in + o_out
 
             xn2 = sp.norm2(h_mid)
-            gu = blk.w_gate_up(xn2)
-            gate, up = gu.chunk(2, dim=-1)
-            ff_hid = F.silu(gate) * up
+            if cfg.ffn_type == "relu2":
+                ff_hid = F.relu(blk.w_up(xn2)).square()
+            else:
+                gu = blk.w_gate_up(xn2)
+                gate, up = gu.chunk(2, dim=-1)
+                ff_hid = F.silu(gate) * up
             w_dn = blk.w_down.weight
+            if sp.has_step_scales:
+                w_dn = sp.scale_f_out[:, None] * w_dn * sp.scale_f_in[None, :]
             if sp.has_lora:
                 w_dn = w_dn + (sp.lora_f_b @ sp.lora_f_a)
             ff_out = F.linear(ff_hid, w_dn.to(ff_hid.dtype))
@@ -277,7 +324,11 @@ class TPULoopedBPEPyTorch(nn.Module):
                 sources_norm.append(self._rms_unit(h))
 
         hn = self.norm_f(h)
-        logits = F.linear(hn, self.emb.weight.to(hn.dtype), self.head_bias.to(hn.dtype))
+        head_w = self.lm_head.weight if (cfg.untie_emb and self.lm_head is not None) else self.emb.weight
+        logits = F.linear(hn, head_w.to(hn.dtype))
+        if cfg.use_logit_scale and self.logit_scale is not None:
+            logits = logits * self.logit_scale.to(logits.dtype)
+        logits = logits + self.head_bias.to(logits.dtype)
         if return_hidden:
             return None, logits, hn
         return None, logits
