@@ -371,9 +371,24 @@ def verify_jax_pytorch_parity(ckpt_path: Path, quantize_int4: bool = True) -> fl
 
     max_diff = float(np.max(np.abs(lg_jax - lg_pt_np)))
     mean_diff = float(np.mean(np.abs(lg_jax - lg_pt_np)))
-    print(f"[Parity JAX vs PyTorch (int4={quantize_int4})] max|diff|={max_diff:.5f} | mean|diff|={mean_diff:.5f}", flush=True)
-    # BF16 matmuls inside JAX vs FP32 matmuls on CPU PyTorch have ~1e-2 BF16 rounding; mean diff < 5e-3!
-    assert mean_diff < 2e-2, f"JAX vs PyTorch parity FAILED! mean_diff={mean_diff}"
+    rel_diff = mean_diff / (float(np.mean(np.abs(lg_jax))) + 1e-6)
+    # Check exact probability/bpb equivalence too (trained logits have ~10-20 magnitude so BF16 vs FP32 ~0.5% rel!)
+    def _ce_bits(lg: np.ndarray, y: np.ndarray) -> float:
+        m = np.max(lg, axis=-1, keepdims=True)
+        lse = m[..., 0] + np.log(np.sum(np.exp(lg - m), axis=-1))
+        y_l = np.take_along_axis(lg, y[..., None], axis=-1)[..., 0]
+        return float(np.mean(lse - y_l) / math.log(2.0))
+    y_np = x_np[:, 1:]
+    bpt_jax = _ce_bits(lg_jax[:, :-1], y_np)
+    bpt_pt = _ce_bits(lg_pt_np[:, :-1], y_np)
+    bpt_diff = abs(bpt_jax - bpt_pt)
+    print(
+        f"[Parity JAX(bf16) vs PyTorch(fp32) (quant={quantize_int4})] "
+        f"max|diff|={max_diff:.5f} | mean|diff|={mean_diff:.5f} (rel={100*rel_diff:.2f}%) | "
+        f"bpt_jax={bpt_jax:.4f} vs bpt_pt={bpt_pt:.4f} (diff={bpt_diff:.5f})",
+        flush=True,
+    )
+    assert rel_diff < 0.02 and bpt_diff < 0.02, f"JAX vs PyTorch parity FAILED! rel={rel_diff:.4f}, bpt_diff={bpt_diff:.5f}"
     return max_diff
 
 
