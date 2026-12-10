@@ -843,6 +843,9 @@ def maybe_eval_cpp_b12_fusion(
 # ============================================================================
 def _materialize_int4_weights_inplace(model: Phase2LM) -> None:
     """Replace FP32 weights permanently with exact dequantized per-out-channel INT4 (-7..7) values."""
+    if getattr(model, "already_quantized", False):
+        model.set_qat(False)
+        return
     with torch.no_grad():
         for m in model.modules():
             if isinstance(m, OutChQATLinear):

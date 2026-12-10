@@ -215,17 +215,35 @@ class TPULoopedBPEPyTorch(nn.Module):
                 if cfg.use_val_emb and f"step_{si}.ve_gate" in data.files:
                     sp.ve_gate.copy_(torch.from_numpy(np.asarray(data[f"step_{si}.ve_gate"], dtype=np.float32)))
 
-            # If evaluating INT4, materialize exact per-out-channel INT4 (-7..7) on emb, val_emb, lm_head, and all unique layers!
+            # Materialize exact quantized weights: auto-detect LSQ-INT8 (`q_log_scales.*` / `int8_q.*`) vs INT4 (`-7..7`)!
             if quantize_int4:
-                wq_e, _, _ = quantize_per_out_channel_i4(model.emb.weight)
-                model.emb.weight.copy_(wq_e)
+                has_lsq_int8 = any(k.startswith("q_log_scales.") for k in data.files)
+
+                def _mat_tensor(key_name: str, w_t: torch.Tensor) -> None:
+                    if has_lsq_int8 and f"q_log_scales.{key_name}" in data.files:
+                        ls = torch.from_numpy(np.asarray(data[f"q_log_scales.{key_name}"], dtype=np.float32))
+                        sc = torch.exp(ls.clamp(-12.0, 2.0)).unsqueeze(1)
+                        wq = torch.clamp(torch.round(w_t / sc), -127.0, 127.0) * sc
+                        w_t.copy_(wq)
+                    else:
+                        wq, _, _ = quantize_per_out_channel_i4(w_t)
+                        w_t.copy_(wq)
+
+                _mat_tensor("emb", model.emb.weight)
+                if model.lm_head is not None:
+                    _mat_tensor("lm_head", model.lm_head.weight)
                 if model.val_emb is not None:
-                    wq_v, _, _ = quantize_per_out_channel_i4(model.val_emb.weight)
-                    model.val_emb.weight.copy_(wq_v)
-                for m in model.modules():
-                    if isinstance(m, OutChQATLinear):
-                        wq, _, _ = quantize_per_out_channel_i4(m.weight)
-                        m.weight.copy_(wq)
+                    _mat_tensor("val_emb", model.val_emb.weight)
+                for li in range(cfg.n_unique_layers):
+                    blk = model.blocks[li]
+                    _mat_tensor(f"layer_{li}.qkv_proj", blk.qkv_proj.weight)
+                    _mat_tensor(f"layer_{li}.out_proj", blk.out_proj.weight)
+                    if cfg.ffn_type == "relu2":
+                        _mat_tensor(f"layer_{li}.w_up", blk.w_up.weight)
+                    else:
+                        _mat_tensor(f"layer_{li}.w_gate_up", blk.w_gate_up.weight)
+                    _mat_tensor(f"layer_{li}.w_down", blk.w_down.weight)
+                model.already_quantized = True
         model.set_qat(False)
         return model, cfg, meta, wt_stats
 

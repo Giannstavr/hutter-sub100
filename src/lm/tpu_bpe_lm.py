@@ -173,7 +173,8 @@ def estimate_flops_per_token(cfg: TPULMConfig) -> float:
 
 
 # ============================================================================
-# 2. Per-Output-Channel INT4 (-7..7) STE + Proximal RD-QAT (Matches C++ 1:1!)
+# 2. Per-Output-Channel INT4 (-7..7) & LSQ-INT8 (-127..127) STE + Proximal RD-QAT
+#    (Matches C++ AVX2 `det_qgemm_i4_nt` AND `det_qgemm_i8_nt` 1:1!)
 # ============================================================================
 def _q_int4_ste(w: Any) -> Any:
     """Symmetric per-output-channel INT4 (-7..7) STE matching `det_qgemm_i4_nt`."""
@@ -186,8 +187,64 @@ def _q_int4_ste(w: Any) -> Any:
     return q_ste * scale
 
 
-def _rd_surrogate_matrix(w: Any) -> Any:
-    """Outlier-preserving Rate-Distortion code-length surrogate `log2(1 + |w/scale|)`."""
+def _q_lsq_int8_ste(w: Any, log_s: Any) -> Any:
+    """Per-output-channel Learnable-Scale INT8 (-127..127) STE matching `det_qgemm_i8_nt` 1:1!
+
+    Unlike rigid absmax INT4 (where 1 outlier crushes 1,535 normal weights to {-1,0,1}),
+    LSQ-INT8 lets outliers sit cleanly at +/-20..127 while normal weights stay sparse in {-3..+3},
+    and every output row automatically learns its exact MDL-optimal bit-width via `log_s`!
+    """
+    s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[:, None]
+    q_scaled = w / s
+    q_clip = jnp.clip(q_scaled, -127.0, 127.0)
+    q_round = jnp.round(q_clip)
+    q_ste = q_clip + lax.stop_gradient(q_round - q_clip)
+    return q_ste * s
+
+
+def _quant_matrix(w: Any, qat_active: bool, log_s: Any | None = None) -> Any:
+    if not qat_active:
+        return w
+    if log_s is not None:
+        return _q_lsq_int8_ste(w, log_s)
+    return _q_int4_ste(w)
+
+
+def init_lsq_log_scales(params: dict[str, Any], init_std_div: float = 4.0) -> dict[str, Any]:
+    """Attach per-row learnable `q_log_scales` initialized from BF16 weights (`s_i = max(std/4, amax/127)`).
+
+    Guarantees near-zero Step-0 PTQ shock (outliers fit cleanly inside [-127..127] without clipping!)
+    while starting normal weights near ~3.5-4.5 bits/param for fast MDL convergence.
+    """
+    def _row_log_s(w: Any) -> Any:
+        wf = w.astype(jnp.float32)
+        std = jnp.std(wf, axis=1)
+        amax = jnp.max(jnp.abs(wf), axis=1)
+        s0 = jnp.maximum(jnp.maximum(std / init_std_div, amax / 127.0), 1e-5)
+        return jnp.log(s0).astype(jnp.float32)
+
+    q_ls: dict[str, Any] = {"emb": _row_log_s(params["emb"])}
+    if "lm_head" in params:
+        q_ls["lm_head"] = _row_log_s(params["lm_head"])
+    if "val_emb" in params:
+        q_ls["val_emb"] = _row_log_s(params["val_emb"])
+    for li, lp in enumerate(params["layers"]):
+        for k in ("qkv_proj", "out_proj", "w_gate_up", "w_up", "w_down"):
+            if k in lp:
+                q_ls[f"layer_{li}.{k}"] = _row_log_s(lp[k])
+
+    out = dict(params)
+    out["q_log_scales"] = q_ls
+    return out
+
+
+def _rd_surrogate_matrix(w: Any, log_s: Any | None = None) -> Any:
+    """Outlier-preserving Rate-Distortion code-length surrogate `log2(1 + |w/scale|)` (differentiable in BOTH w and log_s!)."""
+    if log_s is not None:
+        s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[:, None]
+        q_scaled = jnp.clip(w / s, -127.0, 127.0)
+        # Smooth L1/log2 code-length penalty -> increasing `s` shrinks |q| and directly lowers Shannon entropy!
+        return jnp.sum(jnp.log2(1.0 + jnp.sqrt(q_scaled * q_scaled + 1e-6))) / 10_000.0
     amax = jnp.max(jnp.abs(lax.stop_gradient(w)), axis=1, keepdims=True)
     inv_s = jnp.where(amax > 1e-8, 7.0 / jnp.maximum(amax, 1e-8), 0.0)
     q_scaled = jnp.clip(w * inv_s, -7.0, 7.0)
@@ -196,20 +253,22 @@ def _rd_surrogate_matrix(w: Any) -> Any:
 
 def compute_rd_entropy_loss(params: dict[str, Any]) -> Any:
     """Sum outlier-preserving RD-QAT penalty across all quantized 2D weight matrices."""
-    tot = _rd_surrogate_matrix(params["emb"])
+    q_ls = params.get("q_log_scales")
+    tot = _rd_surrogate_matrix(params["emb"], q_ls["emb"] if q_ls is not None else None)
     if "lm_head" in params:
-        tot = tot + _rd_surrogate_matrix(params["lm_head"])
+        tot = tot + _rd_surrogate_matrix(params["lm_head"], q_ls["lm_head"] if q_ls is not None else None)
     if "val_emb" in params:
-        tot = tot + _rd_surrogate_matrix(params["val_emb"])
-    for lp in params["layers"]:
+        tot = tot + _rd_surrogate_matrix(params["val_emb"], q_ls["val_emb"] if q_ls is not None else None)
+    for li, lp in enumerate(params["layers"]):
         for k in ("qkv_proj", "out_proj", "w_gate_up", "w_up", "w_down"):
             if k in lp:
-                tot = tot + _rd_surrogate_matrix(lp[k])
+                ls = q_ls[f"layer_{li}.{k}"] if q_ls is not None else None
+                tot = tot + _rd_surrogate_matrix(lp[k], ls)
     return tot
 
 
-def _linear_bf16(x_bf16: Any, w_fp32: Any, qat_active: bool) -> Any:
-    w_eff = _q_int4_ste(w_fp32) if qat_active else w_fp32
+def _linear_bf16(x_bf16: Any, w_fp32: Any, qat_active: bool, log_s: Any | None = None) -> Any:
+    w_eff = _quant_matrix(w_fp32, qat_active, log_s)
     return jnp.matmul(x_bf16, w_eff.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
 
@@ -279,6 +338,7 @@ def _single_block(
     ve_tok_bf16: Any | None,
     lp: dict[str, Any],
     sp: dict[str, Any],
+    lp_ls: dict[str, Any] | None,
     cos: Any,
     sin: Any,
     cfg: TPULMConfig,
@@ -290,7 +350,7 @@ def _single_block(
 
     xn = _rmsnorm(h_bf16, sp["norm1"])
     # 1) Fused Q+K+V matmul (+ optional Causal Depthwise Conv1d Canon 4-gram mixing!)
-    qkv = _linear_bf16(xn, lp["qkv_proj"], qat_active)
+    qkv = _linear_bf16(xn, lp["qkv_proj"], qat_active, lp_ls["qkv_proj"] if lp_ls is not None else None)
     if cfg.conv_kernel > 0 and "conv_qkv" in sp:
         K = cfg.conv_kernel
         w_c = sp["conv_qkv"].astype(jnp.bfloat16)  # [C, K]
@@ -311,8 +371,8 @@ def _single_block(
     k = _apply_rope_bthd(k, cos, sin)
     attn = _causal_gqa_attention(q, k, v).reshape(B, T, D)
 
-    # 2) Weight-space merged `d_out * W_o * d_in + B @ A` -> 1 dense BF16 GEMM on GPU, 100% INT4-safe on C++ CPU!
-    w_o = _q_int4_ste(lp["out_proj"]) if qat_active else lp["out_proj"]
+    # 2) Weight-space merged `d_out * W_o * d_in + B @ A` -> 1 dense BF16 GEMM on GPU, 100% INT4/INT8-safe on C++ CPU!
+    w_o = _quant_matrix(lp["out_proj"], qat_active, lp_ls["out_proj"] if lp_ls is not None else None)
     if cfg.use_step_scales and "scale_o_in" in sp:
         w_o = sp["scale_o_out"][:, None] * w_o * sp["scale_o_in"][None, :]
     if "lora_o_a" in sp:
@@ -323,13 +383,13 @@ def _single_block(
     # 3) FFN (`ReLU^2` 2-matrix OR `SwiGLU` 3-matrix) + weight-merged `d_out * W_down * d_in + B @ A`!
     xn2 = _rmsnorm(h_mid, sp["norm2"])
     if cfg.ffn_type == "relu2":
-        u = _linear_bf16(xn2, lp["w_up"], qat_active)
+        u = _linear_bf16(xn2, lp["w_up"], qat_active, lp_ls["w_up"] if lp_ls is not None else None)
         ff_hid = jnp.square(jax.nn.relu(u))
     else:
-        gu = _linear_bf16(xn2, lp["w_gate_up"], qat_active)
+        gu = _linear_bf16(xn2, lp["w_gate_up"], qat_active, lp_ls["w_gate_up"] if lp_ls is not None else None)
         gate, up = jnp.split(gu, 2, axis=-1)
         ff_hid = jax.nn.silu(gate) * up
-    w_dn = _q_int4_ste(lp["w_down"]) if qat_active else lp["w_down"]
+    w_dn = _quant_matrix(lp["w_down"], qat_active, lp_ls["w_down"] if lp_ls is not None else None)
     if cfg.use_step_scales and "scale_f_in" in sp:
         w_dn = sp["scale_f_out"][:, None] * w_dn * sp["scale_f_in"][None, :]
     if "lora_f_a" in sp:
@@ -348,26 +408,24 @@ def forward_logits(
     """Compute FP32 logits `[B, T, V]` for input token IDs `[B, T]`."""
     B, T = x_ids.shape
     cos, sin = _rope_cos_sin(T, cfg.head_dim, cfg.rope_base)
+    q_ls = params.get("q_log_scales")
 
-    emb_w = _q_int4_ste(params["emb"]) if qat_active else params["emb"]
+    emb_w = _quant_matrix(params["emb"], qat_active, q_ls["emb"] if q_ls is not None else None)
     e0 = emb_w[x_ids].astype(jnp.bfloat16)
     if cfg.use_val_emb and "val_emb" in params:
-        ve_w = _q_int4_ste(params["val_emb"]) if qat_active else params["val_emb"]
+        ve_w = _quant_matrix(params["val_emb"], qat_active, q_ls["val_emb"] if q_ls is not None else None)
         ve_tok = ve_w[x_ids].astype(jnp.bfloat16)
     else:
         ve_tok = None
 
     block_fn = (
-        jax.checkpoint(_single_block, static_argnums=(6, 7))
+        jax.checkpoint(_single_block, static_argnums=(7, 8))
         if cfg.use_remat
         else _single_block
     )
 
     h = e0
     if cfg.use_attnres:
-        # Block-AttnRes in BF16 (NO giant [K, B, T, D] FP32 stack copies!):
-        # Store at most `n_loops + 1` loop-boundary summaries (exact Kimi Block AttnRes!)
-        # -> 4x-8x less HBM bandwidth than per-layer FP32 stacking!
         sources = [e0]
         sources_norm_bf16 = [_rmsnorm(e0, jnp.ones((cfg.d_model,), dtype=jnp.float32))]
 
@@ -375,31 +433,34 @@ def forward_logits(
         li = s % cfg.n_unique_layers
         lp = params["layers"][li]
         sp = params["steps"][s]
+        lp_ls = (
+            {k: q_ls[f"layer_{li}.{k}"] for k in lp.keys()}
+            if q_ls is not None
+            else None
+        )
 
         if cfg.use_attnres and len(sources) > 1:
             dq_bf16 = sp["dq_w"].astype(jnp.bfloat16)
-            # Compute scalar [B, T] scores per source WITHOUT allocating [K, B, T, D] FP32 tensor!
             score_list = [
                 jnp.einsum("btd,d->bt", sn, dq_bf16, preferred_element_type=jnp.float32)
                 for sn in sources_norm_bf16
             ]
-            w_d = jax.nn.softmax(jnp.stack(score_list, axis=0), axis=0).astype(jnp.bfloat16)  # [K, B, T]
+            w_d = jax.nn.softmax(jnp.stack(score_list, axis=0), axis=0).astype(jnp.bfloat16)
             h_in = w_d[0][..., None] * sources[0]
             for ki in range(1, len(sources)):
                 h_in = h_in + w_d[ki][..., None] * sources[ki]
         else:
             h_in = h
 
-        h = block_fn(h_in, ve_tok, lp, sp, cos, sin, cfg, qat_active)
+        h = block_fn(h_in, ve_tok, lp, sp, lp_ls, cos, sin, cfg, qat_active)
 
-        # Append summary at the end of each loop (or every 2nd layer if non-looped) -> Block AttnRes!
         if cfg.use_attnres and ((s + 1) % max(1, cfg.n_unique_layers) == 0 or s == 0):
             sources.append(h)
             sources_norm_bf16.append(_rmsnorm(h, jnp.ones((cfg.d_model,), dtype=jnp.float32)))
 
     hn = _rmsnorm(h, params["norm_f"])
     if cfg.untie_emb and "lm_head" in params:
-        head_w = _q_int4_ste(params["lm_head"]) if qat_active else params["lm_head"]
+        head_w = _quant_matrix(params["lm_head"], qat_active, q_ls["lm_head"] if q_ls is not None else None)
     else:
         head_w = emb_w
     logits = jnp.matmul(hn, head_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
@@ -587,6 +648,9 @@ def flatten_params_to_np(params_host: dict[str, Any]) -> dict[str, np.ndarray]:
     for si, sp in enumerate(params_host["steps"]):
         for k, v in sp.items():
             flat[f"step_{si}.{k}"] = np.asarray(v, dtype=np.float32)
+    if "q_log_scales" in params_host:
+        for k, v in params_host["q_log_scales"].items():
+            flat[f"q_log_scales.{k}"] = np.asarray(v, dtype=np.float32)
     return flat
 
 
@@ -626,6 +690,10 @@ def unflatten_np_to_params(flat: dict[str, np.ndarray], cfg: TPULMConfig) -> dic
             if fk in flat:
                 sp[opt_k] = jnp.asarray(flat[fk], dtype=jnp.float32)
         params["steps"].append(sp)
+
+    q_ls = {k[len("q_log_scales."):]: jnp.asarray(v, dtype=jnp.float32) for k, v in flat.items() if k.startswith("q_log_scales.")}
+    if q_ls:
+        params["q_log_scales"] = q_ls
     return params
 
 
@@ -633,21 +701,29 @@ def export_int4_stats_and_pack(
     params_host: dict[str, Any],
     out_packed_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Quantize all 2D layer + emb/lm_head/val_emb matrices to exact per-out-channel INT4 (-7..7) & compute real sizes!"""
+    """Quantize all 2D layer + emb/lm_head/val_emb matrices to exact INT4 (-7..7) OR LSQ-INT8 (-127..127) & compute real sizes!"""
     flat = flatten_params_to_np(params_host)
+    is_lsq_int8 = "q_log_scales" in params_host
     q_list: list[np.ndarray] = []
     scale_list: list[np.ndarray] = []
     rest_list: list[np.ndarray] = []
     q_names: list[str] = []
 
     for k in sorted(flat.keys()):
+        if k.startswith("q_log_scales."):
+            continue
         arr = flat[k]
         is_q = (k in ("emb", "lm_head", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2)
         if is_q:
-            amax = np.max(np.abs(arr), axis=1, keepdims=True)
-            scale = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
-            inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)
-            q_i8 = np.clip(np.rint(arr * inv_s), -7, 7).astype(np.int8)
+            if is_lsq_int8:
+                log_s = flat[f"q_log_scales.{k}"]
+                scale = np.exp(np.clip(log_s, -12.0, 2.0)).astype(np.float32)[:, None]
+                q_i8 = np.clip(np.rint(arr / scale), -127, 127).astype(np.int8)
+            else:
+                amax = np.max(np.abs(arr), axis=1, keepdims=True)
+                scale = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
+                inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)
+                q_i8 = np.clip(np.rint(arr * inv_s), -7, 7).astype(np.int8)
             q_list.append(q_i8)
             scale_list.append(scale.squeeze(1).astype(np.float16))
             q_names.append(k)
@@ -659,14 +735,21 @@ def export_int4_stats_and_pack(
     probs = cnts.astype(np.float64) / max(all_q.size, 1)
     shannon_bpp = float(-np.sum(probs * np.log2(np.maximum(probs, 1e-12))))
     zero_frac = float(np.mean(all_q == 0))
+    max_abs_q = int(np.max(np.abs(all_q))) if all_q.size else 0
 
-    u4 = (all_q.astype(np.int32) + 8).astype(np.uint8)
-    if len(u4) % 2 == 1:
-        u4 = np.concatenate([u4, np.array([8], dtype=np.uint8)])
-    packed_nib = (u4[0::2] | (u4[1::2] << 4)).tobytes()
+    if is_lsq_int8:
+        # ZigZag encode signed int8 [-127..127] -> uint8 [0..254] so small magnitudes pack near 0 for LZMA/ANS!
+        q32 = all_q.astype(np.int32)
+        zz = ((q32 << 1) ^ (q32 >> 31)).astype(np.uint8)
+        packed_q = zz.tobytes()
+    else:
+        u4 = (all_q.astype(np.int32) + 8).astype(np.uint8)
+        if len(u4) % 2 == 1:
+            u4 = np.concatenate([u4, np.array([8], dtype=np.uint8)])
+        packed_q = (u4[0::2] | (u4[1::2] << 4)).tobytes()
     meta_raw = b"".join(a.tobytes() for a in scale_list) + b"".join(a.tobytes() for a in rest_list)
 
-    comp_q = lzma.compress(packed_nib, preset=6)
+    comp_q = lzma.compress(packed_q, preset=6)
     comp_meta = lzma.compress(meta_raw, preset=6)
     comp_lzma = len(comp_q) + len(comp_meta)
     est_fx2v3 = int(round(all_q.size * shannon_bpp * 1.02 / 8.0)) + len(comp_meta)
@@ -676,9 +759,11 @@ def export_int4_stats_and_pack(
         out_packed_path.write_bytes(comp_q + comp_meta)
 
     return {
-        "n_params": int(sum(a.size for a in flat.values())),
+        "quant_mode": "lsq_int8" if is_lsq_int8 else "int4",
+        "n_params": int(sum(a.size for k2, a in flat.items() if not k2.startswith("q_log_scales."))),
         "n_q_params": int(all_q.size),
         "n_q_tensors": len(q_names),
+        "max_abs_q": max_abs_q,
         "shannon_bpp": shannon_bpp,
         "zero_frac": zero_frac,
         "comp_lzma_bytes": int(comp_lzma),
@@ -694,7 +779,7 @@ def save_checkpoint_npz(
     meta: dict[str, Any],
     also_save_int4: bool = False,
 ) -> dict[str, Any]:
-    """Save clean downloadable `.npz` checkpoint (+ optional exact INT4 int8/scale arrays!)."""
+    """Save clean downloadable `.npz` checkpoint (+ optional exact INT4 or LSQ-INT8 arrays!)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     flat = flatten_params_to_np(params_host)
     payload: dict[str, Any] = dict(flat)
@@ -703,18 +788,26 @@ def save_checkpoint_npz(
 
     wt_stats: dict[str, Any] = {}
     if also_save_int4:
+        is_lsq_int8 = "q_log_scales" in params_host
         wt_stats = export_int4_stats_and_pack(params_host, out_packed_path=path.with_suffix(".h100w"))
         payload["__wt_stats_json__"] = np.array(json.dumps(wt_stats), dtype=object)
-        # Also store exact quantized int8 [-7..7] & float32 scales directly inside the .npz!
+        prefix = "int8" if is_lsq_int8 else "int4"
         for k, arr in flat.items():
+            if k.startswith("q_log_scales."):
+                continue
             if (k in ("emb", "lm_head", "val_emb")) or (k.startswith("layer_") and arr.ndim == 2):
-                amax = np.max(np.abs(arr), axis=1, keepdims=True)
-                sc = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
-                inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)
-                payload[f"int4_q.{k}"] = np.clip(np.rint(arr * inv_s), -7, 7).astype(np.int8)
-                payload[f"int4_s.{k}"] = sc.squeeze(1)
+                if is_lsq_int8:
+                    sc = np.exp(np.clip(flat[f"q_log_scales.{k}"], -12.0, 2.0)).astype(np.float32)[:, None]
+                    payload[f"{prefix}_q.{k}"] = np.clip(np.rint(arr / sc), -127, 127).astype(np.int8)
+                    payload[f"{prefix}_s.{k}"] = sc.squeeze(1)
+                else:
+                    amax = np.max(np.abs(arr), axis=1, keepdims=True)
+                    sc = np.where(amax > 1e-8, amax / 7.0, 1.0).astype(np.float32)
+                    inv_s = np.where(amax > 1e-8, 7.0 / np.maximum(amax, 1e-8), 0.0).astype(np.float32)
+                    payload[f"{prefix}_q.{k}"] = np.clip(np.rint(arr * inv_s), -7, 7).astype(np.int8)
+                    payload[f"{prefix}_s.{k}"] = sc.squeeze(1)
 
-    # Atomic save via temp file so a Kaggle disconnect NEVER corrupts best/last checkpoint!
+    # Atomic save via temp file so a disconnect NEVER corrupts best/last checkpoint!
     tmp_path = path.with_suffix(".tmp.npz")
     np.savez(tmp_path, **payload)
     tmp_path.replace(path)
@@ -726,6 +819,6 @@ def load_checkpoint_npz(path: Path) -> tuple[dict[str, Any], TPULMConfig, dict[s
     data = np.load(path, allow_pickle=True)
     cfg = TPULMConfig(**json.loads(str(data["__config_json__"].item())))
     meta = json.loads(str(data["__meta_json__"].item()))
-    flat = {k: data[k] for k in data.files if not k.startswith("__") and not k.startswith("int4_")}
+    flat = {k: data[k] for k in data.files if not k.startswith("__") and not k.startswith("int4_") and not k.startswith("int8_")}
     params = unflatten_np_to_params(flat, cfg)
     return params, cfg, meta

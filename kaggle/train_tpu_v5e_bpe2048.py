@@ -61,6 +61,7 @@ from src.lm.tpu_bpe_lm import (
     export_int4_stats_and_pack,
     forward_logits,
     init_adamw_state,
+    init_lsq_log_scales,
     init_params,
     load_checkpoint_npz,
     muon_adamw_step,
@@ -769,6 +770,7 @@ def main() -> None:
     ap.add_argument("--stage2-cooldown-epochs", type=float, default=0.0, help="If >0, run smooth WSD cosine cooldown over N epochs")
     ap.add_argument("--stage2-eval-every", type=float, default=0.5)
     ap.add_argument("--stage2-lr", type=float, default=3.0e-4)
+    ap.add_argument("--qat-mode", type=str, default="lsq_int8", choices=["lsq_int8", "int4"], help="Stage 2 QAT: lsq_int8 (outlier-safe per-row MDL precision!) or rigid int4")
     ap.add_argument("--rd-mult", type=float, default=1.5, help="Exact MDL multiplier on (10000*ln2 / active_tokens)")
     ap.add_argument("--only-stage2", action="store_true", help="Skip Stage 1 and refine directly from --stage1-ckpt!")
     ap.add_argument("--stage1-ckpt", type=str, default="", help="Optional path to resume Stage 1 or feed --only-stage2")
@@ -922,11 +924,17 @@ def main() -> None:
         )
         summary["stage1"] = s1_res
 
-    # Stage 2: Dedicated INT4 Proximal RD-QAT Refinement (always AdamW, wd=0 so RD-QAT rules!)
+    # Stage 2: Dedicated QAT Refinement (`lsq_int8` = outlier-safe per-row MDL precision, OR legacy `int4`!)
     s2_epochs = args.stage2_cooldown_epochs if args.stage2_cooldown_epochs > 0.0 else args.stage2_max_epochs
+    if args.qat_mode == "lsq_int8":
+        s2_init = init_lsq_log_scales(best_s1_params)
+        s2_stage_name = "stage2_lsq_int8"
+    else:
+        s2_init = best_s1_params
+        s2_stage_name = "stage2_int4"
     _, s2_res = run_training_stage(
-        stage_name="stage2_int4",
-        params_init=best_s1_params,
+        stage_name=s2_stage_name,
+        params_init=s2_init,
         cfg=cfg,
         ds=ds,
         ckpt_dir=ckpt_dir,
