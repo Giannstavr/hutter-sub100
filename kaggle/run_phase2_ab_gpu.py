@@ -978,6 +978,7 @@ def run_full_stack_on_winner(
     stack_eval_bytes: int,
     ctx_len: int,
     device: torch.device,
+    out_artifacts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run EVERY post-LM module in the repo on top of the A/B winner on held-out val!
 
@@ -1059,6 +1060,10 @@ def run_full_stack_on_winner(
         summary["b10_bpb"] = l3.b10_retomaton_bpb
         summary["b11_fw_bpb"] = l3.b11_fw_bpb
         summary["l3_combined_bpb"] = l3.combined_bpb
+        if out_artifacts is not None:
+            out_artifacts["ttt_u16"] = ttt_u16
+            out_artifacts["l3_lm_u16"] = l3.lm_probs_u16
+            out_artifacts["l3_fw_u16"] = l3.fw_probs_u16
 
         if so is None:
             print("  [Note] No g++/clang++ found locally — skipping C++ Stage 0/4/5 (runs automatically on Kaggle!).", flush=True)

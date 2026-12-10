@@ -405,6 +405,7 @@ def main() -> None:
     ap.add_argument("--data-dir", type=str, default="", help="Path to frozen enwik9-v20-prelm-1gb directory")
     ap.add_argument("--offset", type=int, default=100_000_000, help="Byte offset inside 352 MB bodies.bin to evaluate")
     ap.add_argument("--eval-bytes", type=int, default=524_288, help="Eval slice length in bytes (default 512 KB, exact A/B match)")
+    ap.add_argument("--warmup-bytes", type=int, default=4_194_304, help="Preceding bytes to warm up PPMd O25+B12v4 (default 4 MB!)")
     ap.add_argument("--verify-jax-parity", action="store_true", help="Assert exact JAX vs PyTorch logit parity before running")
     ap.add_argument("--out-json", type=str, default="", help="Optional output JSON summary path")
     args = ap.parse_args()
@@ -497,6 +498,7 @@ def main() -> None:
     )
 
     # Call the EXACT UNMODIFIED full-repo stack waterfall (`TTT -> B10+B11 -> B12v4+O25 -> B14 BITLSTM-48`)!
+    artifacts: dict[str, Any] = {}
     stack_summary = run_full_stack_on_winner(
         winner_res=res,
         winner_model=pt_model,  # type: ignore[arg-type]
@@ -507,19 +509,148 @@ def main() -> None:
         stack_eval_bytes=len(raw_eval),
         ctx_len=cfg.ctx_len,
         device=device,
+        out_artifacts=artifacts,
     )
 
-    if "stage5_final_bpb" in stack_summary and "stage0_prelm_bpb" in stack_summary:
-        scale_mb = 121.693705 / max(stack_summary["stage0_prelm_bpb"], 1e-6)
-        proj_bodies = stack_summary["stage5_final_bpb"] * scale_mb
-        b14_mb = stack_summary.get("stage5_b14_wt_bytes", 0) / 1e6
-        real_1x_total = proj_bodies + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
-        stack_summary["real_1x_hutter_total_mb"] = real_1x_total
+    # ========================================================================
+    # HONEST GROUND-TRUTH 1 GB PROJECTION (NO COLD-PPMD SCALE INFLATION!)
+    # ========================================================================
+    # 1) True slice difficulty directly from frozen full-352MB warmed-up `prelm_byte_bits_u8.bin`:
+    pb_path = prelm_dir / "prelm_byte_bits_u8.bin"
+    slice_ratio = 1.0
+    global_prelm_bpb = 2.6663
+    slice_prelm_bpb = 2.6663
+    if pb_path.is_file():
+        pb_mm = np.memmap(pb_path, dtype=np.uint8, mode="r")
+        # Fast chunked global mean over all 352 MB (<0.5s)
+        g_sum = 0.0
+        for s_i in range(0, len(pb_mm), 16_777_216):
+            g_sum += float(pb_mm[s_i : s_i + 16_777_216].sum(dtype=np.uint64))
+        global_prelm_bpb = (g_sum / max(len(pb_mm), 1)) / 32.0
+        slice_prelm_bpb = float(pb_mm[off : off + len(raw_eval)].mean()) / 32.0
+        slice_ratio = slice_prelm_bpb / max(global_prelm_bpb, 1e-6)
+    true_mb_per_bpb = (352_001_901.0 / 8e6) / max(slice_ratio, 1e-6)
+    stack_summary["true_global_prelm_bpb"] = global_prelm_bpb
+    stack_summary["true_slice_prelm_bpb"] = slice_prelm_bpb
+    stack_summary["true_slice_ratio"] = slice_ratio
+    stack_summary["true_mb_per_bpb"] = true_mb_per_bpb
+
+    # 2) Real warmed-up C++ `B12v4 + PPMd O25` pass (warms PPMd on preceding `--warmup-bytes`, e.g., 4 MB!)
+    import shutil
+    import tempfile
+    from src.codec.layer4_b12_b14 import compile_layer4_cpp
+    from src.codec.speculative_codec import CppB12V4Session
+
+    warm_n = min(args.warmup_bytes, off)
+    has_cxx = bool(shutil.which("g++") or shutil.which("clang++"))
+    if has_cxx and warm_n >= 65_536 and "ttt_u16" in artifacts:
+        warm_bytes = np.array(bod_mm[off - warm_n : off], dtype=np.uint8).tobytes()
+        eval_bytes_b = raw_eval.tobytes()
+        n_ev = len(eval_bytes_b)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            so = compile_layer4_cpp(work, REPO_ROOT)
+            if so is not None:
+                def _run_warmed_session(lm_u16: np.ndarray | None, has_lm: bool, label: str) -> tuple[float, float]:
+                    sess = CppB12V4Session(
+                        so, is_decode=False, expected_n=warm_n + n_ev, out_ac_path=work / f"{label}.b12",
+                        has_lm_mode=has_lm, ppmd_order=25, ppmd_mem_mb=512, table_bits=20,
+                    )
+                    pb_w = tqdm(total=warm_n + n_ev, desc=f"  [Warmed {label}]", unit="B", unit_scale=True, dynamic_ncols=True, mininterval=0.5, leave=False, file=sys.stdout) if tqdm is not None else None
+                    for i in range(warm_n):
+                        sess.encode_byte(warm_bytes[i], None)
+                        if pb_w is not None and (i & 16383) == 16383:
+                            pb_w.update(16384)
+                    st0 = sess.get_stats()
+                    for i in range(n_ev):
+                        if lm_u16 is not None:
+                            _, pm = sess.peek_ppmd()
+                            sess.encode_byte(eval_bytes_b[i], None if pm >= 0.90 else lm_u16[i])
+                        else:
+                            sess.encode_byte(eval_bytes_b[i], None)
+                        if pb_w is not None and (i & 4095) == 4095:
+                            pb_w.update(4096)
+                    st1 = sess.get_stats()
+                    if pb_w is not None:
+                        pb_w.update((warm_n + n_ev) - pb_w.n)
+                        pb_w.close()
+                    sess.finish_enc()
+                    sess.close()
+                    bpb = (st1["sse2_bits"] - st0["sse2_bits"]) / max(n_ev, 1)
+                    gated_pct = 100.0 * (st1["lm_gated_bytes"] - st0["lm_gated_bytes"]) / max(n_ev, 1)
+                    return bpb, gated_pct
+
+                t_w = time.perf_counter()
+                w_pre_bpb, _ = _run_warmed_session(None, False, "prelm")
+                w_ttt_bpb, w_gate_pct = _run_warmed_session(artifacts["ttt_u16"], True, "ttt_tau90")
+                w_b10_bpb, _ = _run_warmed_session(artifacts.get("l3_lm_u16"), True, "b10_tau90")
+
+                delta_b14 = float(stack_summary.get("stage5_b14_delta_bpb", 0.0))
+                # Also add any extra B11 Lane-4 gain measured in cold Stage 4 vs B10 alone (conservative: 0 if none)
+                warm_final_bpb = min(w_ttt_bpb, w_b10_bpb) + delta_b14
+                honest_bodies_warm = warm_final_bpb * true_mb_per_bpb
+                honest_bodies_cold = float(stack_summary.get("stage5_final_bpb", warm_final_bpb)) * true_mb_per_bpb
+                b14_mb = float(stack_summary.get("stage5_b14_wt_bytes", 0)) / 1e6
+                honest_total_warm = honest_bodies_warm + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
+                honest_total_cold = honest_bodies_cold + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
+
+                stack_summary.update({
+                    "warmup_bytes": int(warm_n),
+                    "warm_prelm_bpb": float(w_pre_bpb),
+                    "warm_ttt_tau90_bpb": float(w_ttt_bpb),
+                    "warm_b10_tau90_bpb": float(w_b10_bpb),
+                    "warm_gated_pct": float(w_gate_pct),
+                    "warm_final_bpb": float(warm_final_bpb),
+                    "honest_bodies_warm_mb": float(honest_bodies_warm),
+                    "honest_bodies_cold_mb": float(honest_bodies_cold),
+                    "honest_1gb_total_warm_mb": float(honest_total_warm),
+                    "honest_1gb_total_cold_mb": float(honest_total_cold),
+                })
+                print("\n" + "=" * 100, flush=True)
+                print(
+                    f"HONEST GROUND-TRUTH 1 GB REPORT ({warm_n/1e6:.1f} MB PPMd Warmup | ZERO Cold-PPMd Scale Inflation!)",
+                    flush=True,
+                )
+                print("=" * 100, flush=True)
+                print(
+                    f"  True Slice Difficulty:  slice={slice_prelm_bpb:.4f} vs global={global_prelm_bpb:.4f} bpb "
+                    f"(ratio={slice_ratio:.4f} -> TRUE factor = {true_mb_per_bpb:.2f} MB/bpb!)",
+                    flush=True,
+                )
+                print(
+                    f"  Warmed Pre-LM (4MB):    {w_pre_bpb:.4f} bpb  (cold was {stack_summary.get('stage0_prelm_bpb', 0.0):.4f} bpb)",
+                    flush=True,
+                )
+                print(
+                    f"  Warmed LM+TTT @0.90:    {w_ttt_bpb:.4f} bpb  (gated={w_gate_pct:.1f}% | {time.perf_counter()-t_w:.1f}s)",
+                    flush=True,
+                )
+                print(
+                    f"  Warmed B10+TTT @0.90:   {w_b10_bpb:.4f} bpb  | + B14({delta_b14:+.4f}) -> FINAL = {warm_final_bpb:.4f} bpb",
+                    flush=True,
+                )
+                print("-" * 100, flush=True)
+                print(
+                    f"  [WORST-CASE COLD PPMd]  bodies={honest_bodies_cold:.2f} MB + sides=15.61 + 1x_wt={wt_mb_best:.2f} "
+                    f"+ misc=0.27 = {honest_total_cold:.2f} MB",
+                    flush=True,
+                )
+                print(
+                    f"  [HONEST WARMED 1 GB]    bodies={honest_bodies_warm:.2f} MB + sides=15.61 + 1x_wt={wt_mb_best:.2f} "
+                    f"+ misc=0.27 = **{honest_total_warm:.2f} MB** (target <= 92.455 MB!)",
+                    flush=True,
+                )
+                print("=" * 100, flush=True)
+    elif "stage5_final_bpb" in stack_summary:
+        honest_bodies_cold = float(stack_summary["stage5_final_bpb"]) * true_mb_per_bpb
+        b14_mb = float(stack_summary.get("stage5_b14_wt_bytes", 0)) / 1e6
+        honest_total_cold = honest_bodies_cold + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
+        stack_summary["honest_bodies_cold_mb"] = honest_bodies_cold
+        stack_summary["honest_1gb_total_cold_mb"] = honest_total_cold
         print(
-            f"\n==> REAL HUTTER PRIZE 1x-WEIGHT ARCHIVE PROJECTION:\n"
-            f"    bodies={proj_bodies:.2f} MB + sides=15.61 MB + 1x_INT4_wt={wt_mb_best:.2f} MB "
-            f"+ vocab={vocab_mb:.3f} MB + 1x_B14={b14_mb:.3f} MB + code~0.25 MB = **{real_1x_total:.2f} MB** "
-            f"(target <= 92.455 MB!)",
+            f"\n==> HONEST 1 GB ARCHIVE PROJECTION (TRUE factor={true_mb_per_bpb:.2f} MB/bpb, no cold-PPMd inflation):\n"
+            f"    bodies={honest_bodies_cold:.2f} MB + sides=15.61 MB + 1x_INT4_wt={wt_mb_best:.2f} MB "
+            f"+ vocab={vocab_mb:.3f} MB + 1x_B14={b14_mb:.3f} MB + code~0.25 MB = **{honest_total_cold:.2f} MB**",
             flush=True,
         )
 
