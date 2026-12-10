@@ -629,11 +629,15 @@ def run_training_stage(
                     min_delta = (min_delta_mb * 8e6) / 352_001_901.0
 
                 proj_1gb_mb = mdl_mb + FROZEN_SIDES_MB
-                is_best = tracked_metric < best_metric - min_delta
-                lr_note = ""
+                # 1) Save new `best.npz` on ANY strict improvement (even 0.00001!)
+                is_best = tracked_metric < best_metric
+                # 2) Only reset patience / LR-halving counter when drop exceeds `min_delta`!
+                is_meaningful = tracked_metric < (best_metric - min_delta)
                 if is_best:
                     best_metric = tracked_metric
                     best_step = cur_step
+                lr_note = ""
+                if is_meaningful:
                     no_improve = 0
                     lr_bad = 0
                 else:
@@ -681,7 +685,12 @@ def run_training_stage(
                     sz_tag = f" | bodies={tail_bodies_mb:.2f}MB + INT4wt={wt_mb:.2f}MB ({shannon_bpp:.2f}b/p) + sides=15.61 -> 1GB~{proj_1gb_mb:.2f}MB"
                 else:
                     sz_tag = f" | bodies={tail_bodies_mb:.2f}MB (ep={ep_bodies_mb:.2f}MB) | +sides~{proj_1gb_mb:.2f}MB"
-                star = " *BEST*" if is_best else f" (pat {no_improve}/{patience}){lr_note}"
+                if is_meaningful:
+                    star = " *BEST*"
+                elif is_best:
+                    star = f" *BEST* (tiny <{min_delta_mb:.2f}MB | pat {no_improve}/{patience}){lr_note}"
+                else:
+                    star = f" (pat {no_improve}/{patience}){lr_note}"
                 print(
                     f"  ep={ep_now:5.2f} st={cur_step:6d} | bpt={ep_bpt:.4f} (tail={tail_bpt:.4f}) | "
                     f"hyb={tail_hyb_bpb:.4f} bpb{sz_tag} | {tf_int:5.1f} TF ({mb_s:4.2f} MB/s){star}",
@@ -733,7 +742,7 @@ def main() -> None:
     ap.add_argument("--warmup-steps", type=int, default=500)
     ap.add_argument("--lr-patience", type=int, default=2, help="Halve LR after this many non-improving epochs")
     ap.add_argument("--patience", type=int, default=4, help="Early stopping patience (consecutive non-improving epochs)")
-    ap.add_argument("--min-delta-mb", type=float, default=0.03, help="Minimum MB improvement to reset plateau/patience (default 0.03 MB)")
+    ap.add_argument("--min-delta-mb", type=float, default=0.05, help="Minimum MB drop to reset plateau/patience (strict best still saves any gain!)")
     # Stage 2 (INT4 Proximal RD-QAT Refinement) — Unlimited epochs + Exact Data-Scaled MDL Lagrangian!
     ap.add_argument("--stage2-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (stops purely via early stopping!)")
     ap.add_argument("--stage2-cooldown-epochs", type=float, default=0.0, help="If >0, run smooth WSD cosine cooldown over N epochs")
@@ -846,7 +855,7 @@ def main() -> None:
             patience=args.patience,
             lr_patience=args.lr_patience,
             base_lr=args.stage1_lr,
-            min_lr_ratio=0.02,
+            min_lr_ratio=0.01,
             warmup_steps=args.warmup_steps,
             global_batch=args.global_batch,
             scan_steps=args.scan_steps,
@@ -873,7 +882,7 @@ def main() -> None:
         patience=args.patience,
         lr_patience=args.lr_patience,
         base_lr=args.stage2_lr,
-        min_lr_ratio=0.02,
+        min_lr_ratio=0.01,
         warmup_steps=max(args.scan_steps, args.warmup_steps // 2),
         global_batch=args.global_batch,
         scan_steps=args.scan_steps,
