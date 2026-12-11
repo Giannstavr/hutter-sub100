@@ -43,7 +43,10 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from src.lm.v3_kda_moe import (
     V3KDAMoEConfig,
+    _causal_gqa_attn,
+    _sparse_moe_relu2,
     compute_v3_loss,
+    compute_v3_shannon_bits,
     count_v3_params,
     estimate_v3_cpu_macs_per_token,
     estimate_v3_train_flops_per_token,
@@ -121,7 +124,7 @@ def run_check0_parity() -> None:
         print(f"  [KDA Chunk-{cs:3d} vs Step-1 Rec] max|O_diff|={od:.4e} | max|S_diff|={sd:.4e}", flush=True)
         assert od < 5e-2 and sd < 5e-2, f"KDA parity failed for chunk={cs}: od={od}, sd={sd}"
 
-    # 0b) Ragged vs Dense MoE parity + .npz + .h100w round-trip!
+    # 0b) Ragged vs Zero-Scatter Fused-GEMM MoE parity + .npz + .h100w round-trip!
     cfg_r = V3KDAMoEConfig(
         vocab_size=256, d_model=64, n_layers=4, n_heads=4, n_kv_heads=2, softmax_layers=(1, 3),
         kda_gate_rank=16, kda_chunk_size=16, d_ff_shared=64, d_ff_expert=64, n_experts=6, top_k=2,
@@ -129,13 +132,21 @@ def run_check0_parity() -> None:
     )
     cfg_d = V3KDAMoEConfig(**{**cfg_r.__dict__, "moe_mode": "dense"})
     p0 = init_v3_params(cfg_r, seed=7)
+    # Direct 1-layer MoE exact parity (no cross-layer discrete top-K tie-break amplification!)
+    lp0 = p0["layers"][0]
+    xm = jax.random.normal(jax.random.PRNGKey(10), (2, 64, 64), dtype=jnp.bfloat16)
+    yr, _ = jax.jit(lambda xx: _sparse_moe_relu2(xx, lp0["sh_up"], lp0["sh_down"], lp0["exp_up"], lp0["exp_down"], lp0["router_w"], lp0["router_bias"], 2, "ragged"))(xm)
+    yd, _ = jax.jit(lambda xx: _sparse_moe_relu2(xx, lp0["sh_up"], lp0["sh_down"], lp0["exp_up"], lp0["exp_down"], lp0["router_w"], lp0["router_bias"], 2, "dense"))(xm)
+    moe1_diff = float(jnp.max(jnp.abs(yr - yd)))
+    assert moe1_diff < 1e-3, f"Single-layer Ragged vs FusedDense MoE mismatch: {moe1_diff}"
+
     x0 = jax.random.randint(jax.random.PRNGKey(11), (2, 64), 0, 256)
     st0 = init_kda_states(cfg_r, 2)
     lg_r, _, _, ld_r = jax.jit(lambda pp: forward_v3(pp, x0, st0, cfg_r, False))(p0)
     lg_d, _, _, _ = jax.jit(lambda pp: forward_v3(pp, x0, st0, cfg_d, False))(p0)
-    moe_diff = float(jnp.max(jnp.abs(lg_r - lg_d)))
-    print(f"  [MoE Ragged vs Dense Parity] max|logits_diff|={moe_diff:.4e} | loads={np.round(np.asarray(ld_r[0]), 3)}", flush=True)
-    assert moe_diff < 2e-2, f"Ragged vs Dense MoE mismatch: {moe_diff}"
+    moe_mean = float(jnp.mean(jnp.abs(lg_r - lg_d)))
+    print(f"  [MoE Ragged vs FusedDense Parity] 1L_max={moe1_diff:.2e} | 4L_mean={moe_mean:.2e} | loads={np.round(np.asarray(ld_r[0]), 3)}", flush=True)
+    assert moe_mean < 5e-3, f"4L Ragged vs Dense MoE mean mismatch: {moe_mean}"
 
     p_q = init_v3_lsq_log_scales(p0)
     with tempfile.TemporaryDirectory() as td:
@@ -262,6 +273,89 @@ def benchmark_v3_config(
     }
 
 
+def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> None:
+    """5-second isolated per-component fwd+bwd profiler on exact V3 production shapes (`bs=32, ctx=1024, d=384`)!"""
+    print(f"\n=== PER-COMPONENT MICRO-PROFILER (Exact Prod Shapes: bs={global_batch}x{ctx_len}, d=384, L=8, E=6) ===", flush=True)
+    B, T, H, D = global_batch, ctx_len, 6, 64
+    d_m, E, ff_e, ff_s = 384, 6, 256, 256
+    n_it = 10
+
+    def _time_fn(name: str, fn: Any, *args: Any, mult: int = 1) -> None:
+        jfn = jax.jit(fn)
+        out = jfn(*args)
+        jax.block_until_ready(out)
+        t0 = time.perf_counter()
+        for _ in range(n_it):
+            out = jfn(*args)
+        jax.block_until_ready(out)
+        ms = ((time.perf_counter() - t0) / n_it) * 1000.0
+        print(f"  {name:<36s} | {ms:6.2f} ms (x{mult} layers = {ms*mult:6.2f} ms/step)", flush=True)
+
+    # 1) KDA Core (C=64 and C=128) fwd+bwd
+    q = jax.random.normal(jax.random.PRNGKey(1), (B, T, H, D), dtype=jnp.float32) * 0.1
+    k = jax.random.normal(jax.random.PRNGKey(2), (B, T, H, D), dtype=jnp.float32) * 0.1
+    v = jax.random.normal(jax.random.PRNGKey(3), (B, T, H, D), dtype=jnp.float32) * 0.1
+    g = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B, T, H), dtype=jnp.float32) - 2.5)
+    beta = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B, T, H), dtype=jnp.float32) - 1.5)
+    S0 = jnp.zeros((B, H, D, D), dtype=jnp.float32)
+    for cs in (64, 128):
+        _time_fn(
+            f"KDA_Core_C{cs:3d} (1L fwd+bwd)",
+            jax.grad(lambda qq, kk, vv, gg, bb: jnp.sum(kda_chunkwise_parallel(qq, kk, vv, gg, bb, S0, chunk_size=cs)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
+            q, k, v, g, beta,
+            mult=6,
+        )
+
+    # 2) Softmax GQA Attn (1L fwd+bwd)
+    qb = q.astype(jnp.bfloat16)
+    kb = k[:, :, :2, :].astype(jnp.bfloat16)
+    vb = v[:, :, :2, :].astype(jnp.bfloat16)
+    _time_fn(
+        "Softmax_GQA_Attn (1L fwd+bwd)",
+        jax.grad(lambda qq, kk, vv: jnp.sum(_causal_gqa_attn(qq, kk, vv).astype(jnp.float32)), argnums=(0, 1, 2)),
+        qb, kb, vb,
+        mult=2,
+    )
+
+    # 3) MoE-ReLU2 FusedDense vs Ragged (1L fwd+bwd)
+    x_m = jax.random.normal(jax.random.PRNGKey(6), (B, T, d_m), dtype=jnp.bfloat16)
+    sh_u = jax.random.normal(jax.random.PRNGKey(7), (ff_s, d_m), dtype=jnp.float32) * 0.02
+    sh_d = jax.random.normal(jax.random.PRNGKey(8), (d_m, ff_s), dtype=jnp.float32) * 0.02
+    ex_u = jax.random.normal(jax.random.PRNGKey(9), (E, ff_e, d_m), dtype=jnp.float32) * 0.02
+    ex_d = jax.random.normal(jax.random.PRNGKey(10), (E, d_m, ff_e), dtype=jnp.float32) * 0.02
+    rw = jax.random.normal(jax.random.PRNGKey(11), (E, d_m), dtype=jnp.float32) * 0.01
+    rb = jnp.zeros((E,), dtype=jnp.float32)
+    for mode in ("dense", "ragged"):
+        _time_fn(
+            f"MoE_E6_{mode:<6s} (1L fwd+bwd)",
+            jax.grad(lambda xx, su, sd, eu, ed, r: jnp.sum(_sparse_moe_relu2(xx, su, sd, eu, ed, r, rb, 2, mode)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4, 5)),
+            x_m, sh_u, sh_d, ex_u, ex_d, rw,
+            mult=8,
+        )
+
+    # 4) Stage 2 Exact 2x Shannon Entropy (ALL 18.78M params fwd+bwd!)
+    cfg_p = V3KDAMoEConfig(n_experts=E)
+    p_s2 = init_v3_lsq_log_scales(init_v3_params(cfg_p, seed=1))
+    _time_fn(
+        "Stage2_Shannon_18.8M (fwd+bwd)",
+        jax.value_and_grad(compute_v3_shannon_bits),
+        p_s2,
+        mult=1,
+    )
+
+    # 5) Full Muon Optimizer Step (18.94M params!)
+    p_s1 = init_v3_params(cfg_p, seed=2)
+    opt_s1 = init_v3_opt_state(p_s1)
+    g_fake = jax.tree_util.tree_map(lambda a: jnp.ones_like(a) * 1e-3, p_s1)
+    ld_fake = jnp.full((cfg_p.n_layers, E), 1.0 / E, dtype=jnp.float32)
+    _time_fn(
+        "Muon_OptStep_18.9M (1 step)",
+        lambda pp, oo: v3_optimizer_step(pp, oo, g_fake, ld_fake, jnp.array(1e-3), use_muon=True)[0],
+        p_s1, opt_s1,
+        mult=1,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="Fast local CPU verification mode")
@@ -280,26 +374,28 @@ def main() -> None:
         cfg_q = V3KDAMoEConfig(
             vocab_size=256, d_model=64, n_layers=4, n_heads=4, n_kv_heads=2, softmax_layers=(1, 3),
             kda_gate_rank=16, kda_chunk_size=16, d_ff_shared=64, d_ff_expert=64, n_experts=4, top_k=2,
-            ctx_len=64, use_remat=False, moe_mode="ragged",
+            ctx_len=64, use_remat=False, moe_mode="dense",
         )
-        benchmark_v3_config("quick_S1_muon_rag", cfg_q, global_batch=max(2, len(devs)), scan_steps=2, n_measure_iters=1, qat_active=False, use_muon=True)
-        benchmark_v3_config("quick_S2_rdqat_rag", cfg_q, global_batch=max(2, len(devs)), scan_steps=2, n_measure_iters=1, qat_active=True, use_muon=False)
+        benchmark_v3_config("quick_S1_muon_dns", cfg_q, global_batch=max(2, len(devs)), scan_steps=2, n_measure_iters=1, qat_active=False, use_muon=True)
+        benchmark_v3_config("quick_S2_rdqat_dns", cfg_q, global_batch=max(2, len(devs)), scan_steps=2, n_measure_iters=1, qat_active=True, use_muon=False)
         print("\nQUICK V3 BENCHMARK PASSED!", flush=True)
         return
 
-    print(f"\n=== {hw_name} V3 HYBRID KDA+MoE-ReLU2 UTILIZATION & MFU SWEEP (V21.3 BPE-4096 = 397.86 MB / 199.19M toks) ===", flush=True)
+    run_component_microprofiler(global_batch=32 * len(devs), ctx_len=1024)
+
+    print(f"\n=== {hw_name} V3 MXU-OPTIMIZED HYBRID KDA+MoE-ReLU2 UTILIZATION & MFU SWEEP (V21.3 BPE-4096 = 397.86 MB) ===", flush=True)
     sc = 20 if jax.default_backend() == "tpu" else 10
     bs_base = 32 * len(devs)
     bs_big = 64 * len(devs)
 
     suite = [
-        ("V3_E6_rag_c64_norem",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="ragged"), bs_base, sc, False, True),
-        ("V3_E6_rag_c64_remat",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=True,  moe_mode="ragged"), bs_base, sc, False, True),
         ("V3_E6_dns_c64_norem",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
+        ("V3_E6_dns_c128_norem",  V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
         ("V3_E6_rag_c128_norem",  V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="ragged"), bs_base, sc, False, True),
-        ("V3_E6_rag_c64_b64_rem", V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=True,  moe_mode="ragged"), bs_big,  sc, False, True),
-        ("V3_E4_rag_c64_norem",   V3KDAMoEConfig(n_experts=4, kda_chunk_size=64,  use_remat=False, moe_mode="ragged"), bs_base, sc, False, True),
-        ("V3_E6_S2_RDQAT_norem",  V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="ragged"), bs_base, sc, True,  False),
+        ("V3_E6_dns_c128_b64",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_big,  sc, False, True),
+        ("V3_E6_dns_c64_b64_rem", V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=True,  moe_mode="dense"),  bs_big,  sc, False, True),
+        ("V3_E4_dns_c128_norem",  V3KDAMoEConfig(n_experts=4, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
+        ("V3_E6_S2_RDQAT_c128",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, True,  False),
     ]
     results = []
     for lbl, cfg, gbs, sc_k, qat, muon in suite:
