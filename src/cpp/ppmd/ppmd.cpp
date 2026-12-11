@@ -57,16 +57,18 @@ struct ppmd_Model {
   byte* HeapStart = nullptr;
   bool use_mmap_ = false;
   qword mmap_size_ = 0;
+  uint base_lim_ = 0;
 
   uint Ptr2Indx( void* p ) {
     qword addr = ((byte*)p)-HeapStart;
-    uint lim = (UnitsStart-HeapStart);
-    uint indx = (addr>=lim) ? (addr-lim)/UNIT_SIZE+lim : addr;
-    return indx;
+    if( SubAllocatorSize <= 0xFFFF0000ULL ) return (uint)addr;
+    uint lim = base_lim_;
+    return (addr>=lim) ? (uint)((addr-lim)/UNIT_SIZE+lim) : (uint)addr;
   }
 
   void* Indx2Ptr( uint indx ) {
-    uint lim = (UnitsStart-HeapStart);
+    if( SubAllocatorSize <= 0xFFFF0000ULL ) return HeapStart + (qword)indx;
+    uint lim = base_lim_;
     qword addr = (indx>=lim) ? qword(indx-lim)*UNIT_SIZE+lim : indx;
     return HeapStart + addr;
   }
@@ -176,6 +178,7 @@ void InitSubAllocator() {
   HiUnit = (pText=HeapStart) + SubAllocatorSize;
   qword Diff = SubAllocatorSize/8/UNIT_SIZE*7 *UNIT_SIZE ;
   LoUnit = UnitsStart = HiUnit-Diff;
+  base_lim_ = (uint)(UnitsStart - HeapStart);
   GlueCount=GlueCount1=0;
 
 }
@@ -260,6 +263,7 @@ void* AllocUnitsRare( uint indx ) {
         GlueFreeBlocks();
         if( BList[i=indx].avail() ) return remove(&BList[i]);
       } else {
+        if( SubAllocatorSize > 0xFFFF0000ULL ) return NULL;
         i = U2B(Indx2Units[indx]);
         return (UnitsStart-pText>i) ? UnitsStart-=i : NULL;
       }
