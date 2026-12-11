@@ -383,6 +383,7 @@ def encode_side_streams_v2(
                 hc = np.frombuffer(out["has_comment"], dtype=np.uint8)
                 mf = np.frombuffer(out["minor_flags"], dtype=np.uint8)
                 u_lines = out["usernames"].split(b"\n") if out.get("usernames") else []
+                has_u = bool(u_lines)
                 ip_dec = decode_b4_ip_pack(out["ips"]) if out.get("ips") else b""
                 ip_lines = ip_dec.split(b"\n") if ip_dec else []
 
@@ -393,7 +394,9 @@ def encode_side_streams_v2(
                 for i in range(n_pages):
                     c = int(cf[i])
                     if c in (0, 1):
-                        if u_ptr < len(u_lines):
+                        if not has_u:
+                            page_contrib.append((c, b""))
+                        elif u_ptr < len(u_lines):
                             page_contrib.append((c, u_lines[u_ptr]))
                             u_ptr += 1
                         else:
@@ -935,8 +938,11 @@ def decode_side_streams_v2(
                 pi = int(ord_rid[pos_r])
                 c = int(cf_rid[pos_r])
                 if c in (0, 1):
-                    page_contrib[pi] = (c, u_rid_lines[u_ptr])
-                    u_ptr += 1
+                    if u_rid_lines:
+                        page_contrib[pi] = (c, u_rid_lines[u_ptr])
+                        u_ptr += 1
+                    else:
+                        page_contrib[pi] = (c, b"")
                 elif c == 2:
                     page_contrib[pi] = (2, ip_rid_lines[ip_ptr])
                     ip_ptr += 1

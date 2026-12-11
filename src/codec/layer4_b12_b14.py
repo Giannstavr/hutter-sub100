@@ -74,7 +74,12 @@ def compile_layer4_cpp(work_dir: Path, repo_root: Path) -> Optional[Path]:
     has_ppmd_src = ppmd_cpp.exists()
     work_dir.mkdir(parents=True, exist_ok=True)
     so_path = work_dir / ("liblayer4_b12_b14_v4_ppmd.so" if has_ppmd_src else "liblayer4_b12_b14_v4.so")
-    src_mtime = max(src.stat().st_mtime, ppmd_cpp.stat().st_mtime if has_ppmd_src else 0.0)
+    v5_hpp = src.parent / "b12v5_engine.hpp"
+    src_mtime = max(
+        src.stat().st_mtime,
+        v5_hpp.stat().st_mtime if v5_hpp.exists() else 0.0,
+        ppmd_cpp.stat().st_mtime if has_ppmd_src else 0.0,
+    )
     if not so_path.exists() or src_mtime > so_path.stat().st_mtime:
         cmd = [
             cxx, "-O3", "-march=native", "-funroll-loops", "-fno-fast-math", "-ffp-contract=off",

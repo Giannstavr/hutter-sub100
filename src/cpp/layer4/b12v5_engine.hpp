@@ -1,0 +1,1589 @@
+#pragma once
+// ============================================================================
+// Brick B12v5: 128-Lane AVX2 Context Mixer + 16 Indirect Context Models (ICM)
+//              + 6-Order 4-Way Indel-Recovery Match Bank + Record Stride Model
+//              + Fixed Multi-Byte Dict Word/Title/Bracket Trackers
+//              + 24 L0 Mixers + 3-Stage SSE + Mixer/SSE Blend
+//
+// Zero duplication: ONE `B12V5Engine` drives BOTH batch AND streaming enc/dec
+// so batch<->streaming bit-exact parity is guaranteed by construction!
+// ============================================================================
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+namespace b12v5 {
+
+// ---------------------------------------------------------------------------
+// 128-Wide AVX2 Vector Kernels (exact deterministic order!)
+// ---------------------------------------------------------------------------
+static inline float dot128(const float* __restrict a, const float* __restrict b) {
+#if defined(__AVX2__)
+    __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(a + 0),   _mm256_loadu_ps(b + 0));
+    __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(a + 8),   _mm256_loadu_ps(b + 8));
+    __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(a + 16),  _mm256_loadu_ps(b + 16));
+    __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(a + 24),  _mm256_loadu_ps(b + 24));
+    for (int i = 32; i < 128; i += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0),  _mm256_loadu_ps(b + i + 0),  s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),  _mm256_loadu_ps(b + i + 8),  s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
+    }
+    __m256 s = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    __m128 hi = _mm256_extractf128_ps(s, 1);
+    __m128 lo = _mm256_castps256_ps128(s);
+    __m128 r = _mm_add_ps(lo, hi);
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_shuffle_ps(r, r, 1));
+    return _mm_cvtss_f32(r);
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int i = 0; i < 128; i += 4) {
+        s0 += a[i + 0] * b[i + 0];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    return (s0 + s1) + (s2 + s3);
+#endif
+}
+
+static inline void axpy128_clamp(float* __restrict w, const float* __restrict x, float step, float lim) {
+#if defined(__AVX2__)
+    __m256 vstep = _mm256_set1_ps(step);
+    __m256 vhi = _mm256_set1_ps(lim);
+    __m256 vlo = _mm256_set1_ps(-lim);
+    for (int i = 0; i < 128; i += 8) {
+        __m256 vw = _mm256_loadu_ps(w + i);
+        __m256 vx = _mm256_loadu_ps(x + i);
+        vw = _mm256_fmadd_ps(vstep, vx, vw);
+        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo), vhi);
+        _mm256_storeu_ps(w + i, vw);
+    }
+#else
+    for (int i = 0; i < 128; ++i) {
+        w[i] = clampf(w[i] + step * x[i], -lim, lim);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Selective 128-Lane Column RMS Preconditioning (lanes 6..127)
+// ---------------------------------------------------------------------------
+struct ColPrecond128 {
+    alignas(32) float v[128];
+    alignas(32) float r[128];
+    uint64_t n = 0;
+
+    ColPrecond128() {
+        for (int i = 0; i < 128; ++i) { v[i] = 1.0f; r[i] = 1.0f; }
+    }
+
+    inline void apply(const float* __restrict x, float* __restrict xt) {
+        constexpr float omb = 1.0f / 4096.0f;
+        constexpr float beta = 1.0f - omb;
+#if defined(__AVX2__)
+        __m256 vb = _mm256_set1_ps(beta);
+        __m256 vo = _mm256_set1_ps(omb);
+        for (int i = 0; i < 128; i += 8) {
+            __m256 vx = _mm256_loadu_ps(x + i);
+            __m256 vv = _mm256_loadu_ps(v + i);
+            vv = _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, _mm256_mul_ps(vx, vx)));
+            _mm256_storeu_ps(v + i, vv);
+            _mm256_storeu_ps(xt + i, _mm256_mul_ps(vx, _mm256_loadu_ps(r + i)));
+        }
+#else
+        for (int i = 0; i < 128; ++i) {
+            v[i] = beta * v[i] + omb * (x[i] * x[i]);
+            xt[i] = x[i] * r[i];
+        }
+#endif
+        if ((n & 63u) == 0u) {
+            float sum = 0.0f;
+            for (int i = 6; i < 128; ++i) sum += v[i];
+            float ref = std::sqrt(sum * (1.0f / 122.0f) + 1e-8f);
+            for (int i = 0; i < 6; ++i) r[i] = 1.0f;
+            for (int i = 6; i < 128; ++i) {
+                r[i] = clampf(ref / std::sqrt(v[i] + 1e-8f), 0.35f, 3.0f);
+            }
+        }
+        ++n;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 16-Channel True Indirect Context Model (ICM) Bank
+// Maps context hash -> {tag, last_b0, last_b1, hit_cnt} -> adaptive StateMap!
+// ---------------------------------------------------------------------------
+struct ICMModel {
+    struct Entry {
+        uint8_t tag;
+        uint8_t b0;
+        uint8_t b1;
+        uint8_t cnt;  // saturating count of consecutive/total hits on b0 (0..255)
+    };
+    std::vector<Entry> tab;
+    uint32_t mask = 0;
+    // Per-ICM adaptive bit probability table:
+    // state_idx in [0..511]:
+    //   0..255:   b0 matches partial byte (`(cnt_bin << 5) | (k << 2) | (b0_bit << 1) | same_b1`)
+    //   256..511: b0 mismatched, b1 matches (`(cnt_bin << 5) | (k << 2) | (b1_bit << 1) | 0`)
+    float p_tab[512];
+    float l_tab[512];
+    uint16_t u_cnt[512];
+
+    // Cached per-byte state (hoisted once per byte!)
+    Entry* cur_e = nullptr;
+    uint8_t cur_tag = 1;
+    bool hit_tag = false;
+    uint8_t cur_b0 = 0, cur_b1 = 0, cur_cbin = 0;
+    bool b0_alive = false, b1_alive = false;
+    int last_sidx = -1;
+
+    void init(int bits, const MathLUT& lut) {
+        mask = (1u << bits) - 1u;
+        tab.assign((size_t)(mask + 1u), {0, 0, 0, 0});
+        for (int s = 0; s < 512; ++s) {
+            int pred_bit = (s >> 1) & 1;
+            int is_b1 = (s >> 8) & 1;
+            int cbin = (s >> 5) & 7;
+            float conf = is_b1 ? (0.54f + 0.025f * (float)cbin) : (0.58f + 0.045f * (float)cbin);
+            if (conf > 0.94f) conf = 0.94f;
+            float p = pred_bit ? conf : (1.0f - conf);
+            p_tab[s] = p;
+            l_tab[s] = lut.stretch(p);
+            u_cnt[s] = 4;
+        }
+    }
+
+    inline void prefetch(uint64_t h) {
+        uint32_t idx = (uint32_t)(h & (uint64_t)mask);
+        cur_e = &tab[idx];
+        uint8_t tg = (uint8_t)((h >> 32) & 0xFFu);
+        cur_tag = (tg == 0) ? 1 : tg;
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(cur_e, 1, 1);
+#endif
+    }
+
+    inline void begin_byte() {
+        hit_tag = (cur_e->tag == cur_tag);
+        if (hit_tag) {
+            cur_b0 = cur_e->b0;
+            cur_b1 = cur_e->b1;
+            uint8_t c = cur_e->cnt;
+            cur_cbin = (c < 2) ? 0 : ((c < 4) ? 1 : ((c < 8) ? 2 : ((c < 16) ? 3 :
+                       ((c < 32) ? 4 : ((c < 64) ? 5 : ((c < 128) ? 6 : 7))))));
+            b0_alive = true;
+            b1_alive = (cur_b1 != cur_b0);
+        } else {
+            b0_alive = false;
+            b1_alive = false;
+        }
+        last_sidx = -1;
+    }
+
+    inline float predict_bit(int k) {
+        if (b0_alive) {
+            int bit0 = (cur_b0 >> (7 - k)) & 1;
+            int agree_b1 = (b1_alive && (((cur_b1 >> (7 - k)) & 1) == bit0)) ? 1 : 0;
+            last_sidx = ((int)cur_cbin << 5) | ((k & 7) << 2) | (bit0 << 1) | agree_b1;
+            return l_tab[last_sidx];
+        }
+        if (b1_alive) {
+            int bit1 = (cur_b1 >> (7 - k)) & 1;
+            last_sidx = 256 | ((int)cur_cbin << 5) | ((k & 7) << 2) | (bit1 << 1);
+            return l_tab[last_sidx];
+        }
+        last_sidx = -1;
+        return 0.0f;
+    }
+
+    inline void update_bit(int k, int bit, const MathLUT& lut) {
+        if (last_sidx >= 0) {
+            uint16_t uc = u_cnt[last_sidx];
+            if (uc < 512) u_cnt[last_sidx] = (uint16_t)(uc + 1);
+            float lr = (uc < 16) ? (1.0f / (float)(uc + 2)) : ((uc < 64) ? 0.035f : 0.012f);
+            float p = clampf(p_tab[last_sidx] + ((float)bit - p_tab[last_sidx]) * lr, 1e-4f, 1.0f - 1e-4f);
+            p_tab[last_sidx] = p;
+            l_tab[last_sidx] = lut.stretch(p);
+        }
+        if (b0_alive && (((cur_b0 >> (7 - k)) & 1) != bit)) b0_alive = false;
+        if (b1_alive && (((cur_b1 >> (7 - k)) & 1) != bit)) b1_alive = false;
+    }
+
+    inline void end_byte(uint8_t true_b) {
+        if (!hit_tag) {
+            cur_e->tag = cur_tag;
+            cur_e->b0 = true_b;
+            cur_e->b1 = true_b;
+            cur_e->cnt = 1;
+        } else if (cur_e->b0 == true_b) {
+            if (cur_e->cnt < 255) cur_e->cnt++;
+        } else {
+            cur_e->b1 = cur_e->b0;
+            cur_e->b0 = true_b;
+            cur_e->cnt = (uint8_t)((cur_e->cnt >> 1) + 1);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 4-Way Associative Match Slot v5 with Indel Recovery (+1 / 1-byte sub)
+// & Learned Match-Length x Bit-Position StateMap!
+// ---------------------------------------------------------------------------
+struct MatchSlotV5 {
+    std::vector<int32_t> tab;  // 4 positions per bucket
+    uint32_t mask = 0;
+    int min_order = 4;
+    int32_t ptr = -1;
+    int len = 0;
+    // 1-byte substitution recovery candidate (strictly causal!)
+    int32_t sub_ptr = -1;
+    int sub_len = 0;
+    bool bit_alive = false;
+    uint8_t pred_byte = 0;
+    int cur_lbin = 0;
+
+    // Learned calibration table: [16 len bins][8 bit positions]
+    float p_hit[16][8];
+    float l_hit[16][8];
+    uint16_t cnt_hit[16][8];
+
+    void init(int bits, int order, const MathLUT& lut) {
+        int b_eff = std::max(10, bits - 2);  // 4-way: same total RAM as 1-way (1<<bits)!
+        mask = (1u << b_eff) - 1u;
+        min_order = order;
+        tab.assign((size_t)(mask + 1u) * 4u, -1);
+        ptr = -1; len = 0; sub_ptr = -1; sub_len = 0;
+        for (int lb = 0; lb < 16; ++lb) {
+            float base_p = clampf(0.58f + 0.045f * (float)(lb + 1), 0.58f, 0.994f);
+            for (int k = 0; k < 8; ++k) {
+                float pk = clampf(base_p + 0.008f * (float)k, 0.58f, 0.996f);
+                p_hit[lb][k] = pk;
+                l_hit[lb][k] = lut.stretch(pk);
+                cnt_hit[lb][k] = 6;
+            }
+        }
+    }
+
+    inline void begin_byte(const uint8_t* data, int64_t i) {
+        if (len >= min_order && ptr >= 0 && ptr < i) {
+            bit_alive = true;
+            pred_byte = data[ptr];
+            int dl = len - min_order;
+            cur_lbin = (dl < 4) ? dl : ((dl < 12) ? (4 + ((dl - 4) >> 1)) : ((dl < 28) ? (8 + ((dl - 12) >> 2)) :
+                       ((dl < 60) ? (12 + ((dl - 28) >> 4)) : 15)));
+            if (cur_lbin > 15) cur_lbin = 15;
+        } else {
+            bit_alive = false;
+            pred_byte = 0;
+            cur_lbin = 0;
+        }
+    }
+
+    inline float bit_logit(int k) const {
+        if (!bit_alive) return 0.0f;
+        int mbit = (pred_byte >> (7 - k)) & 1;
+        float lg = l_hit[cur_lbin][k];
+        return mbit ? lg : -lg;
+    }
+
+    inline void bit_update(int k, int bit, const MathLUT& lut) {
+        if (!bit_alive) return;
+        int mbit = (pred_byte >> (7 - k)) & 1;
+        int hit = (mbit == bit) ? 1 : 0;
+        uint16_t c = cnt_hit[cur_lbin][k];
+        if (c < 512) cnt_hit[cur_lbin][k] = (uint16_t)(c + 1);
+        float lr = (c < 16) ? (1.0f / (float)(c + 2)) : ((c < 64) ? 0.03f : 0.01f);
+        float p = clampf(p_hit[cur_lbin][k] + ((float)hit - p_hit[cur_lbin][k]) * lr, 0.505f, 0.997f);
+        p_hit[cur_lbin][k] = p;
+        l_hit[cur_lbin][k] = lut.stretch(p);
+        if (!hit) bit_alive = false;
+    }
+
+    inline void byte_update(const uint8_t* data, int64_t i, uint8_t true_b, uint64_t ctx_hash) {
+        if (ptr >= 0 && ptr < i && data[ptr] == true_b) {
+            ptr++;
+            if (len < 255) len++;
+            sub_ptr = -1;
+            sub_len = 0;
+        } else if (len >= 8 && ptr >= 0 && (ptr + 1) < i && data[ptr + 1] == true_b) {
+            // Immediate 1-byte skip/deletion indel recovery!
+            ptr += 2;
+            len = std::max(min_order, len - 2);
+            sub_ptr = -1;
+            sub_len = 0;
+        } else if (sub_ptr >= 0 && sub_ptr < i && data[sub_ptr] == true_b) {
+            // 1-byte substitution indel recovery from previous mismatch!
+            ptr = sub_ptr + 1;
+            len = std::max(min_order, sub_len - 2);
+            sub_ptr = -1;
+            sub_len = 0;
+        } else {
+            // Save 1-byte substitution candidate if this was a long match
+            if (len >= 10 && ptr >= 0 && (ptr + 1) < i) {
+                sub_ptr = ptr + 1;
+                sub_len = len;
+            } else {
+                sub_ptr = -1;
+                sub_len = 0;
+            }
+            ptr = -1;
+            len = 0;
+        }
+
+        size_t bidx = (size_t)(ctx_hash & (uint64_t)mask) * 4u;
+        int32_t p0 = tab[bidx + 0];
+        int32_t p1 = tab[bidx + 1];
+        int32_t p2 = tab[bidx + 2];
+        int32_t p3 = tab[bidx + 3];
+
+        if (len == 0 && i >= 4) {
+            int32_t cands[4] = {p0, p1, p2, p3};
+            for (int c = 0; c < 4; ++c) {
+                int32_t pc = cands[c];
+                if (pc >= min_order && pc < i && data[pc] == true_b &&
+                    data[pc - 1] == data[i - 1] && data[pc - 2] == data[i - 2] && data[pc - 3] == data[i - 3]) {
+                    ptr = pc + 1;
+                    // Measure true backward match length up to min(min_order + 8, 24)
+                    int ml = 4;
+                    int lim = std::min<int>((int)std::min<int64_t>(pc, i), 24);
+                    while (ml < lim && data[pc - ml] == data[i - ml]) ml++;
+                    len = std::max(ml, min_order);
+                    break;
+                }
+            }
+        }
+        tab[bidx + 3] = p2;
+        tab[bidx + 2] = p1;
+        tab[bidx + 1] = p0;
+        tab[bidx + 0] = (int32_t)i;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Fixed Multi-Byte Dict Word Tracker (handles V14/V20/V21 1B/2B/3B words!)
+// ---------------------------------------------------------------------------
+struct WordTrackerV5 {
+    uint64_t wh[5];
+    uint64_t wh_lo[2];
+    uint64_t w_sent0 = 0x5555555555555555ULL;
+    bool next_is_sent0 = true;
+    uint16_t w0_first2 = 0, w1_first2 = 0, w1_last2 = 0, w0_last2 = 0;
+    int cur_wlen = 0, dist_sp = 0;
+
+    // Multi-byte V14/V20/V21 token decoder state
+    int mb_rem = 0;
+    int mb_kind = 0;  // 0=none, 1=dict2(0xD0..0xEF), 2=dict3(0xF0..0xFE), 3=utf8_esc(0xFF), 4=esc2(0x10/0x1A/0x1B)
+    uint32_t mb_acc = 0;
+
+    WordTrackerV5() { reset(); }
+
+    void reset() {
+        wh[0] = 0xCBF29CE484222325ULL; wh[1] = 0x1111111111111111ULL;
+        wh[2] = 0x2222222222222222ULL; wh[3] = 0x3333333333333333ULL;
+        wh[4] = 0x4444444444444444ULL;
+        wh_lo[0] = 0xCBF29CE484222325ULL; wh_lo[1] = 0x1111111111111111ULL;
+        w_sent0 = 0x5555555555555555ULL;
+        next_is_sent0 = true;
+        w0_first2 = 0; w1_first2 = 0; w1_last2 = 0; w0_last2 = 0;
+        cur_wlen = 0; dist_sp = 0;
+        mb_rem = 0; mb_kind = 0; mb_acc = 0;
+    }
+
+    inline bool in_multibyte_payload() const { return mb_rem > 0; }
+
+    inline void push_word_hash(uint64_t h_raw, uint64_t h_lo, uint16_t f2, uint16_t l2) {
+        wh[4] = wh[3]; wh[3] = wh[2]; wh[2] = wh[1]; wh[1] = h_raw;
+        wh_lo[1] = h_lo;
+        if (next_is_sent0) { w_sent0 = h_raw; next_is_sent0 = false; }
+        w1_first2 = f2;
+        w1_last2 = l2;
+        wh[0] = 0xCBF29CE484222325ULL;
+        wh_lo[0] = 0xCBF29CE484222325ULL;
+        w0_first2 = 0;
+        w0_last2 = 0;
+        cur_wlen = 0;
+    }
+
+    inline void flush_open_word() {
+        if (cur_wlen > 0) {
+            push_word_hash(wh[0], wh_lo[0], w0_first2, w0_last2);
+        }
+    }
+
+    inline void update(uint8_t b) {
+        // 1) Continue active multi-byte dictionary or escape sequence
+        if (mb_rem > 0) {
+            mb_acc = (mb_acc << 8) | (uint32_t)b;
+            mb_rem--;
+            if (mb_rem == 0) {
+                if (mb_kind == 1 || mb_kind == 2) {
+                    // Complete 2-byte (0xD0..0xEF) or 3-byte (0xF0..0xFE) space-absorbed dictionary word!
+                    uint64_t th = splitmix64(0xD0000000ULL | (uint64_t)mb_acc);
+                    uint16_t low16 = (uint16_t)(mb_acc & 0xFFFFu);
+                    push_word_hash(th, th, low16, low16);
+                    dist_sp = 0;
+                } else if (mb_kind == 3) {
+                    // 0xFF + byte UTF-8 literal: part of current word!
+                    wh[0] = hash_mix(wh[0], (uint64_t)b);
+                    wh_lo[0] = hash_mix(wh_lo[0], (uint64_t)b);
+                    if (cur_wlen < 64) cur_wlen++;
+                    if (dist_sp < 64) dist_sp++;
+                } else {
+                    // 0x10 / 0x1A / 0x1B 2-byte structural/markup token -> word separator
+                    flush_open_word();
+                    if (dist_sp < 64) dist_sp++;
+                }
+                mb_kind = 0;
+            }
+            return;
+        }
+
+        // 2) Start of V14/V20/V21 multi-byte tokens!
+        if (b >= 0x80 && b < 0xD0) {
+            // 1-byte space-absorbed dictionary word
+            flush_open_word();
+            uint64_t th = splitmix64(0x80000000ULL | (uint64_t)b);
+            push_word_hash(th, th, (uint16_t)b, (uint16_t)b);
+            dist_sp = 0;
+            return;
+        }
+        if (b >= 0xD0 && b < 0xF0) {
+            // 2-byte space-absorbed dictionary word (lead + 1 payload byte)
+            flush_open_word();
+            mb_kind = 1; mb_rem = 1; mb_acc = (uint32_t)b;
+            dist_sp = 0;
+            return;
+        }
+        if (b >= 0xF0 && b < 0xFF) {
+            // 3-byte space-absorbed dictionary word (lead + 2 payload bytes)
+            flush_open_word();
+            mb_kind = 2; mb_rem = 2; mb_acc = (uint32_t)b;
+            dist_sp = 0;
+            return;
+        }
+        if (b == 0xFF) {
+            // UTF-8 escape: next byte is literal part of word
+            mb_kind = 3; mb_rem = 1; mb_acc = 0xFFu;
+            return;
+        }
+        if (b == 0x10 || b == 0x1A || b == 0x1B) {
+            // Boilerplate / XML / Markup 2-byte escape sequence
+            flush_open_word();
+            mb_kind = 4; mb_rem = 1; mb_acc = (uint32_t)b;
+            return;
+        }
+
+        // 3) Standard ASCII / V5 / V21 separators
+        bool is_sep = (b == 32 || b == 10 || b == 9 || b == 0 ||
+                       b == 0x11 || b == 0x12 || b == 0x0B || b == 0x0C ||
+                       b == '<' || b == '>' || b == '[' || b == ']' ||
+                       b == '|' || b == '/' || b == '(' || b == ')' ||
+                       b == ',' || b == '.' || b == ':' || b == ';');
+        if (is_sep) {
+            flush_open_word();
+            if (b == 32) dist_sp = 0;
+            else if (dist_sp < 64) dist_sp++;
+            if (b == '.' || b == '\n' || b == 0 || b == 0x11 || b == 0x12) {
+                next_is_sent0 = true;
+            }
+        } else {
+            uint8_t lo_b = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32) : b;
+            wh[0] = hash_mix(wh[0], (uint64_t)b);
+            wh_lo[0] = hash_mix(wh_lo[0], (uint64_t)lo_b);
+            if (cur_wlen == 0) w0_first2 = (uint16_t)lo_b;
+            else if (cur_wlen == 1) w0_first2 = (uint16_t)((w0_first2 << 8) | lo_b);
+            w0_last2 = (uint16_t)((w0_last2 << 8) | lo_b);
+            if (cur_wlen < 64) cur_wlen++;
+            if (dist_sp < 64) dist_sp++;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Fixed Bracket Tracker v5 (does NOT confuse V5_YEAR 0x05 / V5_DATE 0x06!)
+// ---------------------------------------------------------------------------
+struct BracketTrackerV5 {
+    static constexpr int MAX_D = 16;
+    uint8_t stack[MAX_D];
+    int depth = 0, dist = 0;
+
+    inline void update(uint8_t c, bool in_mb) {
+        if (dist < 255) dist++;
+        if (in_mb) return;
+        uint8_t open_t = 0, close_t = 0;
+        if (c == '[' || c == 0x0B) open_t = 1;
+        else if (c == '{') open_t = 2;
+        else if (c == '(') open_t = 3;
+        else if (c == '<') open_t = 4;
+        else if (c == ']' || c == 0x0C) close_t = 1;
+        else if (c == '}') close_t = 2;
+        else if (c == ')') close_t = 3;
+        else if (c == '>') close_t = 4;
+
+        if (open_t) {
+            if (depth < MAX_D) stack[depth++] = open_t;
+            dist = 0;
+        } else if (close_t && depth > 0) {
+            if (stack[depth - 1] == close_t) { depth--; dist = 0; }
+            else if (depth >= 2 && stack[depth - 2] == close_t) { depth -= 2; dist = 0; }
+        } else if (c == 0x00 || c == 0x11) {
+            depth = 0;
+            dist = 0;
+        } else if (c == '\n' && depth > 4) {
+            depth = 4;
+        }
+    }
+
+    inline uint32_t top_type() const { return depth > 0 ? (uint32_t)stack[depth - 1] : 0u; }
+    inline uint32_t depth_bin() const { return (uint32_t)(depth > 3 ? 3 : depth); }
+    inline uint32_t dist_bin() const { return (dist < 4) ? 0u : ((dist < 16) ? 1u : ((dist < 64) ? 2u : 3u)); }
+};
+
+// ---------------------------------------------------------------------------
+// Grammar + V21 Real Article Title Tracker (`\x11<title>\x12` + piped links!)
+// ---------------------------------------------------------------------------
+struct GrammarTitleV5 {
+    static constexpr int MAX_BUF = 96;
+    uint8_t tgt[MAX_BUF];
+    int tgt_len = 0, lbl_pos = 0, br_state = 0;
+
+    uint8_t title[MAX_BUF];
+    int title_len = 0, echo_pos = 0;
+    bool in_title = false;
+    uint64_t title_hash = 0x7777777777777777ULL;
+    uint32_t recent4 = 0;
+
+    bool active = false;
+    uint8_t expected = 0;
+    int gstate = 0;
+    float conf[64];
+    uint16_t cnt[64];
+
+    GrammarTitleV5() {
+        for (int i = 0; i < 64; ++i) { conf[i] = 0.55f; cnt[i] = 2; }
+    }
+
+    inline float predict_bit_logit(int bit_pos, const MathLUT& lut) const {
+        if (!active) return 0.0f;
+        int ebit = (expected >> (7 - bit_pos)) & 1;
+        return lut.stretch(ebit ? conf[gstate] : (1.0f - conf[gstate]));
+    }
+
+    inline void perceive_bit(int bit_pos, int bit) {
+        if (!active) return;
+        int ebit = (expected >> (7 - bit_pos)) & 1;
+        int hit = (bit == ebit) ? 1 : 0;
+        if (cnt[gstate] < 200) cnt[gstate]++;
+        conf[gstate] = clampf(conf[gstate] + ((float)hit - conf[gstate]) / (float)(cnt[gstate] + 2), 0.05f, 0.985f);
+        if (!hit) active = false;
+    }
+
+    inline void byte_update(uint8_t c, bool in_mb) {
+        recent4 = (recent4 << 8) | (uint32_t)c;
+        if (!in_mb && (c == 0x0B || (recent4 & 0xFFFFu) == 0x5B5Bu)) {
+            br_state = 1; tgt_len = 0; lbl_pos = 0;
+        } else if (br_state == 1) {
+            if (!in_mb && c == '|') { br_state = (tgt_len > 0) ? 2 : 0; lbl_pos = 0; }
+            else if (!in_mb && (c == 0x0C || c == ']' || c == '\n' || c == 0x00)) br_state = 0;
+            else if (tgt_len < MAX_BUF) tgt[tgt_len++] = c;
+            else br_state = 0;
+        } else if (br_state == 2) {
+            if (!in_mb && (c == 0x0C || c == ']' || c == '\n' || c == '|' || c == 0x00)) br_state = 0;
+            else if (lbl_pos < tgt_len && c == tgt[lbl_pos]) {
+                lbl_pos++;
+                if (lbl_pos >= tgt_len) br_state = 0;
+            } else br_state = 0;
+        }
+
+        // Exact V21 inline article title framing: \x11 <title> \x12
+        if (!in_mb && c == 0x11) {
+            in_title = true;
+            title_len = 0;
+            echo_pos = 0;
+            title_hash = 0xCBF29CE484222325ULL;
+        } else if (in_title) {
+            if ((!in_mb && (c == 0x12 || c == 0x00 || c == '\n')) || title_len >= MAX_BUF) {
+                in_title = false;
+            } else {
+                title[title_len++] = c;
+                title_hash = hash_mix(title_hash, (uint64_t)c);
+            }
+        } else if (title_len >= 3) {
+            if (echo_pos < title_len && c == title[echo_pos]) {
+                echo_pos++;
+                if (echo_pos >= title_len) echo_pos = 0;
+            } else if (c == title[0]) {
+                echo_pos = 1;
+            } else {
+                echo_pos = 0;
+            }
+        }
+
+        if (br_state == 2 && lbl_pos < tgt_len) {
+            active = true; expected = tgt[lbl_pos]; gstate = (lbl_pos < 31 ? lbl_pos : 31);
+        } else if (!in_title && echo_pos >= 2 && echo_pos < title_len) {
+            active = true; expected = title[echo_pos]; gstate = 32 + (echo_pos < 31 ? echo_pos : 31);
+        } else {
+            active = false;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Record / Repeating Table Stride Tracker (paq8/cmix classic!)
+// ---------------------------------------------------------------------------
+struct RecordTrackerV5 {
+    int64_t last_pos[256];
+    int prev_dist[256];
+    int rlen = 1;
+    int rconf = 0;
+
+    RecordTrackerV5() {
+        for (int i = 0; i < 256; ++i) { last_pos[i] = -1000000; prev_dist[i] = 0; }
+    }
+
+    inline void update(int64_t pos, uint8_t b) {
+        int64_t d64 = pos - last_pos[b];
+        if (d64 >= 4 && d64 <= 512) {
+            int d = (int)d64;
+            if (d == prev_dist[b]) {
+                if (d == rlen) {
+                    if (rconf < 32) rconf++;
+                } else if (b == '\n' || b == '|' || b == 0x00 || rconf < 4) {
+                    rlen = d;
+                    rconf = 4;
+                }
+            } else if (rconf > 0 && d != rlen && (b == '\n' || b == 0x00)) {
+                rconf--;
+            }
+            prev_dist[b] = d;
+        } else {
+            prev_dist[b] = 0;
+        }
+        last_pos[b] = pos;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 32-Wide AdaGrad Update for L1 Base Weights (supports all 32 lanes: 24 L0 + 8 meta!)
+// ---------------------------------------------------------------------------
+static inline void update_w1_base_adagrad32(
+    float* __restrict W1_base,
+    float* __restrict G1_base,
+    const float* __restrict z1_in,
+    float e_bay,
+    float lr1_ada
+) {
+#if defined(__AVX2__)
+    __m256 veb = _mm256_set1_ps(e_bay);
+    __m256 vlr1 = _mm256_set1_ps(lr1_ada);
+    __m256 vone = _mm256_set1_ps(1.0f);
+    __m256 vhi3 = _mm256_set1_ps(3.0f);
+    __m256 vlo3 = _mm256_set1_ps(-3.0f);
+    for (int j = 0; j < 32; j += 8) {
+        __m256 vz = _mm256_loadu_ps(z1_in + j);
+        __m256 vgj = _mm256_mul_ps(veb, vz);
+        __m256 vg = _mm256_fmadd_ps(vgj, vgj, _mm256_loadu_ps(G1_base + j));
+        _mm256_storeu_ps(G1_base + j, vg);
+        __m256 vw = _mm256_sub_ps(_mm256_loadu_ps(W1_base + j),
+                                  _mm256_div_ps(_mm256_mul_ps(vlr1, vgj), _mm256_add_ps(_mm256_sqrt_ps(vg), vone)));
+        vw = _mm256_min_ps(_mm256_max_ps(vw, vlo3), vhi3);
+        _mm256_storeu_ps(W1_base + j, vw);
+    }
+#else
+    for (int j = 0; j < 32; ++j) {
+        float gj = e_bay * z1_in[j];
+        G1_base[j] += gj * gj;
+        W1_base[j] = clampf(W1_base[j] - lr1_ada * gj / (std::sqrt(G1_base[j]) + 1.0f), -3.0f, 3.0f);
+    }
+#endif
+}
+
+// ============================================================================
+// Unified B12v5 Engine Core (100% shared by BOTH Batch and Streaming Sessions!)
+// ============================================================================
+struct B12V5Engine {
+    static constexpr int N_NC = 100;   // 100 Nibble-Coalesced tables (52 core + 48 new orthogonal!)
+    static constexpr int N_SM = 101;   // 100 NC + 1 Dense O1
+    static constexpr int N_ICM = 16;   // 16 True Indirect Context Models (lanes 64..79!)
+    static constexpr int N_MAT = 6;    // O4, O6, O8, O11, O15, Word-Bigram
+    static constexpr int M0 = 24;      // 24 Flat 128-wide AVX2 L0 Mixers
+    static constexpr int L1_ADD_ROWS = 128;
+    static constexpr uint32_t M_LASTB = (1u << 18) - 1u;
+
+    const MathLUT* lut = nullptr;
+    const StateAutomaton* sa = nullptr;
+
+    bool is_decode = false;
+    bool has_lm_mode = false;
+    bool has_ppmd = false;
+    float adaptive_tau = 7.0f;  // cmix-neif-2.0 proven threshold 7.0!
+    int table_bits = 22;
+    int64_t expected_n = 0;
+    int64_t i = 0;
+
+    BinRangeEncoder range_enc;
+    BinRangeDecoderMem range_dec;
+    std::vector<uint8_t> dec_payload;
+    std::vector<uint8_t> history;  // used only in streaming mode; in batch mode we read `ext_data`!
+
+#ifdef ENABLE_STREAM_PPMD
+    std::unique_ptr<PPMD::PPMD> ppmd_live;
+    unsigned int ppmd_byte_ctx = 0;
+    std::vector<bool> ppmd_vocab;
+#endif
+
+    StateMapBank<N_SM> sm;
+    std::vector<uint8_t> t_o1;
+    std::vector<uint8_t> nc_tab[N_NC];
+    uint32_t nc_blk_mask[N_NC];
+    ICMModel icm[N_ICM];
+
+    std::vector<uint8_t> last_byte_after;
+    std::vector<uint8_t> last_byte_after2;
+    MatchSlotV5 mat[N_MAT];
+    WordTrackerV5 wt;
+    BracketTrackerV5 br;
+    GrammarTitleV5 gram;
+    RecordTrackerV5 rec;
+    ColPrecond128 precond;
+    AdaptiveDepthGate16 adepth;
+    Bayes4 bayes;
+
+    int row_off[M0];
+    std::vector<float> W0;  // [total_l0_rows * 128]
+    alignas(32) float W1_base[32];
+    alignas(32) float G1_base[32];
+    std::vector<float> W1_add;  // [L1_ADD_ROWS * 32]
+    SSEStage sse1, sse2, sse3;
+
+    int col_pos = 0, run_len = 0, dist_nl = 0;
+    uint8_t prev_nl_byte = 0, prev_nl_byte2 = 0;
+    uint8_t prev_line[256];
+    uint8_t cur_line[256];
+    uint8_t last_hi_byte = 0, last_dig_byte = 0;
+    int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0, prev_cls4 = 0, prev_cls5 = 0, prev_cls6 = 0;
+
+    float lm_p[256], ppmd_p[256], fw_p[256];
+    float lm_tree[512], ppmd_tree[512], fw_tree[512];
+    float live_ppmd_pmax = 1.0f / 256.0f;
+    int live_ppmd_top1 = 0;
+
+    double lm_bits = 0.0, l0_bits = 0.0, l1_bits = 0.0, sse1_bits = 0.0, sse2_bits = 0.0;
+    int64_t match_hits = 0, total_bits_cnt = 0, skipped_bits_cnt = 0, gram_active_cnt = 0, lm_gated_bytes = 0;
+    float prev_bit_f = 0.5f, prev_err = 0.0f, prev_surprise = 0.5f;
+    uint64_t active_steps = 0;
+
+    bool init(
+        bool decode_mode,
+        int64_t exp_n,
+        bool lm_mode,
+        int stream_ppmd_order,
+        int stream_ppmd_mem_mb,
+        int stream_ppmd_use_disk,
+        float tau,
+        int tbits,
+        bool alloc_history = true
+    ) {
+        static const MathLUT s_lut;
+        static const StateAutomaton s_sa;
+        lut = &s_lut;
+        sa = &s_sa;
+        is_decode = decode_mode;
+        expected_n = exp_n;
+        has_lm_mode = lm_mode;
+        adaptive_tau = tau;
+        table_bits = std::max(16, std::min(tbits, 25));
+        has_ppmd = (stream_ppmd_order > 0 && stream_ppmd_mem_mb > 0);
+        if (alloc_history && exp_n > 0) history.reserve((size_t)exp_n);
+
+#ifdef ENABLE_STREAM_PPMD
+        if (has_ppmd) {
+            PPMD::mmap_to_disk = (stream_ppmd_use_disk != 0);
+            ppmd_vocab.assign(256, true);
+            ppmd_live.reset(new PPMD::PPMD(stream_ppmd_order, stream_ppmd_mem_mb, ppmd_byte_ctx, ppmd_vocab));
+        }
+#else
+        (void)stream_ppmd_use_disk;
+#endif
+
+        sm.init(*sa, *lut);
+        const uint32_t BLK_BIG = (1u << (table_bits - 4)) - 1u;
+        const uint32_t BLK_MED = (1u << (table_bits - 5)) - 1u;
+        const uint32_t BLK_SML = (1u << (table_bits - 6)) - 1u;
+        const size_t SZ_BIG = (size_t)(BLK_BIG + 1u) << 4;
+        const size_t SZ_MED = (size_t)(BLK_MED + 1u) << 4;
+        const size_t SZ_SML = (size_t)(BLK_SML + 1u) << 4;
+
+        t_o1.assign(256 * 256, 0);
+        for (int j = 0; j < N_NC; ++j) {
+            bool is_big = (j < 4 || (j >= 9 && j <= 11) || (j >= 18 && j <= 23) || (j >= 52 && j <= 56));
+            bool is_med = (!is_big && (j < 52 || j < 80));
+            nc_blk_mask[j] = is_big ? BLK_BIG : (is_med ? BLK_MED : BLK_SML);
+            nc_tab[j].assign(is_big ? SZ_BIG : (is_med ? SZ_MED : SZ_SML), 0);
+        }
+
+        // 16 ICM tables: 4 bytes/entry; at tb=22 -> 2^19 * 4 = 2 MB each = 32 MB total!
+        int icm_bits = std::max(14, table_bits - 3);
+        for (int c = 0; c < N_ICM; ++c) {
+            icm[c].init(icm_bits, *lut);
+        }
+
+        last_byte_after.assign(M_LASTB + 1, 0);
+        last_byte_after2.assign(M_LASTB + 1, 0);
+
+        int mbits = std::min(table_bits, 23);
+        mat[0].init(mbits, 4, *lut);
+        mat[1].init(mbits, 6, *lut);
+        mat[2].init(mbits, 8, *lut);
+        mat[3].init(mbits, 11, *lut);
+        mat[4].init(mbits, 15, *lut);
+        mat[5].init(mbits - 1, 4, *lut);
+
+        adepth.init(has_lm_mode, has_ppmd);
+
+        static const int kRows[M0] = {
+            256, 2048, 512, 256, 512, 512, 512, 1024,
+            256, 256,  256, 256, 1024, 256, 256, 8,
+            // 8 new V5 orthogonal mixer contexts (16..23):
+            256, 256, 512, 256, 256, 256, 512, 256
+        };
+        int total_l0_rows = 0;
+        for (int m = 0; m < M0; ++m) { row_off[m] = total_l0_rows; total_l0_rows += kRows[m]; }
+        W0.assign((size_t)total_l0_rows * 128, 0.0f);
+        for (int r = 0; r < total_l0_rows; ++r) {
+            float* wr = &W0[(size_t)r * 128];
+            if (has_lm_mode) {
+                wr[0] = 0.76f; wr[1] = has_ppmd ? 0.16f : 0.0f; wr[10] = 0.08f; wr[21] = 0.04f;
+            } else if (has_ppmd) {
+                wr[1] = 0.68f; wr[10] = 0.12f; wr[21] = 0.05f; wr[22] = 0.05f; wr[64] = 0.04f; wr[66] = 0.04f;
+            } else {
+                wr[4] = 0.12f; wr[10] = 0.20f; wr[21] = 0.14f; wr[22] = 0.12f; wr[23] = 0.10f;
+                wr[64] = 0.08f; wr[66] = 0.08f; wr[12] = 0.10f;
+            }
+        }
+
+        std::memset(W1_base, 0, sizeof(W1_base));
+        for (int j = 0; j < 32; ++j) G1_base[j] = 1.0f;
+        for (int m = 0; m < M0; ++m) W1_base[m] = 1.0f / (float)M0;
+        W1_add.assign(L1_ADD_ROWS * 32, 0.0f);
+
+        sse1.init(256, *lut);
+        sse2.init(512, *lut);
+        sse3.init(1024, *lut);
+
+        wt.reset();
+        std::memset(prev_line, 0, sizeof(prev_line));
+        std::memset(cur_line, 0, sizeof(cur_line));
+
+        for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
+        build_bit_tree(ppmd_p, ppmd_tree);
+        live_ppmd_pmax = 1.0f / 256.0f;
+        live_ppmd_top1 = 0;
+        return true;
+    }
+
+    int draft_k(int k, uint8_t* out_bytes, float* out_conf) const {
+        if (k <= 0 || !out_bytes) return 0;
+#ifdef ENABLE_STREAM_PPMD
+        if (ppmd_live) return ppmd_live->PeekDraftK(k, out_bytes, out_conf);
+#endif
+        out_bytes[0] = (uint8_t)live_ppmd_top1;
+        if (out_conf) out_conf[0] = live_ppmd_pmax;
+        return 1;
+    }
+
+    // Core byte step: called identically by BOTH batch and streaming sessions!
+    uint8_t step_byte(
+        const uint8_t* data,
+        uint8_t enc_byte,
+        const uint16_t* lm_row_u16,
+        const uint8_t* ppmd_logp_row,
+        const uint16_t* fw_row_u16,
+        float* out_trace_feats = nullptr,
+        uint8_t* out_trace_targets = nullptr,
+        uint8_t* out_trace_skipped = nullptr,
+        float* out_byte_bits = nullptr
+    ) {
+        static const float kLr0[M0] = {
+            0.0040f, 0.0030f, 0.0040f, 0.0045f, 0.0035f, 0.0035f, 0.0035f, 0.0030f,
+            0.0045f, 0.0040f, 0.0045f, 0.0045f, 0.0030f, 0.0040f, 0.0045f, 0.0012f,
+            0.0035f, 0.0040f, 0.0035f, 0.0040f, 0.0040f, 0.0035f, 0.0030f, 0.0040f
+        };
+
+        const uint8_t prev1  = (i >= 1)  ? data[i - 1]  : 0;
+        const uint8_t prev2  = (i >= 2)  ? data[i - 2]  : 0;
+        const uint8_t prev3  = (i >= 3)  ? data[i - 3]  : 0;
+        const uint8_t prev4  = (i >= 4)  ? data[i - 4]  : 0;
+        const uint8_t prev5  = (i >= 5)  ? data[i - 5]  : 0;
+        const uint8_t prev6  = (i >= 6)  ? data[i - 6]  : 0;
+        const uint8_t prev7  = (i >= 7)  ? data[i - 7]  : 0;
+        const uint8_t prev8  = (i >= 8)  ? data[i - 8]  : 0;
+        const uint8_t prev9  = (i >= 9)  ? data[i - 9]  : 0;
+        const uint8_t prev10 = (i >= 10) ? data[i - 10] : 0;
+        const uint8_t prev11 = (i >= 11) ? data[i - 11] : 0;
+        const uint8_t prev12 = (i >= 12) ? data[i - 12] : 0;
+
+        const bool step_has_lm = (has_lm_mode && lm_row_u16 != nullptr);
+        const bool step_has_fw = (fw_row_u16 != nullptr);
+        if (has_lm_mode && lm_row_u16 == nullptr) lm_gated_bytes++;
+
+        float lmax = 0.0f, lent = 0.0f;
+        int lm_top1 = 0;
+        if (step_has_lm) {
+            float lsum = 0.0f;
+            for (int j = 0; j < 256; ++j) {
+                float lv = (float)lm_row_u16[j] + 0.02f;
+                lm_p[j] = lv; lsum += lv;
+                if (lv > lmax) { lmax = lv; lm_top1 = j; }
+            }
+            float inv_ls = 1.0f / lsum;
+            lmax *= inv_ls;
+            for (int j = 0; j < 256; ++j) {
+                float pj = lm_p[j] * inv_ls;
+                lm_p[j] = pj;
+                if (pj > 1e-7f) lent += pj * lut->neg_log2(pj);
+            }
+            build_bit_tree(lm_p, lm_tree);
+        }
+        float pmax = 0.0f;
+        if (ppmd_logp_row != nullptr) {
+            float psum = 0.0f;
+            for (int j = 0; j < 256; ++j) {
+                float pv = lut->exp_u8[ppmd_logp_row[j]];
+                ppmd_p[j] = pv; psum += pv;
+                if (pv > pmax) { pmax = pv; live_ppmd_top1 = j; }
+            }
+            float inv_ps = 1.0f / psum;
+            pmax *= inv_ps;
+            for (int j = 0; j < 256; ++j) ppmd_p[j] *= inv_ps;
+            build_bit_tree(ppmd_p, ppmd_tree);
+        } else if (has_ppmd) {
+            pmax = live_ppmd_pmax;
+        }
+        if (step_has_fw) {
+            float fsum = 0.0f;
+            for (int j = 0; j < 256; ++j) {
+                float fv = (float)fw_row_u16[j] + 0.02f;
+                fw_p[j] = fv; fsum += fv;
+            }
+            float inv_fs = 1.0f / fsum;
+            for (int j = 0; j < 256; ++j) fw_p[j] *= inv_fs;
+            build_bit_tree(fw_p, fw_tree);
+        }
+
+        int longest_m = 0;
+        uint8_t longest_m_byte = 0;
+        for (int m = 0; m < N_MAT; ++m) {
+            mat[m].begin_byte(data, i);
+            if (mat[m].bit_alive && mat[m].len > longest_m) {
+                longest_m = mat[m].len;
+                longest_m_byte = mat[m].pred_byte;
+            }
+        }
+        if (longest_m >= 4) match_hits++;
+        if (gram.active) gram_active_cnt++;
+
+        // Hoist base context hashes ONCE per byte
+        const uint64_t h_o1   = splitmix64((uint64_t)prev1 | 0x010000ULL);
+        const uint64_t h_o2   = splitmix64(((uint64_t)prev1 << 8) | prev2);
+        const uint64_t h_o3   = hash_mix(h_o2, prev3);
+        const uint64_t h_o4   = hash_mix(h_o3, prev4);
+        const uint64_t h_o5   = hash_mix(h_o4, prev5);
+        const uint64_t h_o6   = hash_mix(h_o5, prev6);
+        const uint64_t h_o7   = hash_mix(h_o6, prev7);
+        const uint64_t h_o8   = hash_mix(h_o7, prev8);
+        const uint64_t h_o9   = hash_mix(h_o8, prev9);
+        const uint64_t h_o10  = hash_mix(h_o9, prev10);
+        const uint64_t h_o11  = hash_mix(h_o10, prev11);
+        const uint64_t h_o12  = hash_mix(h_o11, prev12);
+        uint64_t h_o14 = h_o12;
+        if (i >= 14) h_o14 = hash_mix(h_o12, ((uint64_t)data[i - 13] << 8) | data[i - 14]);
+        uint64_t h_o16 = h_o14;
+        if (i >= 16) h_o16 = hash_mix(h_o14, ((uint64_t)data[i - 15] << 8) | data[i - 16]);
+        uint64_t h_o20 = h_o16;
+        if (i >= 20) {
+            uint64_t w4 = ((uint64_t)data[i - 17] << 24) | ((uint64_t)data[i - 18] << 16) |
+                          ((uint64_t)data[i - 19] << 8) | data[i - 20];
+            h_o20 = hash_mix(h_o16, w4);
+        }
+
+        const uint64_t h_sp13 = splitmix64(((uint64_t)prev1 << 8) | prev3 | 0x130000ULL);
+        const uint64_t h_sp24 = splitmix64(((uint64_t)prev2 << 8) | prev4 | 0x240000ULL);
+        const uint64_t h_sp14 = splitmix64(((uint64_t)prev1 << 8) | prev4 | 0x140000ULL);
+
+        const uint32_t lb_idx = (uint32_t)((((uint32_t)prev1 << 8) | prev2) & M_LASTB);
+        const uint8_t dind_b = last_byte_after[lb_idx];
+        const uint32_t lb2_idx = (uint32_t)((((uint32_t)prev1 << 10) ^ ((uint32_t)prev2 << 5) ^ prev3) & M_LASTB);
+        const uint8_t dind_b2 = last_byte_after2[lb2_idx];
+
+        const uint64_t h_dind = splitmix64(((uint64_t)dind_b << 16) | ((uint64_t)prev1 << 8) | (uint64_t)prev_cls1);
+        const uint64_t h_br   = splitmix64((br.top_type() << 16) | (br.depth_bin() << 12) | (br.dist_bin() << 8) | prev1);
+        const uint32_t col_bin = (col_pos < 4) ? 0u : ((col_pos < 16) ? 1u : ((col_pos < 48) ? 2u : 3u));
+        const uint64_t h_col  = splitmix64(((uint64_t)col_bin << 16) | ((uint64_t)prev_nl_byte << 8) | prev1);
+        const uint32_t run_bin = (run_len < 2) ? 0u : ((run_len < 5) ? 1u : ((run_len < 12) ? 2u : 3u));
+        const uint64_t h_run  = splitmix64(((uint64_t)run_bin << 12) | ((uint64_t)prev_cls1 << 6) | ((uint64_t)prev_cls2 << 3) | prev_cls3);
+        const uint32_t wlen_bin = (wt.cur_wlen < 2) ? 0u : ((wt.cur_wlen < 5) ? 1u : ((wt.cur_wlen < 9) ? 2u : 3u));
+        const uint32_t dsp_bin = (wt.dist_sp < 2) ? 0u : ((wt.dist_sp < 5) ? 1u : ((wt.dist_sp < 10) ? 2u : 3u));
+        const uint32_t dnl_bin = (dist_nl < 4) ? 0u : ((dist_nl < 16) ? 1u : ((dist_nl < 48) ? 2u : 3u));
+        const int v15_zone = (prev1 < 0x20) ? 0 : ((prev1 < 0x80) ? 1 : ((prev1 < 0xD0) ? 2 : 3));
+        const int m_bin = (longest_m >= 12) ? 3 : ((longest_m >= 7) ? 2 : ((longest_m >= 4) ? 1 : 0));
+
+        const uint8_t pl0 = prev_line[col_pos & 255];
+        const uint8_t plm = prev_line[(col_pos > 0 ? col_pos - 1 : 0) & 255];
+        const uint8_t plp = prev_line[(col_pos + 1) & 255];
+
+        // Record stride bytes
+        const int rlen_eff = (rec.rconf >= 3 && rec.rlen >= 4) ? rec.rlen : 1;
+        const uint8_t rec_b1 = (rlen_eff > 1 && i >= rlen_eff) ? data[i - rlen_eff] : 0;
+        const uint8_t rec_bm = (rlen_eff > 1 && i >= rlen_eff + 1) ? data[i - rlen_eff - 1] : 0;
+        const uint8_t rec_b2 = (rlen_eff > 1 && i >= 2 * rlen_eff) ? data[i - 2 * rlen_eff] : 0;
+        const uint32_t rec_col = (rlen_eff > 1) ? (uint32_t)(i % rlen_eff) : 0u;
+
+        // Case-insensitive lower bytes for O3_lo / O5_lo
+        auto to_lo = [](uint8_t c) -> uint8_t { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; };
+        const uint64_t h_o3_lo = splitmix64(((uint64_t)to_lo(prev1) << 16) | ((uint64_t)to_lo(prev2) << 8) | to_lo(prev3) | 0x71000000ULL);
+        const uint64_t h_o5_lo = hash_mix(h_o3_lo, ((uint64_t)to_lo(prev4) << 8) | to_lo(prev5));
+
+        const uint64_t h_w0w1 = hash_mix(wt.wh[0], wt.wh[1]);
+        const uint64_t h_w1w2 = hash_mix(wt.wh[1], wt.wh[2]);
+        const uint64_t h_th = gram.title_hash;
+
+        // 1) Prefetch all 16 ICM tables!
+        const uint64_t h_icm[N_ICM] = {
+            h_o1, h_o2, h_o3, h_o4, h_o5, h_o6,
+            h_sp13, h_sp24, h_sp14,
+            wt.wh[0], wt.wh[1], h_w0w1, h_w1w2,
+            hash_mix(h_th, (uint64_t)prev1),
+            splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)rec_bm << 8) | prev1 | 0x91000000ULL),
+            splitmix64(((uint64_t)pl0 << 16) | ((uint64_t)(col_pos & 255) << 8) | prev1 | 0x92000000ULL)
+        };
+        for (int c = 0; c < N_ICM; ++c) icm[c].prefetch(h_icm[c]);
+
+        // 2) Assemble ALL 100 Nibble-Coalesced hashes!
+        uint64_t h_nc[N_NC];
+        // Core 52 (0..51)
+        h_nc[0]  = wt.wh[0];
+        h_nc[1]  = h_w0w1;
+        h_nc[2]  = wt.wh[1];
+        h_nc[3]  = h_w1w2;
+        h_nc[4]  = hash_mix(wt.wh[1], wt.wh[3]);
+        h_nc[5]  = hash_mix(wt.wh[2], wt.wh[3]);
+        h_nc[6]  = hash_mix(h_w1w2, wt.wh[3]);
+        h_nc[7]  = hash_mix(h_w1w2, wt.wh[4]);
+        h_nc[8]  = splitmix64(((uint64_t)wlen_bin << 12) | ((uint64_t)prev_cls1 << 8) | prev1);
+        h_nc[9]  = h_o2;  h_nc[10] = h_o3;  h_nc[11] = h_o4;
+        h_nc[12] = h_sp13; h_nc[13] = h_sp24; h_nc[14] = h_dind;
+        h_nc[15] = h_br;  h_nc[16] = h_col; h_nc[17] = h_run;
+        h_nc[18] = h_o6;  h_nc[19] = h_o5;  h_nc[20] = h_o8;
+        h_nc[21] = h_o7;  h_nc[22] = h_o10; h_nc[23] = h_o12;
+        h_nc[24] = h_sp14;
+        h_nc[25] = splitmix64(((uint64_t)prev1 << 8) | prev5 | 0x150000ULL);
+        h_nc[26] = splitmix64(((uint64_t)prev2 << 8) | prev3 | 0x230000ULL);
+        h_nc[27] = splitmix64(((uint64_t)prev3 << 8) | prev4 | 0x340000ULL);
+        h_nc[28] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev2 << 8) | prev4 | 0x124000000ULL);
+        h_nc[29] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev3 << 8) | prev5 | 0x135000000ULL);
+        h_nc[30] = wt.wh_lo[0];
+        h_nc[31] = hash_mix(wt.wh_lo[0], wt.wh_lo[1]);
+        h_nc[32] = hash_mix(wt.wh[0], prev1);
+        h_nc[33] = hash_mix(wt.wh[1], prev1);
+        h_nc[34] = hash_mix(wt.wh[0], (uint64_t)wt.cur_wlen);
+        h_nc[35] = hash_mix(wt.wh[1], (uint64_t)wt.w0_first2);
+        h_nc[36] = hash_mix(wt.wh[0], (uint64_t)wt.w1_last2);
+        h_nc[37] = hash_mix(wt.wh[0], wt.wh[2]);
+        h_nc[38] = hash_mix(wt.wh[0], wt.wh[3]);
+        h_nc[39] = hash_mix(wt.w_sent0, wt.wh[0]);
+        h_nc[40] = splitmix64(((uint64_t)(col_pos & 3) << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC4000000ULL);
+        h_nc[41] = splitmix64(((uint64_t)pl0 << 16) | ((uint64_t)(col_pos & 255) << 8) | prev1 | 0xA1000000ULL);
+        h_nc[42] = splitmix64(((uint64_t)pl0 << 16) | ((uint64_t)plm << 8) | prev1 | 0xA2000000ULL);
+        h_nc[43] = splitmix64(((uint64_t)prev_nl_byte << 16) | ((uint64_t)prev_nl_byte2 << 8) | (uint64_t)col_bin | 0xA3000000ULL);
+        h_nc[44] = splitmix64(((uint64_t)dind_b2 << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xD2000000ULL);
+        h_nc[45] = splitmix64(((uint64_t)prev_cls4 << 17) | ((uint64_t)prev_cls3 << 14) | ((uint64_t)prev_cls2 << 11) | ((uint64_t)prev_cls1 << 8) | prev1);
+        h_nc[46] = splitmix64(((uint64_t)prev_cls6 << 15) | ((uint64_t)prev_cls5 << 12) | ((uint64_t)prev_cls4 << 9) | ((uint64_t)prev_cls3 << 6) | ((uint64_t)prev_cls2 << 3) | prev_cls1);
+        h_nc[47] = splitmix64(((uint64_t)v15_zone << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF1000000ULL);
+        h_nc[48] = splitmix64(((uint64_t)dsp_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF2000000ULL);
+        h_nc[49] = splitmix64(((uint64_t)dnl_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xF3000000ULL);
+        h_nc[50] = hash_mix(wt.wh[0], ((uint64_t)br.top_type() << 8) | br.depth_bin());
+        h_nc[51] = splitmix64(((uint64_t)prev1 << 8) | ((uint64_t)prev_cls2 << 3) | (uint64_t)prev_cls3 | 0xF5000000ULL);
+
+        // NEW 48 High-ROI Orthogonal V5 Models (52..99 -> lanes 80..127!)
+        // High-order byte models (52..56)
+        h_nc[52] = h_o9;
+        h_nc[53] = h_o11;
+        h_nc[54] = h_o14;
+        h_nc[55] = h_o16;
+        h_nc[56] = h_o20;
+        // Rich sparse gaps (57..65)
+        h_nc[57] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev2 << 8) | prev5 | 0x125000000ULL);
+        h_nc[58] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev3 << 8) | prev4 | 0x134000000ULL);
+        h_nc[59] = splitmix64(((uint64_t)prev2 << 16) | ((uint64_t)prev3 << 8) | prev5 | 0x235000000ULL);
+        h_nc[60] = hash_mix(h_o3, prev5);
+        h_nc[61] = hash_mix(h_nc[28], prev6);
+        h_nc[62] = splitmix64(((uint64_t)prev2 << 16) | ((uint64_t)prev4 << 8) | prev6 | 0x246000000ULL);
+        h_nc[63] = splitmix64(((uint64_t)prev1 << 8) | prev6 | 0x160000ULL);
+        h_nc[64] = splitmix64(((uint64_t)prev1 << 8) | prev7 | 0x170000ULL);
+        h_nc[65] = splitmix64(((uint64_t)prev1 << 8) | prev8 | 0x180000ULL);
+        // V21 Article-Title Conditioned Models (66..70)
+        h_nc[66] = hash_mix(h_th, (uint64_t)prev1);
+        h_nc[67] = hash_mix(h_th, h_o2);
+        h_nc[68] = hash_mix(h_th, wt.wh[0]);
+        h_nc[69] = hash_mix(h_th, wt.wh[1]);
+        h_nc[70] = hash_mix(h_th, ((uint64_t)prev_cls1 << 8) | (uint64_t)prev1);
+        // Record / Repeating Table Stride Models (71..75)
+        h_nc[71] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)prev1 << 8) | (uint64_t)(rlen_eff & 255) | 0xB1000000ULL);
+        h_nc[72] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)rec_bm << 8) | prev1 | 0xB2000000ULL);
+        h_nc[73] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)rec_b2 << 8) | prev1 | 0xB3000000ULL);
+        h_nc[74] = splitmix64(((uint64_t)(rec_col & 255) << 16) | ((uint64_t)rec_b1 << 8) | prev1 | 0xB4000000ULL);
+        h_nc[75] = splitmix64(((uint64_t)plp << 16) | ((uint64_t)pl0 << 8) | prev1 | 0xB5000000ULL);
+        // Deep Word & Morphology Models (76..87)
+        h_nc[76] = hash_mix(h_w0w1, wt.wh[2]);
+        h_nc[77] = hash_mix(h_nc[6], wt.wh[4]);
+        h_nc[78] = hash_mix(wt.wh[1], wt.wh[4]);
+        h_nc[79] = hash_mix(wt.wh[2], wt.wh[4]);
+        h_nc[80] = splitmix64(((uint64_t)wt.w0_first2 << 16) | (uint64_t)wt.w1_first2 | 0xE100000000ULL);
+        h_nc[81] = splitmix64(((uint64_t)wt.w0_last2 << 16) | (uint64_t)wt.w1_last2 | 0xE200000000ULL);
+        h_nc[82] = hash_mix(wt.w_sent0, wt.wh[1]);
+        h_nc[83] = hash_mix(wt.w_sent0, (uint64_t)prev1);
+        h_nc[84] = hash_mix(wt.wh[0], (uint64_t)dsp_bin);
+        h_nc[85] = hash_mix(wt.wh[1], (uint64_t)wt.cur_wlen);
+        h_nc[86] = hash_mix(wt.wh[0], ((uint64_t)prev_cls1 << 4) | (uint64_t)prev_cls2);
+        h_nc[87] = hash_mix(wt.wh_lo[0], wt.wh[2]);
+        // Structural / Wiki / Case-Insensitive / Match-Interaction Models (88..99)
+        h_nc[88] = splitmix64(((uint64_t)br.top_type() << 20) | ((uint64_t)br.depth_bin() << 16) | ((uint64_t)prev1 << 8) | prev2);
+        h_nc[89] = hash_mix(wt.wh[1], ((uint64_t)br.top_type() << 4) | br.depth_bin());
+        h_nc[90] = splitmix64(((uint64_t)br.top_type() << 16) | ((uint64_t)prev_nl_byte << 8) | prev1 | 0xC1000000ULL);
+        h_nc[91] = splitmix64(((uint64_t)run_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC2000000ULL);
+        h_nc[92] = splitmix64(((uint64_t)v15_zone << 24) | ((uint64_t)prev1 << 16) | ((uint64_t)prev2 << 8) | prev3);
+        h_nc[93] = splitmix64(((uint64_t)dnl_bin << 16) | ((uint64_t)prev_nl_byte << 8) | prev1 | 0xC3000000ULL);
+        h_nc[94] = splitmix64(((uint64_t)last_hi_byte << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC5000000ULL);
+        h_nc[95] = splitmix64(((uint64_t)last_dig_byte << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC6000000ULL);
+        h_nc[96] = splitmix64(((uint64_t)m_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC7000000ULL);
+        h_nc[97] = splitmix64(((uint64_t)longest_m_byte << 16) | ((uint64_t)prev1 << 8) | (uint64_t)m_bin | 0xC8000000ULL);
+        h_nc[98] = hash_mix(h_o3_lo, (uint64_t)prev1);
+        h_nc[99] = h_o5_lo;
+
+        // Prefetch high-nibble 16-byte cache blocks!
+        uint8_t* blk_ptr[N_NC];
+        uint8_t tag_nc[N_NC];
+        uint8_t s_nc[N_NC];
+        for (int j = 0; j < N_NC; ++j) {
+            uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
+            uint8_t* ptr = nc_tab[j].data() + b0;
+            blk_ptr[j] = ptr;
+            uint8_t tag = (uint8_t)((h_nc[j] >> 32) & 0xFFu);
+            tag_nc[j] = (tag == 0) ? 1 : tag;
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(ptr, 1, 1);
+#endif
+        }
+        for (int c = 0; c < N_ICM; ++c) icm[c].begin_byte();
+        for (int j = 0; j < N_NC; ++j) {
+            uint8_t* ptr = blk_ptr[j];
+            if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+        }
+
+        const int p1_c4 = prev_cls1 >> 1;
+        const int lm_cbin = (lmax > 0.90f) ? 3 : ((lmax > 0.65f) ? 2 : ((lmax > 0.30f) ? 1 : 0));
+        const int pp_cbin = (pmax > 0.85f) ? 3 : ((pmax > 0.55f) ? 2 : ((pmax > 0.25f) ? 1 : 0));
+        const int lent_bin = (lent < 1.2f) ? 0 : ((lent < 2.8f) ? 1 : ((lent < 4.5f) ? 2 : 3));
+        const int lm_t1_c = byte_class8((uint8_t)lm_top1) >> 1;
+        const int pnl_c = byte_class8(prev_nl_byte) >> 1;
+        const int th_bin = (int)(h_th & 31ULL);
+        const int rec_act = (rlen_eff > 1) ? 1 : 0;
+
+        int node = 1;
+        int sub_node = 1;
+        uint8_t decoded_b = 0;
+        float byte_sse_bits = 0.0f;
+
+        for (int k = 0; k < 8; ++k) {
+            if (k == 4) {
+                uint64_t hi_nib = (uint64_t)(node & 15) + 0xA5A5A5A5ULL;
+                for (int j = 0; j < N_NC; ++j) {
+                    uint64_t hl = hash_mix(h_nc[j], hi_nib);
+                    uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 4;
+                    uint8_t* ptr = nc_tab[j].data() + b0;
+                    blk_ptr[j] = ptr;
+                    uint8_t tag = (uint8_t)((hl >> 32) & 0xFFu);
+                    tag_nc[j] = (tag == 0) ? 1 : tag;
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(ptr, 1, 1);
+#endif
+                }
+                for (int j = 0; j < N_NC; ++j) {
+                    uint8_t* ptr = blk_ptr[j];
+                    if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+                }
+                sub_node = 1;
+            }
+
+            total_bits_cnt++;
+            alignas(32) float x[128];
+            for (int j = 0; j < N_NC; ++j) s_nc[j] = blk_ptr[j][sub_node];
+            const uint32_t i_o1 = ((uint32_t)prev1 << 8) | (uint32_t)node;
+            const uint8_t s_o1 = t_o1[i_o1];
+
+            // Tighter probability clamps (cmix-neif-2.0 proven: 3e-8 LM / 1e-6 others)
+            float p_lm = 0.5f;
+            if (step_has_lm) {
+                p_lm = clampf(lm_tree[2 * node + 1] / std::max(lm_tree[node], 1e-12f), 3e-8f, 1.0f - 3e-8f);
+                x[0] = lut->stretch(p_lm);
+            } else {
+                x[0] = 0.0f;
+            }
+            float p_pp = 0.5f;
+            if (has_ppmd || ppmd_logp_row != nullptr) {
+                p_pp = clampf(ppmd_tree[2 * node + 1] / std::max(ppmd_tree[node], 1e-12f), 1e-6f, 1.0f - 1e-6f);
+                x[1] = lut->stretch(p_pp);
+            } else {
+                x[1] = 0.0f;
+            }
+            x[2] = x[0] - x[1];
+            x[3] = x[0] * lmax;
+            if (step_has_fw) {
+                float p_fw = clampf(fw_tree[2 * node + 1] / std::max(fw_tree[node], 1e-12f), 1e-6f, 1.0f - 1e-6f);
+                x[4] = lut->stretch(p_fw);
+            } else {
+                x[4] = sm.predict_logit(19, s_nc[18]);
+            }
+            x[5] = 1.0f;
+
+            float best_mlog = 0.0f, second_mlog = 0.0f, short_mlog = 0.0f, long_mlog = 0.0f;
+            int best_mlen_bit = 0, second_mlen = 0, short_mlen = 0, long_mlen = 0;
+            for (int m = 0; m < 5; ++m) {
+                float ml = mat[m].bit_logit(k);
+                if (mat[m].bit_alive) {
+                    if (m < 2 && mat[m].len > short_mlen) { short_mlen = mat[m].len; short_mlog = ml; }
+                    if (m >= 2 && mat[m].len > long_mlen) { long_mlen = mat[m].len; long_mlog = ml; }
+                    if (mat[m].len > best_mlen_bit) {
+                        second_mlen = best_mlen_bit; second_mlog = best_mlog;
+                        best_mlen_bit = mat[m].len; best_mlog = ml;
+                    } else if (mat[m].len > second_mlen) {
+                        second_mlen = mat[m].len; second_mlog = ml;
+                    }
+                }
+            }
+            float wm_log = mat[5].bit_logit(k);
+            if (mat[5].bit_alive && mat[5].len > best_mlen_bit) {
+                second_mlen = best_mlen_bit; second_mlog = best_mlog;
+                best_mlen_bit = mat[5].len; best_mlog = wm_log;
+            } else if (mat[5].bit_alive && mat[5].len > second_mlen) {
+                second_mlen = mat[5].len; second_mlog = wm_log;
+            }
+
+            x[10] = best_mlog;
+            x[11] = sm.predict_logit(0, s_nc[0]);
+            x[12] = sm.predict_logit(1, s_nc[1]);
+            x[13] = sm.predict_logit(2, s_nc[2]);
+            x[14] = sm.predict_logit(3, s_nc[3]);
+            x[21] = sm.predict_logit(9, s_o1);
+            x[22] = sm.predict_logit(10, s_nc[9]);
+            x[23] = sm.predict_logit(11, s_nc[10]);
+            x[24] = sm.predict_logit(12, s_nc[11]);
+            x[27] = sm.predict_logit(15, s_nc[14]);
+            x[29] = gram.predict_bit_logit(k, *lut);
+
+            // Always evaluate ICMs so their bit_alive state stays strictly synced even on skipped bits!
+            float icm_logits[N_ICM];
+            for (int c = 0; c < N_ICM; ++c) icm_logits[c] = icm[c].predict_bit(k);
+
+            const bool skip_bit = adepth.evaluate(x, adaptive_tau, *lut);
+            float p_l0_eval = adepth.p;
+            float p_l1_eval = adepth.p;
+            float p_s1_eval = adepth.p;
+            float p_final = adepth.p;
+
+            alignas(32) float xt[128];
+            alignas(32) float z1_in[32];
+            int c0[M0];
+            int l1_ctx = 0, s1_ctx = 0, s2_ctx = 0, s3_ctx = 0, bu1 = 0, bu2 = 0, bu3 = 0;
+
+            if (skip_bit) {
+                skipped_bits_cnt++;
+                if (out_trace_feats) {
+                    float* tf = out_trace_feats + k * 32;
+                    for (int m = 0; m < 20; ++m) tf[m] = adepth.z;
+                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29];
+                    tf[24] = sm.predict_logit(16, s_nc[15]);
+                    tf[25] = (float)k * (1.0f / 7.0f); tf[26] = prev_bit_f;
+                    tf[27] = prev_surprise; tf[28] = lmax; tf[29] = lent * 0.125f;
+                    tf[30] = (float)best_mlen_bit * (1.0f / 16.0f);
+                    tf[31] = (prev1 >= 0x80) ? 1.0f : 0.0f;
+                    if (out_trace_skipped) out_trace_skipped[k] = 1;
+                }
+            } else {
+                // Phase B: Fill remaining lanes 6..127!
+                x[6]  = sm.predict_logit(20, s_nc[19]);
+                x[7]  = short_mlog;
+                x[8]  = long_mlog;
+                x[9]  = sm.predict_logit(21, s_nc[20]);
+                for (int j = 4; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
+                x[19] = wm_log;
+                x[20] = sm.predict_logit(8,  s_nc[8]);
+                x[25] = sm.predict_logit(13, s_nc[12]);
+                x[26] = sm.predict_logit(14, s_nc[13]);
+                x[28] = sm.predict_logit(16, s_nc[15]);
+                x[30] = sm.predict_logit(17, s_nc[16]);
+                x[31] = sm.predict_logit(18, s_nc[17]);
+                for (int j = 21; j < 52; ++j) x[11 + j] = sm.predict_logit(j + 1, s_nc[j]);
+                x[63] = second_mlog;
+                // Lanes 64..79: 16 True ICM models!
+                for (int c = 0; c < N_ICM; ++c) x[64 + c] = icm_logits[c];
+                // Lanes 80..127: 48 NEW V5 Orthogonal NC models (j = 52..99)!
+                for (int j = 52; j < N_NC; ++j) x[28 + j] = sm.predict_logit(j + 1, s_nc[j]);
+
+                precond.apply(x, xt);
+
+                const int agree = ((x[0] >= 0.0f) == (x[1] >= 0.0f)) ? 1 : 0;
+                const int icm_agree = ((x[65] >= 0.0f) == (x[1] >= 0.0f)) ? 1 : 0;
+                const int dis_bin = (std::fabs(x[2]) > 3.0f) ? 3 : ((std::fabs(x[2]) > 1.5f) ? 2 : ((std::fabs(x[2]) > 0.5f) ? 1 : 0));
+                const int ntop4 = (node < 16) ? node : (node >> (k - 3));
+                const int mb_now = (best_mlen_bit >= 12) ? 3 : ((best_mlen_bit >= 7) ? 2 : ((best_mlen_bit >= 4) ? 1 : 0));
+
+                c0[0]  = (k << 5) | (lm_cbin << 3) | prev_cls1;
+                c0[1]  = ((int)prev1 << 3) | k;
+                c0[2]  = ((ntop4 & 15) << 5) | (p1_c4 << 3) | (pp_cbin << 1) | agree;
+                c0[3]  = (mb_now << 6) | (k << 3) | (agree << 2) | p1_c4;
+                c0[4]  = (((int)br.top_type() << 6) | ((int)br.depth_bin() << 4) | (k << 1) | (best_mlen_bit > 0 ? 1 : 0)) & 511;
+                c0[5]  = (((int)wlen_bin << 7) | (prev_cls1 << 4) | (k << 1) | agree) & 511;
+                c0[6]  = ((int)col_bin << 7) | (pnl_c << 5) | (k << 2) | p1_c4;
+                c0[7]  = (prev_cls1 << 7) | ((prev_cls2 & 3) << 5) | ((prev_cls3 & 3) << 3) | k;
+                c0[8]  = (lm_t1_c << 6) | (lent_bin << 4) | (k << 1) | agree;
+                c0[9]  = (pp_cbin << 6) | ((best_mlen_bit > 0 ? 1 : 0) << 5) | (k << 2) | p1_c4;
+                c0[10] = (v15_zone << 6) | (k << 3) | prev_cls1;
+                c0[11] = ((gram.active ? 1 : 0) << 7) | ((int)(br.top_type() & 3) << 5) | (k << 2) | p1_c4;
+                c0[12] = ((int)prev2 << 2) | (k >> 1);
+                c0[13] = ((int)run_bin << 6) | (p1_c4 << 4) | (k << 1) | agree;
+                c0[14] = (dis_bin << 6) | (mb_now << 4) | (k << 1) | (lm_cbin >> 1);
+                c0[15] = k;
+                // 8 NEW V5 L0 mixer contexts (16..23)
+                c0[16] = (th_bin << 3) | k;                                            // 256: Article-title cluster x bit
+                c0[17] = (rec_act << 7) | (col_bin << 5) | (p1_c4 << 3) | k;          // 256: Table/record mode x bit
+                c0[18] = ((int)(prev3 & 63) << 3) | k;                                // 512: prev3 x bit
+                c0[19] = (icm_agree << 7) | (pp_cbin << 5) | (mb_now << 3) | k;       // 256: ICM-PPMd agreement x match
+                c0[20] = (v15_zone << 6) | (dsp_bin << 4) | (p1_c4 << 2) | (k >> 1);  // 256: Dict/word zone x dist_sp
+                c0[21] = (wt.in_multibyte_payload() ? 128 : 0) | ((prev1 & 15) << 3) | k; // 256: Multi-byte dict payload!
+                c0[22] = ((ntop4 & 15) << 5) | (prev_cls1 << 2) | mb_now;             // 512: Partial-byte tree x match
+                c0[23] = (lm_cbin << 6) | (pp_cbin << 4) | (mb_now << 2) | (k >> 1);  // 256: 3-way expert confidence!
+
+                std::memset(z1_in, 0, sizeof(z1_in));
+                float l0_sum = 0.0f, best_l0_abs = -1.0f, best_l0_z = 0.0f;
+                for (int m = 0; m < M0; ++m) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(&W0[(size_t)(row_off[m] + c0[m]) * 128], 0, 1);
+#endif
+                }
+                for (int m = 0; m < M0; ++m) {
+                    const float* wm = &W0[(size_t)(row_off[m] + c0[m]) * 128];
+                    float zm = clampf(dot128(wm, xt), -12.0f, 12.0f);
+                    z1_in[m] = zm;
+                    l0_sum += zm;
+                    if (std::fabs(zm) > best_l0_abs) { best_l0_abs = std::fabs(zm); best_l0_z = zm; }
+                }
+                p_l0_eval = lut->squash(l0_sum * (1.0f / (float)M0));
+
+                // Remaining 8 lanes of L1 input vector (24..31 -> exact 32-wide AVX2 dot32!)
+                z1_in[24] = x[0];
+                z1_in[25] = x[1];
+                z1_in[26] = x[10];
+                z1_in[27] = 1.0f;
+                z1_in[28] = clampf(std::fabs(x[2]), 0.0f, 8.0f);
+                z1_in[29] = lmax;
+                z1_in[30] = (float)k * (1.0f / 7.0f);
+                z1_in[31] = prev_err;
+
+                l1_ctx = (lm_cbin << 5) | (v15_zone << 3) | ((mb_now > 0 ? 1 : 0) << 2) | (k >> 1);
+                float* w1a = &W1_add[(size_t)l1_ctx * 32];
+                float z_l1 = dot32(W1_base, z1_in) + dot32(w1a, z1_in);
+
+                const float s4[4] = {x[0], x[1], x[10], best_l0_z};
+                float s_bay = bayes.predict(s4, *lut);
+                float z_bay = clampf(z_l1 + bayes.w_bay * s_bay, -15.5f, 15.5f);
+                p_l1_eval = lut->squash(z_bay);
+
+                // 3-Stage Context-Conditioned SSE + cmix-neif-2.0 proven 0.45*SSE + 0.55*L1 blend!
+                s1_ctx = (k << 5) | (lm_cbin << 3) | prev_cls1;
+                float z_sse1 = sse1.predict_and_prep(s1_ctx, z_bay, bu1, *lut, 0.35f);
+                p_s1_eval = lut->squash(z_sse1);
+
+                s2_ctx = ((ntop4 & 15) << 5) | (v15_zone << 3) | prev_cls1;
+                float z_sse2 = sse2.predict_and_prep(s2_ctx, z_sse1, bu2, *lut, 0.30f);
+
+                s3_ctx = ((int)(prev1 & 31) << 5) | (mb_now << 3) | k;
+                float z_sse3 = sse3.predict_and_prep(s3_ctx, z_sse2, bu3, *lut, 0.28f);
+
+                float z_blend = clampf(0.65f * z_sse3 + 0.35f * z_bay, -15.5f, 15.5f);
+                p_final = lut->squash(z_blend);
+
+                if (out_trace_feats) {
+                    float* tf = out_trace_feats + k * 32;
+                    for (int m = 0; m < 16; ++m) tf[m] = z1_in[m];
+                    tf[16] = z_l1; tf[17] = z_bay; tf[18] = z_sse2; tf[19] = z_blend;
+                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29]; tf[24] = x[64];
+                    tf[25] = (float)k * (1.0f / 7.0f); tf[26] = prev_bit_f;
+                    tf[27] = prev_surprise; tf[28] = lmax; tf[29] = lent * 0.125f;
+                    tf[30] = (float)best_mlen_bit * (1.0f / 16.0f);
+                    tf[31] = (prev1 >= 0x80) ? 1.0f : 0.0f;
+                    if (out_trace_skipped) out_trace_skipped[k] = 0;
+                }
+            }
+
+            // Symmetric Arithmetic Code / Decode!
+            int bit;
+            if (is_decode) {
+                bit = range_dec.decode_bit(p_final);
+            } else {
+                bit = (enc_byte >> (7 - k)) & 1;
+                if (range_enc.active) range_enc.encode_bit(p_final, bit);
+            }
+            decoded_b = (uint8_t)((decoded_b << 1) | bit);
+            if (out_trace_targets) out_trace_targets[k] = (uint8_t)bit;
+
+            if (!skip_bit) {
+                active_steps++;
+                // Longer cmix-neif-2.0 style learning-rate schedule
+                float decay = (active_steps < 4000000ULL) ? 1.0f :
+                              ((active_steps < 20000000ULL) ? 0.65f :
+                              ((active_steps < 80000000ULL) ? 0.35f : 0.22f));
+                const float e_bay = p_l1_eval - (float)bit;
+                const float lr1 = 0.0022f * decay;
+                bayes.update(bit, e_bay, lr1);
+                if (std::fabs(e_bay) > 0.004f) {
+                    const float lr1_ada = 0.022f * decay;
+                    update_w1_base_adagrad32(W1_base, G1_base, z1_in, e_bay, lr1_ada);
+                    axpy32_clamp(&W1_add[(size_t)l1_ctx * 32], z1_in, -lr1 * 0.65f * e_bay, 1.5f);
+                }
+                float* w1a = &W1_add[(size_t)l1_ctx * 32];
+                for (int m = 0; m < M0; ++m) {
+                    float e_local = lut->squash(z1_in[m]) - (float)bit;
+                    float w_eff = clampf(W1_base[m] + w1a[m], 0.04f, 1.5f);
+                    float e_e2e = 0.45f * e_local + 0.55f * e_bay * (w_eff * (float)M0 * 0.45f);
+                    float step = -kLr0[m] * decay * e_e2e;
+                    if (std::fabs(step) > 5e-5f) {
+                        axpy128_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 128], xt, step, 4.0f);
+                    }
+                }
+                sse1.update(s1_ctx, bu1, bit);
+                sse2.update(s2_ctx, bu2, bit);
+                sse3.update(s3_ctx, bu3, bit);
+            }
+
+            float pt_lm = bit ? p_lm : (1.0f - p_lm);
+            float pt_l0 = bit ? p_l0_eval : (1.0f - p_l0_eval);
+            float pt_l1 = bit ? p_l1_eval : (1.0f - p_l1_eval);
+            float pt_s1 = bit ? p_s1_eval : (1.0f - p_s1_eval);
+            float pt_fn = bit ? p_final : (1.0f - p_final);
+            lm_bits   += (double)lut->neg_log2(pt_lm);
+            l0_bits   += (double)lut->neg_log2(pt_l0);
+            l1_bits   += (double)lut->neg_log2(pt_l1);
+            sse1_bits += (double)lut->neg_log2(pt_s1);
+            float b_fin = lut->neg_log2(pt_fn);
+            sse2_bits += (double)b_fin;
+            byte_sse_bits += b_fin;
+
+            adepth.update(bit);
+            for (int m = 0; m < N_MAT; ++m) mat[m].bit_update(k, bit, *lut);
+            gram.perceive_bit(k, bit);
+            for (int c = 0; c < N_ICM; ++c) icm[c].update_bit(k, bit, *lut);
+
+            sm.update(9, s_o1, bit, *lut);
+            t_o1[i_o1] = sa->next[s_o1][bit];
+            for (int j = 0; j < N_NC; ++j) {
+                int sm_id = (j < 9) ? j : (j + 1);
+                sm.update(sm_id, s_nc[j], bit, *lut);
+                blk_ptr[j][sub_node] = sa->next[s_nc[j]][bit];
+            }
+
+            node = (node << 1) | bit;
+            sub_node = (sub_node << 1) | bit;
+            prev_bit_f = (float)bit;
+            prev_err = p_final - (float)bit;
+            prev_surprise = clampf(b_fin * 0.125f, 0.0f, 1.5f);
+        }
+
+        if (out_byte_bits) *out_byte_bits = byte_sse_bits;
+        const uint8_t true_b = decoded_b;
+
+        // End-of-Byte Updates (strictly causal!)
+#ifdef ENABLE_STREAM_PPMD
+        if (ppmd_live) {
+            ppmd_byte_ctx = true_b;
+            ppmd_live->Perceive(true_b);
+            ppmd_live->ByteUpdate();
+            const auto& pr = ppmd_live->BytePredict();
+            float mx = -1.0f;
+            int top1 = 0;
+            for (int j = 0; j < 256; ++j) {
+                float pv = pr[j];
+                ppmd_tree[256 + j] = pv;
+                if (pv > mx) { mx = pv; top1 = j; }
+            }
+            live_ppmd_pmax = mx;
+            live_ppmd_top1 = top1;
+            for (int j = 255; j >= 1; --j) ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
+        }
+#endif
+        for (int c = 0; c < N_ICM; ++c) icm[c].end_byte(true_b);
+        last_byte_after[lb_idx] = true_b;
+        last_byte_after2[lb2_idx] = true_b;
+
+        mat[0].byte_update(data, i, true_b, h_o4);
+        if (i >= 6) {
+            mat[1].byte_update(data, i, true_b, h_o6);
+            if (i >= 8) {
+                mat[2].byte_update(data, i, true_b, h_o8);
+                if (i >= 11) {
+                    mat[3].byte_update(data, i, true_b, h_o11);
+                    if (i >= 15) {
+                        uint64_t h15 = hash_mix(h_o14, data[i - 15]);
+                        mat[4].byte_update(data, i, true_b, h15);
+                    }
+                }
+            }
+        }
+        mat[5].byte_update(data, i, true_b, h_w1w2);
+
+        const bool in_mb = wt.in_multibyte_payload();
+        br.update(true_b, in_mb);
+        gram.byte_update(true_b, in_mb);
+        wt.update(true_b);
+        rec.update(i, true_b);
+
+        if (true_b == '\n') {
+            std::memcpy(prev_line, cur_line, 256);
+            std::memset(cur_line, 0, 256);
+            col_pos = 0; dist_nl = 0;
+        } else {
+            if (col_pos == 0) { prev_nl_byte2 = prev_nl_byte; prev_nl_byte = true_b; }
+            if (col_pos < 256) cur_line[col_pos] = true_b;
+            if (col_pos < 255) col_pos++;
+            if (dist_nl < 255) dist_nl++;
+        }
+        if (true_b >= 0x80) last_hi_byte = true_b;
+        if (true_b >= '0' && true_b <= '9') last_dig_byte = true_b;
+
+        int cur_cls = byte_class8(true_b);
+        if (cur_cls == prev_cls1) { if (run_len < 64) run_len++; }
+        else { run_len = 1; }
+        prev_cls6 = prev_cls5; prev_cls5 = prev_cls4; prev_cls4 = prev_cls3;
+        prev_cls3 = prev_cls2; prev_cls2 = prev_cls1; prev_cls1 = cur_cls;
+
+        i++;
+        return true_b;
+    }
+};
+
+}  // namespace b12v5

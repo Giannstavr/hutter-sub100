@@ -884,6 +884,8 @@ static inline void update_w1_base_adagrad(
 
 }  // namespace
 
+#include "b12v5_engine.hpp"
+
 // ============================================================================
 // Exported C API: B12 + B13 Unified Engine v2 + B14 AVX2 Continuous BITLSTM
 // ============================================================================
@@ -3247,6 +3249,231 @@ int verify_det_qgemm_self_test() {
     }
     for (int i = 0; i < M * N; ++i) { if (C_m7[i] != C_m1[i]) return 0; }
     return 1;
+}
+
+// ============================================================================
+// Exported C API: B12v5 (128-Lane AVX2 + 16-ICM + Indel-Match + Record Model)
+// ============================================================================
+void run_layer4_b12v5_stream_ppmd_ex(
+    const uint8_t* data,
+    int64_t n,
+    const uint16_t* lm_probs_u16,
+    const uint8_t* ppmd_logp_u8,
+    const uint16_t* fw_probs_u16,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    double* out_results,
+    int64_t trace_start_byte,
+    int64_t trace_n_bytes,
+    float* out_bit_feats,
+    uint8_t* out_bit_targets,
+    uint8_t* out_bit_skipped,
+    const char* out_ac_path,
+    const char* out_prelm_bits_path,
+    const char* out_ppmd_diag_path,
+    int64_t* out_ac_bytes
+) {
+    auto t0 = std::chrono::steady_clock::now();
+    std::unique_ptr<b12v5::B12V5Engine> eng(new b12v5::B12V5Engine());
+    eng->init(false, n, lm_probs_u16 != nullptr, stream_ppmd_order, stream_ppmd_mem_mb,
+              stream_ppmd_use_disk, adaptive_tau, table_bits, /*alloc_history=*/false);
+
+    if (out_ac_path && out_ac_path[0] != '\0') {
+        eng->range_enc.open(out_ac_path, n);
+    }
+    BufferedFileWriter prelm_bits_wr;
+    const bool write_prelm_bits = prelm_bits_wr.open(out_prelm_bits_path);
+    BufferedFileWriter ppmd_diag_wr;
+    const bool write_ppmd_diag = ppmd_diag_wr.open(out_ppmd_diag_path);
+
+    const bool show_prog = (n >= 10000000LL);
+    int64_t prog_step = (n >= 20) ? (n / 20) : n;
+    int64_t next_prog = prog_step;
+
+    for (int64_t idx = 0; idx < n; ++idx) {
+        if (write_ppmd_diag) {
+            float p_true_pp = (eng->has_ppmd || ppmd_logp_u8 != nullptr) ? eng->ppmd_tree[256 + data[idx]] : (1.0f / 256.0f);
+            float pp_b = eng->lut->neg_log2(clampf(p_true_pp, 1e-7f, 1.0f));
+            int q_pp = (int)(pp_b * 16.0f + 0.5f);
+            if (q_pp < 0) q_pp = 0;
+            if (q_pp > 127) q_pp = 127;
+            uint8_t hit_flag = ((eng->has_ppmd || ppmd_logp_u8 != nullptr) && eng->live_ppmd_top1 == (int)data[idx]) ? 0x80u : 0x00u;
+            ppmd_diag_wr.put_byte((uint8_t)(hit_flag | (uint8_t)q_pp));
+        }
+        const uint16_t* lrow = lm_probs_u16 ? (lm_probs_u16 + idx * 256) : nullptr;
+        const uint8_t* prow = ppmd_logp_u8 ? (ppmd_logp_u8 + idx * 256) : nullptr;
+        const uint16_t* frow = fw_probs_u16 ? (fw_probs_u16 + idx * 256) : nullptr;
+
+        float* tf = nullptr;
+        uint8_t* tt = nullptr;
+        uint8_t* ts = nullptr;
+        if (out_bit_feats && idx >= trace_start_byte && idx < trace_start_byte + trace_n_bytes) {
+            int64_t off = (idx - trace_start_byte) * 8;
+            tf = out_bit_feats + off * 32;
+            tt = out_bit_targets ? (out_bit_targets + off) : nullptr;
+            ts = out_bit_skipped ? (out_bit_skipped + off) : nullptr;
+        }
+        float b_bits = 0.0f;
+        eng->step_byte(data, data[idx], lrow, prow, frow, tf, tt, ts, write_prelm_bits ? &b_bits : nullptr);
+
+        if (write_prelm_bits) {
+            int qb = (int)(b_bits * 32.0f + 0.5f);
+            if (qb < 0) qb = 0;
+            if (qb > 255) qb = 255;
+            prelm_bits_wr.put_byte((uint8_t)qb);
+        }
+        if (show_prog && (idx + 1 >= next_prog || idx + 1 == n)) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double pct = 100.0 * (double)(idx + 1) / (double)n;
+            double bpb = eng->sse2_bits / (double)(idx + 1);
+            double kbps = ((double)(idx + 1) / 1024.0) / std::max(sec, 1e-6);
+            std::fprintf(stderr, "  [B12v5-128L] %5.1f%% (%lld/%lld B) | sse3=%.4f bpb | %.1f KB/s | %.1fs\n",
+                         pct, (long long)(idx + 1), (long long)n, bpb, kbps, sec);
+            std::fflush(stderr);
+            next_prog += prog_step;
+        }
+    }
+
+    int64_t ac_written = eng->range_enc.finish_and_close();
+    prelm_bits_wr.close();
+    ppmd_diag_wr.close();
+    if (out_ac_bytes) *out_ac_bytes = ac_written;
+
+    double denom = (n > 0) ? (double)n : 1.0;
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    out_results[0] = eng->lm_bits / denom;
+    out_results[1] = eng->l0_bits / denom;
+    out_results[2] = eng->l1_bits / denom;
+    out_results[3] = eng->sse1_bits / denom;
+    out_results[4] = eng->sse2_bits / denom;
+    out_results[5] = (double)eng->match_hits / denom;
+    out_results[6] = (double)eng->skipped_bits_cnt / std::max(1.0, (double)eng->total_bits_cnt);
+    out_results[7] = (double)eng->gram_active_cnt / denom;
+    out_results[8] = elapsed;
+}
+
+int64_t b12v5_decode_buffer_nolm(
+    const uint8_t* ac_buf,
+    int64_t ac_len,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    uint8_t* out_buf,
+    int64_t out_cap
+) {
+    if (!ac_buf || ac_len < 20 || !out_buf) return -1;
+    if (ac_buf[0] != 'B' || ac_buf[1] != '1' || ac_buf[2] != '2' || ac_buf[3] != 'V' || ac_buf[4] != '4') return -2;
+    uint64_t rn = 0;
+    std::memcpy(&rn, ac_buf + 8, 8);
+    if ((int64_t)rn > out_cap) return -3;
+    std::unique_ptr<b12v5::B12V5Engine> eng(new b12v5::B12V5Engine());
+    eng->init(true, (int64_t)rn, false, stream_ppmd_order, stream_ppmd_mem_mb,
+              stream_ppmd_use_disk, adaptive_tau, table_bits, /*alloc_history=*/false);
+    eng->dec_payload.assign(ac_buf + 16, ac_buf + ac_len);
+    eng->range_dec.init(eng->dec_payload.data(), eng->dec_payload.size());
+    for (int64_t idx = 0; idx < (int64_t)rn; ++idx) {
+        out_buf[idx] = eng->step_byte(out_buf, 0, nullptr, nullptr, nullptr);
+    }
+    return (int64_t)rn;
+}
+
+void* b12v5_session_create_enc(
+    const char* out_ac_path,
+    int64_t expected_n,
+    int has_lm_mode,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits
+) {
+    auto* s = new b12v5::B12V5Engine();
+    s->init(false, expected_n, has_lm_mode != 0, stream_ppmd_order, stream_ppmd_mem_mb,
+            stream_ppmd_use_disk, adaptive_tau, table_bits, /*alloc_history=*/true);
+    if (out_ac_path && out_ac_path[0] != '\0') {
+        s->range_enc.open(out_ac_path, expected_n);
+    }
+    return (void*)s;
+}
+
+void* b12v5_session_create_dec(
+    const uint8_t* ac_buf,
+    int64_t ac_len,
+    int has_lm_mode,
+    int stream_ppmd_order,
+    int stream_ppmd_mem_mb,
+    int stream_ppmd_use_disk,
+    float adaptive_tau,
+    int table_bits,
+    int64_t* out_raw_n
+) {
+    if (!ac_buf || ac_len < 20) return nullptr;
+    if (ac_buf[0] != 'B' || ac_buf[1] != '1' || ac_buf[2] != '2' || ac_buf[3] != 'V' || ac_buf[4] != '4') return nullptr;
+    uint64_t rn = 0;
+    std::memcpy(&rn, ac_buf + 8, 8);
+    if (out_raw_n) *out_raw_n = (int64_t)rn;
+    auto* s = new b12v5::B12V5Engine();
+    s->init(true, (int64_t)rn, has_lm_mode != 0, stream_ppmd_order, stream_ppmd_mem_mb,
+            stream_ppmd_use_disk, adaptive_tau, table_bits, /*alloc_history=*/true);
+    s->dec_payload.assign(ac_buf + 16, ac_buf + ac_len);
+    s->range_dec.init(s->dec_payload.data(), s->dec_payload.size());
+    return (void*)s;
+}
+
+void b12v5_session_peek_ppmd(void* handle, int* out_top1, float* out_pmax) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s) return;
+    if (out_top1) *out_top1 = s->live_ppmd_top1;
+    if (out_pmax) *out_pmax = s->live_ppmd_pmax;
+}
+
+int b12v5_session_draft_k(void* handle, int k, uint8_t* out_bytes, float* out_conf) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s) return 0;
+    return s->draft_k(k, out_bytes, out_conf);
+}
+
+int b12v5_session_encode_byte_ex(void* handle, uint8_t true_b, const uint16_t* lm_row_u16, const uint16_t* fw_row_u16) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s) return -1;
+    uint8_t b = s->step_byte(s->history.data(), true_b, lm_row_u16, nullptr, fw_row_u16);
+    s->history.push_back(b);
+    return (int)b;
+}
+
+int b12v5_session_decode_byte_ex(void* handle, const uint16_t* lm_row_u16, const uint16_t* fw_row_u16) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s) return -1;
+    uint8_t b = s->step_byte(s->history.data(), 0, lm_row_u16, nullptr, fw_row_u16);
+    s->history.push_back(b);
+    return (int)b;
+}
+
+void b12v5_session_get_stats(void* handle, double* out_stats) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s || !out_stats) return;
+    out_stats[0] = (double)s->i;
+    out_stats[1] = s->sse2_bits;
+    out_stats[2] = s->lm_bits;
+    out_stats[3] = (double)s->skipped_bits_cnt;
+    out_stats[4] = (double)s->total_bits_cnt;
+    out_stats[5] = (double)s->lm_gated_bytes;
+}
+
+int64_t b12v5_session_finish_enc(void* handle) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    if (!s) return 0;
+    return s->range_enc.finish_and_close();
+}
+
+void b12v5_session_destroy(void* handle) {
+    auto* s = (b12v5::B12V5Engine*)handle;
+    delete s;
 }
 
 }  // extern "C"
