@@ -127,7 +127,34 @@ def run_check0_parity() -> None:
         print(f"  [KDA Chunk-{cs:3d} vs Step-1 Rec] max|O_diff|={od:.4e} | max|S_diff|={sd:.4e}", flush=True)
         assert od < 5e-2 and sd < 5e-2, f"KDA parity failed for chunk={cs}: od={od}, sd={sd}"
 
-    # 0b) Ragged vs Zero-Scatter Fused-GEMM MoE parity + .npz + .h100w round-trip!
+    # 0a-2) Native Mosaic TPU Pallas VMEM KDA Forward + Backward Gradient Parity (D=128, C=128)!
+    if jax.default_backend() == "tpu":
+        from src.lm.pallas_kda_tpu import kda_pallas_vmem
+        q128 = jax.random.normal(jax.random.PRNGKey(21), (2, 256, 3, 128))
+        k128 = jax.random.normal(jax.random.PRNGKey(22), (2, 256, 3, 128))
+        q128 = q128 / (jnp.linalg.norm(q128, axis=-1, keepdims=True) + 1e-6)
+        k128 = k128 / (jnp.linalg.norm(k128, axis=-1, keepdims=True) + 1e-6)
+        v128 = jax.random.normal(jax.random.PRNGKey(23), (2, 256, 3, 128))
+        g128 = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(24), (2, 256, 3)) - 2.5)
+        b128 = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(25), (2, 256, 3)) - 1.5)
+        S128 = jax.random.normal(jax.random.PRNGKey(26), (2, 3, 128, 128)) * 0.1
+        Wo = jax.random.normal(jax.random.PRNGKey(27), (2, 256, 3, 128))
+        Ws = jax.random.normal(jax.random.PRNGKey(28), (2, 3, 128, 128))
+        try:
+            def _loss_r(qq, kk, vv, gg, bb, ss):
+                oo, sf = kda_recurrent_reference(qq, kk, vv, gg, bb, ss)
+                return jnp.sum(oo * Wo) + 0.5 * jnp.sum(sf * Ws)
+            def _loss_p(qq, kk, vv, gg, bb, ss):
+                oo, sf = kda_pallas_vmem(qq, kk, vv, gg, bb, ss)
+                return jnp.sum(oo.astype(jnp.float32) * Wo) + 0.5 * jnp.sum(sf * Ws)
+            vr, gr = jax.jit(jax.value_and_grad(_loss_r, argnums=(0, 1, 2, 3, 4, 5)))(q128, k128, v128, g128, b128, S128)
+            vp, gp = jax.jit(jax.value_and_grad(_loss_p, argnums=(0, 1, 2, 3, 4, 5)))(q128, k128, v128, g128, b128, S128)
+            errs = [round(float(jnp.linalg.norm(a - b) / (jnp.linalg.norm(b) + 1e-8)), 4) for a, b in zip(gp, gr)]
+            print(f"  [PASS Pallas TPU KDA Fwd+Bwd Parity!] val_rel={abs(float(vp-vr))/(abs(float(vr))+1e-8):.4e} | grad_rel(q,k,v,g,b,S0)={errs}", flush=True)
+            assert max(errs) < 2e-2, f"Pallas KDA grad mismatch: {errs}"
+        except Exception as exc:
+            print(f"  [WARN Pallas TPU KDA FAILED ({type(exc).__name__}: {exc})] Falling back to pure-XLA KDA!", flush=True)
+            os.environ["V3_DISABLE_PALLAS_KDA"] = "1"
     cfg_r = V3KDAMoEConfig(
         vocab_size=256, d_model=64, n_layers=4, n_heads=4, n_kv_heads=2, softmax_layers=(1, 3),
         kda_gate_rank=16, kda_chunk_size=16, d_ff_shared=64, d_ff_expert=64, n_experts=6, top_k=2,

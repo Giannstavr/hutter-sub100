@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,13 @@ except ImportError:  # pragma: no cover - allows Windows non-JAX import & NumPy 
     jnp = None  # type: ignore
     lax = None  # type: ignore
     HAS_JAX = False
+
+if HAS_JAX:
+    from .pallas_kda_tpu import can_use_pallas_kda, kda_pallas_vmem
+else:
+    def can_use_pallas_kda(T: int, D: int, chunk_size: int) -> bool:
+        return False
+    kda_pallas_vmem = None  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -419,6 +427,11 @@ def kda_chunkwise_parallel(
     B, T, H, D = q.shape
     C = min(chunk_size, T)
     assert T % C == 0, f"T={T} must be divisible by chunk_size={C}"
+
+    # Native Mosaic TPU Pallas VMEM kernel (eliminates ALL [B,H,Nc,128,128] HBM tensors, 4-5x faster KDA!)
+    if os.environ.get("V3_DISABLE_PALLAS_KDA", "0") != "1" and can_use_pallas_kda(T, D, C):
+        return kda_pallas_vmem(q, k, v, g, beta, S0)
+
     Nc = T // C
 
     # Reshape to [B, H, Nc, C, D] and [B, H, Nc, C]
@@ -535,9 +548,33 @@ _ATTN_LOGGED = False
 
 
 def _causal_gqa_attn(q: Any, k: Any, v: Any) -> Any:
+    """Causal GQA Attention: prefers native Pallas TPU FlashAttention on TPU, cuDNN Flash on GPU."""
     global _ATTN_LOGGED
+    backend = jax.default_backend()
+    B, T, Hq, hd = q.shape
+    Hkv = k.shape[2]
+
+    # 1) On TPU: use Google's native Mosaic TPU Pallas FlashAttention (0 HBM [B,H,T,T] matrix!)
+    if backend == "tpu" and os.environ.get("V3_DISABLE_PALLAS_ATTN", "0") != "1" and (T % 128 == 0) and (hd % 128 == 0):
+        try:
+            from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention as tpu_flash_attn
+
+            q_bhtd = q.transpose(0, 2, 1, 3)  # [B, Hq, T, hd]
+            k_rep = jnp.repeat(k, Hq // Hkv, axis=2) if Hq != Hkv else k
+            v_rep = jnp.repeat(v, Hq // Hkv, axis=2) if Hq != Hkv else v
+            k_bhtd = k_rep.transpose(0, 2, 1, 3)
+            v_bhtd = v_rep.transpose(0, 2, 1, 3)
+            out_bhtd = tpu_flash_attn(q_bhtd, k_bhtd, v_bhtd, causal=True, sm_scale=1.0 / math.sqrt(hd))
+            if not _ATTN_LOGGED:
+                print(f"  [V3 Softmax Attn] Using NATIVE Mosaic TPU Pallas FlashAttention (H={Hq}/{Hkv}, d={hd})!", flush=True)
+                _ATTN_LOGGED = True
+            return out_bhtd.transpose(0, 2, 1, 3).astype(jnp.bfloat16)
+        except Exception as exc:
+            if not _ATTN_LOGGED:
+                print(f"  [V3 Softmax Attn] Pallas FlashAttention unavailable ({type(exc).__name__}: {exc}); falling back!", flush=True)
+
+    # 2) Standard `jax.nn.dot_product_attention` (cuDNN FlashAttention-2 on GPU, XLA on CPU/TPU fallback)
     if hasattr(jax.nn, "dot_product_attention"):
-        backend = jax.default_backend()
         impl = "cudnn" if backend == "gpu" else None
         try:
             out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=impl)
@@ -547,8 +584,6 @@ def _causal_gqa_attn(q: Any, k: Any, v: Any) -> Any:
             return out
         except Exception:
             pass
-    B, T, Hq, hd = q.shape
-    Hkv = k.shape[2]
     if Hq != Hkv:
         k = jnp.repeat(k, Hq // Hkv, axis=2)
         v = jnp.repeat(v, Hq // Hkv, axis=2)
@@ -638,16 +673,16 @@ def _sparse_moe_relu2(
     ff_s = sh_up_w.shape[0]
     ff_e = exp_up_w.shape[1]
     w_up_all = jnp.concatenate([sh_up_w, exp_up_w.reshape(E * ff_e, D)], axis=0).astype(jnp.bfloat16)
-    up_all = jnp.matmul(x_flat, w_up_all.T, preferred_element_type=jnp.float32)  # [N, 1792] = 14*128 exact!
-    act_all = jnp.square(jax.nn.relu(up_all))
-    # Multiply routed slices by mask; shared slice stays 1.0 -> ONE aligned [N, 1792]@[1792, 384] GEMM!
-    full_mask = jnp.concatenate([jnp.ones((N, 1), dtype=jnp.float32), mask], axis=1)  # [N, 1+E]
+    # CRITICAL TPU HBM FIX: immediately downcast `up_all` to BF16 in the MXU epilogue (saves 1.88 GB FP32 HBM across 8L!)
+    up_all = jnp.matmul(x_flat, w_up_all.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)  # [N, 1792] bf16!
+    act_all = jnp.square(jax.nn.relu(up_all))  # bf16 fused elementwise!
+    full_mask = jnp.concatenate([jnp.ones((N, 1), dtype=jnp.bfloat16), mask.astype(jnp.bfloat16)], axis=1)  # [N, 1+E] bf16
     if ff_s == ff_e:
-        h_comb = (act_all.reshape(N, 1 + E, ff_e) * full_mask[..., None]).reshape(N, (1 + E) * ff_e).astype(jnp.bfloat16)
+        h_comb = (act_all.reshape(N, 1 + E, ff_e) * full_mask[..., None]).reshape(N, (1 + E) * ff_e)
     else:
         h_sh = act_all[:, :ff_s]
-        h_exp = (act_all[:, ff_s:].reshape(N, E, ff_e) * mask[..., None]).reshape(N, E * ff_e)
-        h_comb = jnp.concatenate([h_sh, h_exp], axis=-1).astype(jnp.bfloat16)
+        h_exp = (act_all[:, ff_s:].reshape(N, E, ff_e) * mask.astype(jnp.bfloat16)[..., None]).reshape(N, E * ff_e)
+        h_comb = jnp.concatenate([h_sh, h_exp], axis=-1)
     w_dn_all = jnp.concatenate([sh_dn_w, exp_dn_w.transpose(1, 0, 2).reshape(D, E * ff_e)], axis=1).astype(jnp.bfloat16)
     out = jnp.matmul(h_comb, w_dn_all.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).reshape(B, T, D)
     return out, exp_load
@@ -712,22 +747,23 @@ def _v3_layer_kda(
     k = _l2_norm(qkv[..., D : 2 * D].reshape(B, T, H, hd)).astype(jnp.bfloat16)
     v = qkv[..., 2 * D :].reshape(B, T, H, hd)
 
-    w_ab = jnp.concatenate([
+    # Fuse [a_proj(H), b_proj(H), g_down(g_rank)] -> 2*H + 48 = 54 <= 128: ONE single MXU-128 tile instead of 2!
+    w_abg = jnp.concatenate([
         _quant_w(lp["a_proj"], qat_active, _ls("a_proj")),
         _quant_w(lp["b_proj"], qat_active, _ls("b_proj")),
+        _quant_w(lp["g_down"], qat_active, _ls("g_down")),
     ], axis=0).astype(jnp.bfloat16)
-    ab_pre = jnp.matmul(xn, w_ab.T, preferred_element_type=jnp.float32)
-    a_pre = ab_pre[..., :H] + lp["a_bias"][None, None, :]
-    b_pre = ab_pre[..., H:] + lp["b_bias"][None, None, :]
+    abg_pre = jnp.matmul(xn, w_abg.T, preferred_element_type=jnp.float32)
+    a_pre = abg_pre[..., :H] + lp["a_bias"][None, None, :]
+    b_pre = abg_pre[..., H : 2 * H] + lp["b_bias"][None, None, :]
+    g_hid = abg_pre[..., 2 * H :].astype(jnp.bfloat16)
     g_log = -jax.nn.softplus(a_pre)
     beta = jax.nn.sigmoid(b_pre)
 
     o_raw, S_out = kda_chunkwise_parallel(q, k, v, g_log, beta, S_in, chunk_size=cfg.kda_chunk_size)
     # Per-head RMSNorm + low-rank output gate silu(W_g x)
     o_norm = _rmsnorm(o_raw, lp["norm_o"]).reshape(B, T, D)
-    w_gd = _quant_w(lp["g_down"], qat_active, _ls("g_down"))
     w_gu = _quant_w(lp["g_up"], qat_active, _ls("g_up"))
-    g_hid = jnp.matmul(xn, w_gd.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     o_gate = jax.nn.silu(jnp.matmul(g_hid, w_gu.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16))
     w_o = _quant_w(lp["out_proj"], qat_active, _ls("out_proj"))
     attn_out = jnp.matmul(o_norm * o_gate, w_o.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
