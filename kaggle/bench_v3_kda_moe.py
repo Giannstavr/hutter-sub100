@@ -115,7 +115,7 @@ def run_check0_parity() -> None:
     S0 = jax.random.normal(jax.random.PRNGKey(6), (B, H, D, D)) * 0.1
 
     o_ref, s_ref = jax.jit(kda_recurrent_reference)(q, k, v, g, beta, S0)
-    for cs in (64, 128):
+    for cs in (32, 64, 128):
         o_ch, s_ch = jax.jit(lambda qq, kk, vv, gg, bb, ss: kda_chunkwise_parallel(qq, kk, vv, gg, bb, ss, chunk_size=cs))(
             q, k, v, g, beta, S0
         )
@@ -298,7 +298,7 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
     g = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B, T, H), dtype=jnp.float32) - 2.5)
     beta = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B, T, H), dtype=jnp.float32) - 1.5)
     S0 = jnp.zeros((B, H, D, D), dtype=jnp.float32)
-    for cs in (64, 128):
+    for cs in (32, 64, 128):
         _time_fn(
             f"KDA_Core_C{cs:3d} (1L fwd+bwd)",
             jax.grad(lambda qq, kk, vv, gg, bb: jnp.sum(kda_chunkwise_parallel(qq, kk, vv, gg, bb, S0, chunk_size=cs)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
@@ -391,10 +391,10 @@ def main() -> None:
     suite = [
         ("V3_E6_dns_c64_norem",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
         ("V3_E6_dns_c128_norem",  V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
-        ("V3_E6_rag_c128_norem",  V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="ragged"), bs_base, sc, False, True),
+        ("V3_E6_dns_c64_b64",     V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_big,  sc, False, True),
         ("V3_E6_dns_c128_b64",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_big,  sc, False, True),
-        ("V3_E6_dns_c64_b64_rem", V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=True,  moe_mode="dense"),  bs_big,  sc, False, True),
-        ("V3_E4_dns_c128_norem",  V3KDAMoEConfig(n_experts=4, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
+        ("V3_E4_dns_c64_norem",   V3KDAMoEConfig(n_experts=4, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
+        ("V3_E6_S2_RDQAT_c64",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_base, sc, True,  False),
         ("V3_E6_S2_RDQAT_c128",   V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, True,  False),
     ]
     results = []
