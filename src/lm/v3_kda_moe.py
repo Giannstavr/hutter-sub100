@@ -49,11 +49,12 @@ except ImportError:  # pragma: no cover - allows Windows non-JAX import & NumPy 
     HAS_JAX = False
 
 if HAS_JAX:
-    from .pallas_kda_tpu import can_use_pallas_kda, kda_pallas_vmem
+    from .pallas_kda_tpu import can_use_pallas_kda, kda_pallas_vmem, kda_pallas_vmem_packed
 else:
     def can_use_pallas_kda(T: int, D: int, chunk_size: int) -> bool:
         return False
     kda_pallas_vmem = None  # type: ignore
+    kda_pallas_vmem_packed = None  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -784,10 +785,6 @@ def _v3_layer_kda(
         conv_out = conv_in if conv_in is not None else jnp.zeros((B, 1, 3 * D), dtype=jnp.bfloat16)
 
     qkv = jax.nn.silu(qkv).astype(jnp.bfloat16)
-    # ZERO TPU `(3, 128) -> (8, 128)` sublane bloat: go directly to `[B, H, T, 128]` (minor dims `(1024, 128)` = 0% pad!)
-    q_bhtd = _l2_norm(qkv[..., :D].reshape(B, T, H, hd).transpose(0, 2, 1, 3)).astype(jnp.bfloat16)
-    k_bhtd = _l2_norm(qkv[..., D : 2 * D].reshape(B, T, H, hd).transpose(0, 2, 1, 3)).astype(jnp.bfloat16)
-    v_bhtd = qkv[..., 2 * D :].reshape(B, T, H, hd).transpose(0, 2, 1, 3)
 
     # Fuse [a_proj(H), b_proj(H), g_down(g_rank)] -> 2*H + 48 = 54 <= 128: ONE single MXU-128 tile instead of 2!
     w_abg = jnp.concatenate([
@@ -803,9 +800,18 @@ def _v3_layer_kda(
     g_log_mt = -jax.nn.softplus(a_mt)
     beta_mt = jax.nn.sigmoid(b_mt)
 
-    o_bhtd, S_out = kda_chunkwise_parallel(
-        q_bhtd, k_bhtd, v_bhtd, g_log_mt, beta_mt, S_in, chunk_size=cfg.kda_chunk_size, bhtd=True
-    )
+    if os.environ.get("V3_DISABLE_PALLAS_KDA", "0") != "1" and can_use_pallas_kda(T, hd, min(cfg.kda_chunk_size, T)):
+        # ZERO-COPY PACKED ENTRY + VMEM-FUSED L2-NORM: ONE single reshape+transpose directly to [M, Nc, 384, 128]!
+        Nc = T // 128
+        qkv_p = qkv.reshape(B, Nc, 128, 3, H, 128).transpose(0, 4, 1, 3, 2, 5).reshape(B * H, Nc, 384, 128)
+        o_bhtd, S_out = kda_pallas_vmem_packed(qkv_p, g_log_mt, beta_mt, S_in, B=B, H=H, fuse_l2_norm=True)
+    else:
+        q_bhtd = _l2_norm(qkv[..., :D].reshape(B, T, H, hd).transpose(0, 2, 1, 3)).astype(jnp.bfloat16)
+        k_bhtd = _l2_norm(qkv[..., D : 2 * D].reshape(B, T, H, hd).transpose(0, 2, 1, 3)).astype(jnp.bfloat16)
+        v_bhtd = qkv[..., 2 * D :].reshape(B, T, H, hd).transpose(0, 2, 1, 3)
+        o_bhtd, S_out = kda_chunkwise_parallel(
+            q_bhtd, k_bhtd, v_bhtd, g_log_mt, beta_mt, S_in, chunk_size=cfg.kda_chunk_size, bhtd=True
+        )
     # Per-head RMSNorm directly in zero-pad `[B, H, T, 128]` -> straight to `[B, T, D]`!
     o_norm = _rmsnorm(o_bhtd, lp["norm_o"]).transpose(0, 2, 1, 3).reshape(B, T, D)
     w_gu = _quant_w(lp["g_up"], qat_active, _ls("g_up"))

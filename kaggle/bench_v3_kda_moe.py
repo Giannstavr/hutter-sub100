@@ -142,15 +142,17 @@ def run_check0_parity() -> None:
         Ws = jax.random.normal(jax.random.PRNGKey(28), (2, 3, 128, 128))
         try:
             def _loss_r(qq, kk, vv, gg, bb, ss):
-                oo, sf = kda_recurrent_reference(qq, kk, vv, gg, bb, ss)
+                qn = qq / jnp.sqrt(jnp.sum(qq * qq, axis=-1, keepdims=True) + 1e-6)
+                kn = kk / jnp.sqrt(jnp.sum(kk * kk, axis=-1, keepdims=True) + 1e-6)
+                oo, sf = kda_recurrent_reference(qn, kn, vv, gg, bb, ss)
                 return jnp.sum(oo * Wo) + 0.5 * jnp.sum(sf * Ws)
             def _loss_p(qq, kk, vv, gg, bb, ss):
-                oo, sf = kda_pallas_vmem(qq, kk, vv, gg, bb, ss)
+                oo, sf = kda_pallas_vmem(qq, kk, vv, gg, bb, ss, fuse_l2_norm=True)
                 return jnp.sum(oo.astype(jnp.float32) * Wo) + 0.5 * jnp.sum(sf * Ws)
             vr, gr = jax.jit(jax.value_and_grad(_loss_r, argnums=(0, 1, 2, 3, 4, 5)))(q128, k128, v128, g128, b128, S128)
             vp, gp = jax.jit(jax.value_and_grad(_loss_p, argnums=(0, 1, 2, 3, 4, 5)))(q128, k128, v128, g128, b128, S128)
             errs = [round(float(jnp.linalg.norm(a - b) / (jnp.linalg.norm(b) + 1e-8)), 4) for a, b in zip(gp, gr)]
-            print(f"  [PASS Pallas TPU KDA Fwd+Bwd Parity!] val_rel={abs(float(vp-vr))/(abs(float(vr))+1e-8):.4e} | grad_rel(q,k,v,g,b,S0)={errs}", flush=True)
+            print(f"  [PASS Pallas TPU KDA+L2 Fwd+Bwd Parity!] val_rel={abs(float(vp-vr))/(abs(float(vr))+1e-8):.4e} | grad_rel(q,k,v,g,b,S0)={errs}", flush=True)
             assert max(errs) < 2e-2, f"Pallas KDA grad mismatch: {errs}"
         except Exception as exc:
             print(f"  [WARN Pallas TPU KDA FAILED ({type(exc).__name__}: {exc})] Falling back to pure-XLA KDA!", flush=True)
@@ -321,24 +323,23 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
         ms = ((time.perf_counter() - t0) / n_it) * 1000.0
         print(f"  {name:<38s} | {ms:6.2f} ms (x{mult} = {ms*mult:6.2f} ms/step)", flush=True)
 
-    # 1) KDA Core V3: sweep Multi-Head ILP bm=1, 2, 4 on H=3xd128!
-    from src.lm.pallas_kda_tpu import kda_pallas_vmem
-    q3 = jax.random.normal(jax.random.PRNGKey(1), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
-    k3 = jax.random.normal(jax.random.PRNGKey(2), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
-    v3 = jax.random.normal(jax.random.PRNGKey(3), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
+    # 1) KDA Core V4: sweep Full-ILP (Fwd+Bwd!) bm=2, 4, 8 on direct packed [M,Nc,384,128] + VMEM L2-norm!
+    from src.lm.pallas_kda_tpu import kda_pallas_vmem_packed
+    Nc_p = T // 128
+    qkv_pk = jax.random.normal(jax.random.PRNGKey(1), (B * 3, Nc_p, 384, 128), dtype=jnp.bfloat16) * 0.1
     g3 = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B * 3, T), dtype=jnp.float32) - 2.5)
     b3 = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B * 3, T), dtype=jnp.float32) - 1.5)
     S3 = jnp.zeros((B, 3, 128, 128), dtype=jnp.float32)
-    for bm_k in (1, 2, 4):
+    for bm_k in (2, 4, 8):
         try:
             _time_fn(
-                f"KDA_Core_V3_bm{bm_k} H3xd128 (1L fwd+bwd)",
-                jax.grad(lambda qq, kk, vv, gg, bb, _bm=bm_k: jnp.sum(kda_pallas_vmem(qq, kk, vv, gg, bb, S3, bhtd=True, bm=_bm)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
-                q3, k3, v3, g3, b3,
+                f"KDA_Core_V4_bm{bm_k}+L2 H3xd128 (fwd+bwd)",
+                jax.grad(lambda qp, gg, bb, _bm=bm_k: jnp.sum(kda_pallas_vmem_packed(qp, gg, bb, S3, B=B, H=3, fuse_l2_norm=True, bm=_bm)[0].astype(jnp.float32)), argnums=(0, 1, 2)),
+                qkv_pk, g3, b3,
                 mult=6,
             )
         except Exception as exc:
-            print(f"  KDA_Core_V3_bm{bm_k:<23d} | FAIL ({type(exc).__name__}: {exc})", flush=True)
+            print(f"  KDA_Core_V4_bm{bm_k:<23d} | FAIL ({type(exc).__name__}: {exc})", flush=True)
 
     # 2) Softmax GQA Attn: Pallas B512 (default!) vs B1024 vs XLA!
     qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, 3, 128), dtype=jnp.bfloat16) * 0.1
