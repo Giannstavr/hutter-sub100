@@ -812,18 +812,19 @@ def main() -> None:
     ap.add_argument("--vocab-size", type=int, default=4096)
     ap.add_argument("--d-model", type=int, default=384)
     ap.add_argument("--n-layers", type=int, default=8)
-    ap.add_argument("--n-heads", type=int, default=6)
-    ap.add_argument("--n-kv-heads", type=int, default=2)
+    ap.add_argument("--n-heads", type=int, default=3, help="3 heads x d_h=128 (2x KDA associative memory + 100%% MXU-128 aligned!)")
+    ap.add_argument("--n-kv-heads", type=int, default=1)
     ap.add_argument("--kda-gate-rank", type=int, default=48)
     ap.add_argument("--conv-kernel", type=int, default=4)
-    ap.add_argument("--kda-chunk-size", type=int, default=64)
+    ap.add_argument("--kda-chunk-size", type=int, default=128)
     ap.add_argument("--d-ff-shared", type=int, default=256)
     ap.add_argument("--d-ff-expert", type=int, default=256)
     ap.add_argument("--n-experts", type=int, default=6)
     ap.add_argument("--top-k", type=int, default=2)
     ap.add_argument("--moe-mode", type=str, default="auto", choices=["auto", "ragged", "dense"])
     ap.add_argument("--ctx-len", type=int, default=1024)
-    ap.add_argument("--no-remat", action="store_true")
+    ap.add_argument("--remat", action="store_true", help="Enable gradient checkpointing (default False: fits in TPU v5e-1 16GB HBM!)")
+    ap.add_argument("--no-remat", action="store_true", help="Alias (default is already no-remat)")
     ap.add_argument("--no-attnres", action="store_true")
     ap.add_argument("--no-mtp2", action="store_true")
     ap.add_argument("--mtp2-weight", type=float, default=0.30)
@@ -951,7 +952,7 @@ def main() -> None:
         top_k=args.top_k,
         moe_mode=args.moe_mode,
         ctx_len=args.ctx_len,
-        use_remat=not args.no_remat,
+        use_remat=bool(args.remat and not args.no_remat),
         use_attnres=not args.no_attnres,
         use_mtp2=not args.no_mtp2,
         mtp2_weight=args.mtp2_weight,
@@ -968,14 +969,14 @@ def main() -> None:
     s2_resume_meta: dict[str, Any] | None = None
     if args.stage2_ckpt and Path(args.stage2_ckpt).exists():
         s2_init, cfg_loaded, s2_resume_meta = load_v3_checkpoint_npz(Path(args.stage2_ckpt))
-        cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": not args.no_remat, "moe_mode": args.moe_mode})
+        cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": bool(args.remat and not args.no_remat), "moe_mode": args.moe_mode})
         print(f"[Stage 1 SKIPPED] Resuming Stage 2 directly from {args.stage2_ckpt}!", flush=True)
         summary["stage1"] = {"skipped_for_stage2_resume": str(args.stage2_ckpt)}
     elif args.only_stage2:
         s1_path = Path(args.stage1_ckpt) if args.stage1_ckpt else (ckpt_dir / "stage1_bf16_best.npz")
         assert s1_path.exists(), f"Missing Stage 1 checkpoint for --only-stage2: {s1_path}"
         best_s1_params, cfg_loaded, s1_meta = load_v3_checkpoint_npz(s1_path)
-        cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": not args.no_remat, "moe_mode": args.moe_mode})
+        cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": bool(args.remat and not args.no_remat), "moe_mode": args.moe_mode})
         print(f"[Stage 1 SKIPPED] Loaded best BF16 checkpoint from {s1_path} (hyb_bpb={s1_meta.get('train_tail_hyb_bpb')})", flush=True)
         summary["stage1"] = {"loaded_from": str(s1_path), "meta": s1_meta}
         s2_init = init_v3_lsq_log_scales(best_s1_params)
@@ -983,7 +984,7 @@ def main() -> None:
         resume_meta: dict[str, Any] | None = None
         if args.stage1_ckpt and Path(args.stage1_ckpt).exists():
             init_p, cfg_loaded, resume_meta = load_v3_checkpoint_npz(Path(args.stage1_ckpt))
-            cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": not args.no_remat, "moe_mode": args.moe_mode})
+            cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": bool(args.remat and not args.no_remat), "moe_mode": args.moe_mode})
             print(f"[Stage 1 RESUME] Loaded weights + state from {args.stage1_ckpt}", flush=True)
         else:
             init_p = init_v3_params(cfg, seed=args.seed)

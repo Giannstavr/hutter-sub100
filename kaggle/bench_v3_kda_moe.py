@@ -294,12 +294,10 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
         ms = ((time.perf_counter() - t0) / n_it) * 1000.0
         print(f"  {name:<38s} | {ms:6.2f} ms (x{mult} = {ms*mult:6.2f} ms/step)", flush=True)
 
-    # 1) KDA Core: C=64 vs C=128, PLUS H=6/d=64 vs H=8/d=64 vs H=4/d=128 TPU MXU alignment test!
+    # 1) KDA Core: H=3xd128 (2x KDA memory, half HBM!) vs H=6xd64!
     for lbl_k, Hk, Dk, cs in (
-        ("KDA_Core_C 64 H6xd64 (1L fwd+bwd)", 6, 64, 64),
-        ("KDA_Core_C128 H6xd64 (1L fwd+bwd)", 6, 64, 128),
-        ("KDA_Core_C128 H8xd64 (1L fwd+bwd)", 8, 64, 128),
-        ("KDA_Core_C128 H4xd128(1L fwd+bwd)", 4, 128, 128),
+        ("KDA_Core_C128 H3xd128 (1L fwd+bwd)", 3, 128, 128),
+        ("KDA_Core_C128 H6xd64  (1L fwd+bwd)", 6, 64, 128),
     ):
         q = jax.random.normal(jax.random.PRNGKey(1), (B, T, Hk, Dk), dtype=jnp.bfloat16) * 0.1
         k = jax.random.normal(jax.random.PRNGKey(2), (B, T, Hk, Dk), dtype=jnp.bfloat16) * 0.1
@@ -314,43 +312,19 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
             mult=6,
         )
 
-    # 2) Softmax GQA Attn: H=6/2 vs H=8/2 alignment check!
-    for Hq in (6, 8):
-        qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, Hq, 64), dtype=jnp.bfloat16) * 0.1
-        kb = jax.random.normal(jax.random.PRNGKey(2), (B, T, 2, 64), dtype=jnp.bfloat16) * 0.1
-        vb = jax.random.normal(jax.random.PRNGKey(3), (B, T, 2, 64), dtype=jnp.bfloat16) * 0.1
+    # 2) Softmax GQA Attn: H=3/1 d=128 vs H=6/2 d=64!
+    for Hq, Hkv, Dh in ((3, 1, 128), (6, 2, 64)):
+        qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, Hq, Dh), dtype=jnp.bfloat16) * 0.1
+        kb = jax.random.normal(jax.random.PRNGKey(2), (B, T, Hkv, Dh), dtype=jnp.bfloat16) * 0.1
+        vb = jax.random.normal(jax.random.PRNGKey(3), (B, T, Hkv, Dh), dtype=jnp.bfloat16) * 0.1
         _time_fn(
-            f"Softmax_GQA_H{Hq}/2_d64 (1L fwd+bwd)",
+            f"Softmax_GQA_H{Hq}/{Hkv}_d{Dh:<3d} (1L fwd+bwd)",
             jax.grad(lambda qq, kk, vv: jnp.sum(_causal_gqa_attn(qq, kk, vv).astype(jnp.float32)), argnums=(0, 1, 2)),
             qb, kb, vb,
             mult=2,
         )
 
-    # 3) Conv1d SliceLoop vs lax.conv_general_dilated (C=1152, K=4)
-    xc = jax.random.normal(jax.random.PRNGKey(12), (B, T, 3 * d_m), dtype=jnp.bfloat16)
-    wc = jax.random.normal(jax.random.PRNGKey(13), (3 * d_m, 4), dtype=jnp.float32)
-    cp = jnp.zeros((B, 3, 3 * d_m), dtype=jnp.bfloat16)
-    _time_fn(
-        "Conv1d_Slice_1152 (1L fwd+bwd)",
-        jax.grad(lambda xx, ww: jnp.sum(_causal_conv1d_stateful(xx, ww, cp)[0].astype(jnp.float32)), argnums=(0, 1)),
-        xc, wc,
-        mult=8,
-    )
-    def _conv_dil(xx, ww):
-        xp = jnp.concatenate([cp, xx], axis=1)
-        return lax.conv_general_dilated(
-            xp, ww.T[:, None, :].astype(jnp.bfloat16), (1,), "VALID",
-            dimension_numbers=("NWC", "WIO", "NWC"), feature_group_count=3 * d_m,
-            preferred_element_type=jnp.float32,
-        )
-    _time_fn(
-        "Conv1d_Dilated_1152 (1L fwd+bwd)",
-        jax.grad(lambda xx, ww: jnp.sum(_conv_dil(xx, ww)), argnums=(0, 1)),
-        xc, wc,
-        mult=8,
-    )
-
-    # 4) Fused MoE-ReLU2 (router + shared + 6 routed experts!)
+    # 3) Aligned Fused MoE-ReLU2 (1792 = 14*128!) + Full H3xd128 KDA Layer + Unchunked CE!
     x_m = jax.random.normal(jax.random.PRNGKey(6), (B, T, d_m), dtype=jnp.bfloat16)
     sh_u = jax.random.normal(jax.random.PRNGKey(7), (ff_s, d_m), dtype=jnp.float32) * 0.02
     sh_d = jax.random.normal(jax.random.PRNGKey(8), (d_m, ff_s), dtype=jnp.float32) * 0.02
@@ -359,34 +333,32 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
     rw = jax.random.normal(jax.random.PRNGKey(11), (E, d_m), dtype=jnp.float32) * 0.01
     rb = jnp.zeros((E,), dtype=jnp.float32)
     _time_fn(
-        "MoE_E6_FusedAll (1L fwd+bwd)",
+        "MoE_E6_Aligned1792 (1L fwd+bwd)",
         jax.grad(lambda xx, su, sd, eu, ed, r: jnp.sum(_sparse_moe_relu2(xx, su, sd, eu, ed, r, rb, 2, "dense")[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4, 5)),
         x_m, sh_u, sh_d, ex_u, ex_d, rw,
         mult=8,
     )
 
-    # 5) Full Fused KDA Layer (norm1 + fused qkv/a/b/gd + conv + KDA C128 + gate + out + MoE!)
-    cfg_p = V3KDAMoEConfig(n_experts=E, kda_chunk_size=128, moe_mode="dense", use_remat=False)
+    cfg_p = V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=E, kda_chunk_size=128, moe_mode="dense", use_remat=False)
     p_s1 = init_v3_params(cfg_p, seed=2)
-    S_1l = jnp.zeros((B, H, D, D), dtype=jnp.float32)
+    S_1l = jnp.zeros((B, 3, 128, 128), dtype=jnp.float32)
+    cp = jnp.zeros((B, 3, 3 * d_m), dtype=jnp.bfloat16)
     _time_fn(
-        "FULL_KDA_Layer_C128 (1L fwd+bwd)",
+        "FULL_KDA_Layer_H3d128 (1L fwd+bwd)",
         jax.grad(lambda xx, lp: jnp.sum(_v3_layer_kda(xx, S_1l, cp, lp, None, cfg_p, False)[0].astype(jnp.float32)), argnums=(0, 1)),
         x_m, p_s1["layers"][0],
         mult=6,
     )
 
-    # 6) 4-Chunk Exact LMHead CE (V=4096, fwd+bwd)
     y_i = jax.random.randint(jax.random.PRNGKey(14), (B, T), 0, 4096)
     w_i = jnp.ones((B, T), dtype=jnp.float32)
     _time_fn(
-        "LMHead_ChunkedCE_V4096 (fwd+bwd)",
-        jax.grad(lambda hh, hw, hb, ls: _chunked_weighted_ce(hh, hw, hb, ls, y_i, w_i, n_chunks=4), argnums=(0, 1, 2, 3)),
+        "LMHead_1ShotCE_V4096 (fwd+bwd)",
+        jax.grad(lambda hh, hw, hb, ls: _chunked_weighted_ce(hh, hw, hb, ls, y_i, w_i, n_chunks=1), argnums=(0, 1, 2, 3)),
         x_m, p_s1["lm_head"], p_s1["head_bias"], p_s1["logit_scale"],
         mult=2,
     )
 
-    # 7) Stage 2 Zero-Gather Shannon (18.8M) + Muon OptStep (18.9M)
     p_s2 = init_v3_lsq_log_scales(p_s1)
     _time_fn("Stage2_Shannon_18.8M (fwd+bwd)", jax.value_and_grad(compute_v3_shannon_bits), p_s2, mult=1)
     opt_s1 = init_v3_opt_state(p_s1)
@@ -479,13 +451,12 @@ def main() -> None:
     benchmark_run2_anchor(global_batch=bs_base, scan_steps=sc)
 
     suite = [
-        ("V3_E6_dns_c64_b32",     V3KDAMoEConfig(n_experts=6, kda_chunk_size=64,  use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
-        ("V3_E6_dns_c128_b32",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
-        ("V3_E6_dns_c128_b64",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_big,  sc, False, True),
-        ("V3_E6_dns_c128_b64_rm", V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=True,  moe_mode="dense"),  bs_big,  sc, False, True),
-        ("V3_E4_dns_c128_b32",    V3KDAMoEConfig(n_experts=4, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, False, True),
-        ("V3_E6_S2_RDQAT_b32",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_base, sc, True,  False),
-        ("V3_E6_S2_RDQAT_b64",    V3KDAMoEConfig(n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"),  bs_big,  sc, True,  False),
+        ("V3_H3d128_E6_c128_b32",  V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_base, sc, False, True),
+        ("V3_H3d128_E6_c128_b64",  V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_big,  sc, False, True),
+        ("V3_H3d128_E4_c128_b32",  V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=4, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_base, sc, False, True),
+        ("V3_H6d64_E6_c128_b32",   V3KDAMoEConfig(n_heads=6, n_kv_heads=2, n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_base, sc, False, True),
+        ("V3_H3d128_E6_S2_b32",    V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_base, sc, True,  False),
+        ("V3_H3d128_E6_S2_b64",    V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=6, kda_chunk_size=128, use_remat=False, moe_mode="dense"), bs_big,  sc, True,  False),
     ]
     results = []
     for lbl, cfg, gbs, sc_k, qat, muon in suite:
