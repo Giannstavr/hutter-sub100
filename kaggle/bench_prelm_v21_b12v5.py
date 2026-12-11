@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import hashlib
+
+faulthandler.enable()
 import lzma
 import os
 import shutil

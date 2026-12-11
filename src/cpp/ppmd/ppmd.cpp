@@ -30,8 +30,7 @@ typedef unsigned long long qword;
 // This will reduce RAM usage, but will be slower as well. *Warning*: this will
 // write a *lot* of data to disk, so can reduce the lifespan of SSDs. Not
 // recommended for normal usage.
-bool mmap_to_disk = true;
-qword mmap_size;
+bool mmap_to_disk = false;
 static constexpr char mmap_path[] = "ppm.temp";
 
 const int ORealMAX=256;
@@ -55,7 +54,9 @@ struct ppmd_Model {
     N_INDEXES=N1+N2+N3+N4
   };
 
-  byte* HeapStart;
+  byte* HeapStart = nullptr;
+  bool use_mmap_ = false;
+  qword mmap_size_ = 0;
 
   uint Ptr2Indx( void* p ) {
     qword addr = ((byte*)p)-HeapStart;
@@ -139,9 +140,10 @@ uint U2B( uint NU ) {
 
 int StartSubAllocator( qword SASize ) {
   qword t = SASize << 20U;
+  use_mmap_ = mmap_to_disk;
+  mmap_size_ = t;
 
-  if (mmap_to_disk) {
-    mmap_size = t;
+  if (use_mmap_) {
     int fd = open(mmap_path, O_RDWR | O_CREAT | O_TRUNC, (mode_t)0664);
     if(fd < 0){
       exit(EXIT_FAILURE);
@@ -160,7 +162,8 @@ int StartSubAllocator( qword SASize ) {
     }
     close(fd);
   } else {
-    HeapStart = new byte[t]();
+    // +64B zero sentinel past HiUnit prevents GlueFreeBlocks OOB read when a free block abuts HiUnit!
+    HeapStart = new byte[t + 64]();
   }
 
   if( HeapStart==NULL ) return 0;
@@ -189,8 +192,8 @@ qword GetUsedMemory() {
 
 void StopSubAllocator() {
   if( SubAllocatorSize && HeapStart ) {
-    if (mmap_to_disk) {
-      munmap(HeapStart, mmap_size);
+    if (use_mmap_) {
+      munmap(HeapStart, mmap_size_);
     } else {
       delete[] HeapStart;
     }
@@ -380,8 +383,8 @@ void ExpandTextArea() {
     }
 
     for( i=0; i<N_INDEXES; i++ ) {
-      for( p=BList+i; Count[i]!=0; p=getNext(p) ) {
-        while( !getNext(p)->Stamp ) {
+      for( p=BList+i; Count[i]!=0 && p->NextIndx; p=getNext(p) ) {
+        while( p->NextIndx && !getNext(p)->Stamp ) {
           unlink(p); BList[i].Stamp--;
           if ( !--Count[i] ) break;
         }
@@ -648,7 +651,8 @@ uint cutOff( PPM_CONTEXT& q, int Order, int MaxOrder ) {
       }
       if( i==0 ) {
         q.Flags = (q.Flags & 0x10) + 0x08*(p[0].Symbol>=0x40);
-        p[0].Freq = 1+(2*(p[0].Freq-1))/(q.SummFreq-p[0].Freq);
+        int denom = (int)q.SummFreq - (int)p[0].Freq;
+        p[0].Freq = (denom > 0) ? (1 + (2*(p[0].Freq-1)) / denom) : 1;
         q.oneState() = p[0];
         FreeUnits( p, tmp );
       } else {
@@ -736,6 +740,11 @@ void StartModelRare( void ) {
 }
 
 void RestoreModelRare( void ) {
+  // cutOff() cannot prune single-state contexts below O_BOUND (9): cleanly restart low-order models!
+  if( _MaxOrder <= O_BOUND ) {
+    StartModelRare();
+    return;
+  }
   STATE* p;
   pText = HeapStart;
   PPM_CONTEXT* pc = saved_pc;
@@ -759,23 +768,29 @@ void RestoreModelRare( void ) {
 
   ExpandTextArea();
 
+  int passes = 0;
   do {
     PrepareTextArea();
     cutOff( MaxContext[0], 0, _MaxOrder );
     ExpandTextArea();
-  } while( GetUsedMemory()>3*(SubAllocatorSize>>2) );
+  } while( GetUsedMemory()>3*(SubAllocatorSize>>2) && ++passes < 2 );
+
+  if( GetUsedMemory() > 7*(SubAllocatorSize>>3) ) {
+    StartModelRare();
+    return;
+  }
 
   GlueCount = GlueCount1 = 0;
   OrderFall = _MaxOrder;
 }
 
-PPM_CONTEXT* saved_pc;
+PPM_CONTEXT* saved_pc = nullptr;
 
 PPM_CONTEXT* UpdateModel( PPM_CONTEXT* MinContext ) {
   byte Flag, FSymbol;
   uint ns1, ns, cf, sf, s0, FFreq;
   uint iSuccessor, iFSuccessor;
-  PPM_CONTEXT* pc;
+  PPM_CONTEXT* pc = MaxContext;
   STATE* p = NULL;
 
   FSymbol = FoundState->Symbol;
@@ -1352,7 +1367,6 @@ void ppmd_UpdateByte( uint c ) {
 
   if( p==0 ) {
     if( _CutOff ) {
-      printf("reset\n");
       RestoreModelRare();
     } else {
       StartModelRare();
@@ -1455,16 +1469,14 @@ void ppmd_UpdateByte( uint c ) {
 
 #pragma pack()
 
-unsigned long long counter_ = 0;
-
 PPMD::PPMD(int order, int memory, const unsigned int& bit_context,
-    const std::vector<bool>& vocab) : ByteModel(vocab), byte_(bit_context) {
+    const std::vector<bool>& vocab, int cut_off) : ByteModel(vocab), byte_(bit_context), counter_(0) {
   ppmd_model_.reset(new ppmd_Model());
-  ppmd_model_->Init(order,memory,1,0);
+  ppmd_model_->Init(order,memory,cut_off,0);
 }
 
 PPMD::~PPMD() {
-  if (mmap_to_disk) {
+  if (ppmd_model_ && ppmd_model_->use_mmap_) {
     remove(mmap_path);
   }
 }
@@ -1498,7 +1510,7 @@ void PPMD::ByteUpdate() {
     probs_[i] *= inv_s;
   }
   ByteModel::ByteUpdate();
-  if (mmap_to_disk && counter_ % 200000 == 0) {
+  if (ppmd_model_->use_mmap_ && counter_ % 200000 == 0) {
     // The suballocator keeps absolute pointers into the heap (pText,
     // UnitsStart, LoUnit, HiUnit, AuxUnit, MinContext, MaxContext,
     // FoundState), and none of them are rebased here -- so the remap has to
@@ -1513,7 +1525,7 @@ void PPMD::ByteUpdate() {
     if(fd < 0) {
       exit(EXIT_FAILURE);
     }
-    ppmd_model_->HeapStart = (byte*) mmap(base, mmap_size, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, fd, 0);
+    ppmd_model_->HeapStart = (byte*) mmap(base, ppmd_model_->mmap_size_, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, fd, 0);
     if(ppmd_model_->HeapStart == MAP_FAILED) {
       exit(EXIT_FAILURE);
     }

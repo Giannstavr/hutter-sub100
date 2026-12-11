@@ -920,8 +920,8 @@ struct B12V5Engine {
             ppmd_live.reset(new PPMD::PPMD(stream_ppmd_order, stream_ppmd_mem_mb, ppmd_byte_ctx, ppmd_vocab));
             if (has_ppmd_loc) {
                 bool prev_disk = PPMD::mmap_to_disk;
-                PPMD::mmap_to_disk = false;  // Tiny 8 MB local PPMd O6 stays 100% in L3/RAM!
-                ppmd_local.reset(new PPMD::PPMD(6, 8, ppmd_loc_ctx, ppmd_vocab));
+                PPMD::mmap_to_disk = false;  // Fast local 16 MB PPMd O6 stays 100% in RAM, clean MRM_RESTART!
+                ppmd_local.reset(new PPMD::PPMD(6, 16, ppmd_loc_ctx, ppmd_vocab, /*cut_off=*/0));
                 PPMD::mmap_to_disk = prev_disk;
             }
         }
