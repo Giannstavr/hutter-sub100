@@ -356,11 +356,26 @@ struct ColPrecond160 {
         constexpr float omb = 1.0f / 4096.0f;
         constexpr float beta = 1.0f - omb;
         if (safe_active_only) {
+#if defined(__AVX2__)
+            __m256 vb = _mm256_set1_ps(beta);
+            __m256 vo = _mm256_set1_ps(omb);
+            __m256 vz = _mm256_setzero_ps();
+            for (int i = 0; i < 160; i += 8) {
+                __m256 vx = _mm256_loadu_ps(x + i);
+                __m256 vv = _mm256_loadu_ps(v + i);
+                __m256 vnew = _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, _mm256_mul_ps(vx, vx)));
+                __m256 active = _mm256_cmp_ps(vx, vz, _CMP_NEQ_OQ);
+                vv = _mm256_blendv_ps(vv, vnew, active);
+                _mm256_storeu_ps(v + i, vv);
+                _mm256_storeu_ps(xt + i, _mm256_mul_ps(vx, _mm256_loadu_ps(r + i)));
+            }
+#else
             for (int i = 0; i < 160; ++i) {
                 float xi = x[i];
                 if (xi != 0.0f) v[i] = beta * v[i] + omb * (xi * xi);
                 xt[i] = xi * r[i];
             }
+#endif
         } else {
 #if defined(__AVX2__)
             __m256 vb = _mm256_set1_ps(beta);
@@ -2058,9 +2073,11 @@ struct B12V5Engine {
                     const float lr1_ada = 0.024f * decay;
                     update_w1_base_adagrad32(W1_base, G1_base, z1_in, e_bay, lr1_ada);
                     if (ab_5bank_l1) {
+                        // Strictly convex global gradient descent on z_l1 = z1_base + 0.25 * sum(z1_res[c])!
+                        // Zero opposing-bank positive feedback, tightly bounded residual weights!
+                        const float step_c = -lr1 * 0.25f * e_bay;
                         for (int c = 0; c < N_L1_CTX; ++c) {
-                            float e_c = 0.45f * (lut->squash(z1_base + z1_res[c]) - (float)bit) + 0.55f * e_bay;
-                            axpy32_clamp(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in, -lr1 * 0.40f * e_c, 1.5f);
+                            axpy32_clamp(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in, step_c, 0.55f);
                         }
                     } else {
                         axpy32_clamp(&W1_ctx[0][(size_t)l1_r[0] * 32], z1_in, -lr1 * 0.65f * e_bay, 1.5f);

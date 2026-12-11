@@ -438,16 +438,34 @@ def main() -> None:
                 f.seek(off)
                 sl = f.read(args.bodies_bytes)
             print("\n" + "=" * 98, flush=True)
-            print(f"TEST 1: COMPONENT 5 ISOLATED — B12v4 (64L) vs B12v5 (128L+16-ICM+Indel+Record) on {len(sl):,} B V20 bodies.bin", flush=True)
+            print(f"TEST 1: COMPONENT 5 ISOLATED — B12v4 (64L) vs B12v5.3 (160L+STA1+StatMap+Assoc8+Ind4) on {len(sl):,} B V20 bodies.bin", flush=True)
             print("=" * 98, flush=True)
             ac4, _, dt4 = run_b12_nolm(lib, sl, "v4", work / "t1_v4.b12", 25, args.ppmd_mem, args.table_bits, 7.5)
-            ac5, _, dt5 = run_b12_nolm(lib, sl, "v5", work / "t1_v5.b12", 25, args.ppmd_mem, args.table_bits, 7.0)
+            # Capture full stage breakdown for B12v5.3!
+            arr5 = np.ascontiguousarray(np.frombuffer(sl, dtype=np.uint8))
+            out5 = np.zeros(9, dtype=np.float64)
+            ac5_w = ctypes.c_int64(0)
+            t0_5 = time.perf_counter()
+            lib.run_layer4_b12v5_stream_ppmd_ex(
+                arr5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_int64(len(arr5)),
+                None, None, None, ctypes.c_int(25), ctypes.c_int(args.ppmd_mem), ctypes.c_int(0),
+                ctypes.c_float(7.0), ctypes.c_int(args.table_bits),
+                out5.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(0), ctypes.c_int64(0), None, None, None,
+                str(work / "t1_v5.b12").encode("utf-8"), None, None, ctypes.byref(ac5_w),
+            )
+            dt5 = time.perf_counter() - t0_5
+            ac5 = int(ac5_w.value)
             bpb4 = ac4 * 8.0 / len(sl)
             bpb5 = ac5 * 8.0 / len(sl)
             gain_pct = 100.0 * (ac5 - ac4) / max(ac4, 1)
             proj_mb = (bpb5 - bpb4) * (352_001_901.0 / 8e6)
-            print(f"  B12v4 (64L,  tau=7.5, tb={args.table_bits}): {ac4:>10,} B ({bpb4:.4f} bpb) | {dt4:6.1f}s ({len(sl)/1024/dt4:5.1f} KB/s)", flush=True)
-            print(f"  B12v5 (128L, tau=7.0, tb={args.table_bits}): {ac5:>10,} B ({bpb5:.4f} bpb) | {dt5:6.1f}s ({len(sl)/1024/dt5:5.1f} KB/s)", flush=True)
+            print(f"  B12v4   (64L,  tau=7.5, tb={args.table_bits}): {ac4:>10,} B ({bpb4:.4f} bpb) | {dt4:6.1f}s ({len(sl)/1024/dt4:5.1f} KB/s)", flush=True)
+            print(
+                f"  B12v5.3 (160L, tau=7.0, tb={args.table_bits}): {ac5:>10,} B ({bpb5:.4f} bpb) | {dt5:6.1f}s ({len(sl)/1024/dt5:5.1f} KB/s) "
+                f"| L0={out5[1]:.4f} L1={out5[2]:.4f} S1={out5[3]:.4f} FIN={out5[4]:.4f} skip={100*out5[6]:.1f}%",
+                flush=True,
+            )
             print(f"  ==> COMPONENT 5 ISOLATED DELTA: {ac5 - ac4:+,d} B ({gain_pct:+.2f}% | proj 352M bodies = {proj_mb:+.2f} MB!)", flush=True)
 
         # TEST 2: Component 1 + Component 5 Full Matrix on Real Wikipedia XML!
@@ -460,17 +478,13 @@ def main() -> None:
 
             arms: list[tuple[str, str, Any, Any, bool, bool]] = [
                 ("0_V20_frozen + B12v4",   "v4", encode_layer1_v20, decode_layer1_v20, False, False),
-                ("1_V20_frozen + B12v5",   "v5", encode_layer1_v20, decode_layer1_v20, False, False),
-                ("2_V21_8k     + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="8k")),
-                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="8k")), False, False),
-                ("3_V21_40k    + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k")),
+                ("1_V20_frozen + B12v5.3", "v5", encode_layer1_v20, decode_layer1_v20, False, False),
+                ("2_V21_40k    + B12v5.3", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k")),
                                                  lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k")), False, False),
-                ("4_V21_40k_nt + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
+                ("3_V21_40k_nt + B12v5.3", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
                                                  lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), False, False),
-                ("5_V21_40k_ntM + B12v5",  "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
+                ("4_V21_40k_ntM+ B12v5.3", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
                                                  lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), True,  False),
-                ("6_V21_40k_ntE + B12v5",  "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
-                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), True,  True),
             ]
 
             base_tot = None
@@ -481,12 +495,12 @@ def main() -> None:
             results = []
             for name, ver, enc_fn, dec_fn, use_meta1, embed_dict in arms:
                 t_p = time.perf_counter()
-                if name.startswith("0_V20") or name.startswith("1_V20"):
+                if name.startswith(("0_V20", "1_V20")):
                     if cached_v20 is None:
                         cached_v20 = enc_fn(raw_xml)
                         assert dec_fn(cached_v20) == raw_xml, f"BIT-EXACT FAIL on {name}!"
                     streams = cached_v20
-                elif name.startswith(("4_V21_40k_nt", "5_V21_40k_nt", "6_V21_40k_nt")):
+                elif name.startswith(("3_V21_40k_nt", "4_V21_40k_nt")):
                     if cached_v21_nt is None:
                         cached_v21_nt = enc_fn(raw_xml)
                         assert dec_fn(cached_v21_nt) == raw_xml, f"BIT-EXACT FAIL on {name}!"
@@ -500,11 +514,10 @@ def main() -> None:
                 raw_sides = {k: v for k, v in streams.items() if k != "bodies"}
                 embedded_dict_len = 0
                 if embed_dict and raw_sides.get("mdl_dict"):
-                    # Prepend front-coded mdl_dict as Article 0 (4B length prefix + dict + \x00 + bodies) — 100% bit-exact!
                     d_blob = raw_sides.pop("mdl_dict")
-                    embedded_dict_len = len(lzma.compress(d_blob, preset=6))  # for scale reference only
+                    embedded_dict_len = len(lzma.compress(d_blob, preset=6))
                     bod = len(d_blob).to_bytes(4, "little") + d_blob + b"\x00" + bod
-                if name.startswith("5_V21_40k_ntM") and cached_v21_nt_ac is not None:
+                if name.startswith("4_V21_40k_ntM") and cached_v21_nt_ac is not None:
                     ac_bod, bpb_bod, dt_b = cached_v21_nt_ac
                 else:
                     ac_bod, bpb_bod, dt_b = run_b12_nolm(
@@ -512,7 +525,7 @@ def main() -> None:
                         ppmd_order=25, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
                         tau=(7.0 if ver == "v5" else 7.5),
                     )
-                    if name.startswith("4_V21_40k_nt"):
+                    if name.startswith("3_V21_40k_nt"):
                         cached_v21_nt_ac = (ac_bod, bpb_bod, dt_b)
                 side_b, n_s, top_s = compress_sides_real(
                     lib, raw_sides, ver, work, table_bits=min(args.table_bits, 20), unified_meta_block=use_meta1
