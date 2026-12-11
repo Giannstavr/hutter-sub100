@@ -662,7 +662,7 @@ def decode_side_streams_v2(
     # --- Inverse 13G: b1_coord_lat & b1_coord_lon ---
     for nm, pfx in (("b1_coord_lat", "sq_clat"), ("b1_coord_lon", "sq_clon")):
         if f"{pfx}_flen" in out:
-            parts = {pk: out.pop(f"{pfx}_{pk}") for pk in ("deg", "flen", "f0", "f1", "f2", "fb")}
+            parts = {pk: out.pop(f"{pfx}_{pk}", b"") for pk in ("deg", "flen", "f0", "f1", "f2", "fb")}
             out[nm] = _decode_coord_col(parts)
 
     # --- Inverse 13F: b1_dem3_vals ---
@@ -994,7 +994,9 @@ def pack_meta_block(
     context across them AND eliminates ~40 separate archive/LZMA stream headers!
     """
     excl = set(exclude_keys)
-    keys = sorted(k for k, v in streams.items() if k not in excl and v)
+    # Keep ALL non-excluded keys (including 0-byte streams like `sq_clat_fb` or empty `b1_*`)
+    # so `unpack_meta_block(pack_meta_block(sq))` round-trips 100% identically through `decode_side_streams_v2`!
+    keys = sorted(k for k in streams.keys() if k not in excl)
     out = bytearray(_META_MAGIC)
     out.extend(struct.pack("<H", len(keys)))
     for k in keys:

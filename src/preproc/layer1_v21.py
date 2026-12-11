@@ -261,8 +261,8 @@ class Layer1V21Config:
     boilerplate_min_len: int = 32
     boilerplate_min_count: int = 8
     boilerplate_max_lines: int = 2048
-    # Dictionary mode: "40k" (80 1B + 8k 2B + 40k 3B) | "64_16k_64k" (64 1B + 15.7k 2B + 64k 3B) | "8k" | "none"
-    dict_mode: str = "40k"
+    # Dictionary mode: "64_16k_64k" (V21.3 winner: 64 1B + 15.7k 2B + 64k 3B) | "40k" | "8k" | "none"
+    dict_mode: str = "64_16k_64k"
     space_absorbed: bool = True
     max_3byte: int = 40_000
     min_3byte_gain: int = 10

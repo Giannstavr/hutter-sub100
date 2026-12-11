@@ -1619,9 +1619,9 @@ struct B12V5Engine {
         apm4.init(32768, *lut);  // (mb_now[2b] | pp_cbin[2b] | prev_cls1[3b] | node[8b])
         sh_sse.init(&s_sh_lut);
         for (int k = 0; k < 8; ++k) {
-            w_end[k][0] = 0.45f;
-            w_end[k][1] = 0.25f;
-            w_end[k][2] = 0.30f;
+            w_end[k][0] = 0.04f;
+            w_end[k][1] = 0.72f;
+            w_end[k][2] = 0.24f;
         }
 
         wt.reset();
@@ -2274,8 +2274,8 @@ struct B12V5Engine {
                 p_s1_eval = clampf(0.32f * p_u + 0.28f * p_a1 + 0.12f * p_a2 + 0.16f * p_a3 + 0.12f * p_a4, 1e-6f, 1.0f - 1e-6f);
                 float z_apm = lut->stretch(p_s1_eval);
 
-                // Branch B: Eugene Shelwien 2-Stage Probability-Space SSE (`s6 -> x1 -> s7 -> x2`)!
-                p_sh_eval = sh_sse.predict(p_l1_eval);
+                // Branch B: Eugene Shelwien 2-Stage Probability-Space SSE cascaded ON TOP OF APM33!
+                p_sh_eval = sh_sse.predict(p_s1_eval);
                 float z_sh = lut->stretch(p_sh_eval);
 
                 // Adaptive 3-Way Strictly-Convex End-Blender ([z_bay, z_apm, z_sh] per bit k!)
@@ -2341,7 +2341,7 @@ struct B12V5Engine {
                 }
                 // Update 3-way convex end-blender + APM33 network + Shelwien 2-stage SSE!
                 const float e_fin = p_final - (float)bit;
-                const float lr_end = 0.004f * decay;
+                const float lr_end = 0.008f * decay;
                 for (int q = 0; q < 3; ++q) {
                     w_end[k][q] = clampf(w_end[k][q] - lr_end * e_fin * z_end[q], 0.0f, 1.5f);
                 }
