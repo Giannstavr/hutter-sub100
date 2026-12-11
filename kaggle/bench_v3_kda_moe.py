@@ -321,35 +321,42 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
         ms = ((time.perf_counter() - t0) / n_it) * 1000.0
         print(f"  {name:<38s} | {ms:6.2f} ms (x{mult} = {ms*mult:6.2f} ms/step)", flush=True)
 
-    # 1) KDA Core: H=3xd128 (2x KDA memory, half HBM!) vs H=6xd64!
+    # 1) KDA Core: H=3xd128 (zero-pad [B,H,T,128] Packed-DMA V2 Pallas!) vs H=6xd64!
     for lbl_k, Hk, Dk, cs in (
         ("KDA_Core_C128 H3xd128 (1L fwd+bwd)", 3, 128, 128),
         ("KDA_Core_C128 H6xd64  (1L fwd+bwd)", 6, 64, 128),
     ):
-        q = jax.random.normal(jax.random.PRNGKey(1), (B, T, Hk, Dk), dtype=jnp.bfloat16) * 0.1
-        k = jax.random.normal(jax.random.PRNGKey(2), (B, T, Hk, Dk), dtype=jnp.bfloat16) * 0.1
-        v = jax.random.normal(jax.random.PRNGKey(3), (B, T, Hk, Dk), dtype=jnp.bfloat16) * 0.1
-        g = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B, T, Hk), dtype=jnp.float32) - 2.5)
-        beta = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B, T, Hk), dtype=jnp.float32) - 1.5)
+        q = jax.random.normal(jax.random.PRNGKey(1), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
+        k = jax.random.normal(jax.random.PRNGKey(2), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
+        v = jax.random.normal(jax.random.PRNGKey(3), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
+        g = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B, Hk, T), dtype=jnp.float32) - 2.5)
+        beta = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B, Hk, T), dtype=jnp.float32) - 1.5)
         S0 = jnp.zeros((B, Hk, Dk, Dk), dtype=jnp.float32)
         _time_fn(
             lbl_k,
-            jax.grad(lambda qq, kk, vv, gg, bb: jnp.sum(kda_chunkwise_parallel(qq, kk, vv, gg, bb, S0, chunk_size=cs)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
+            jax.grad(lambda qq, kk, vv, gg, bb: jnp.sum(kda_chunkwise_parallel(qq, kk, vv, gg, bb, S0, chunk_size=cs, bhtd=True)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
             q, k, v, g, beta,
             mult=6,
         )
 
-    # 2) Softmax GQA Attn: H=3/1 d=128 vs H=6/2 d=64!
-    for Hq, Hkv, Dh in ((3, 1, 128), (6, 2, 64)):
-        qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, Hq, Dh), dtype=jnp.bfloat16) * 0.1
-        kb = jax.random.normal(jax.random.PRNGKey(2), (B, T, Hkv, Dh), dtype=jnp.bfloat16) * 0.1
-        vb = jax.random.normal(jax.random.PRNGKey(3), (B, T, Hkv, Dh), dtype=jnp.bfloat16) * 0.1
-        _time_fn(
-            f"Softmax_GQA_H{Hq}/{Hkv}_d{Dh:<3d} (1L fwd+bwd)",
-            jax.grad(lambda qq, kk, vv: jnp.sum(_causal_gqa_attn(qq, kk, vv).astype(jnp.float32)), argnums=(0, 1, 2)),
-            qb, kb, vb,
-            mult=2,
-        )
+    # 2) Softmax GQA Attn: XLA dot_product_attention vs tuned Pallas FlashAttention BlockSizes(256/512)!
+    qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, 3, 128), dtype=jnp.bfloat16) * 0.1
+    kb = jax.random.normal(jax.random.PRNGKey(2), (B, T, 1, 128), dtype=jnp.bfloat16) * 0.1
+    vb = jax.random.normal(jax.random.PRNGKey(3), (B, T, 1, 128), dtype=jnp.bfloat16) * 0.1
+    for lbl_s, pbs in (
+        ("Softmax_XLA_H3/1_d128 (1L fwd+bwd)", 0),
+        ("Softmax_Pallas_B256   (1L fwd+bwd)", 256),
+        ("Softmax_Pallas_B512   (1L fwd+bwd)", 512),
+    ):
+        try:
+            _time_fn(
+                lbl_s,
+                jax.grad(lambda qq, kk, vv, _pbs=pbs: jnp.sum(_causal_gqa_attn(qq, kk, vv, pallas_bs=_pbs).astype(jnp.float32)), argnums=(0, 1, 2)),
+                qb, kb, vb,
+                mult=2,
+            )
+        except Exception as exc:
+            print(f"  {lbl_s:<38s} | FAIL ({type(exc).__name__}: {exc})", flush=True)
 
     # 3) Aligned Fused MoE-ReLU2 (1792 = 14*128!) + Full H3xd128 KDA Layer + Unchunked CE!
     x_m = jax.random.normal(jax.random.PRNGKey(6), (B, T, d_m), dtype=jnp.bfloat16)
