@@ -329,12 +329,14 @@ def main() -> None:
             print("\n" + "=" * 98, flush=True)
             print(f"TEST 1: COMPONENT 5 ISOLATED — B12v4 (64L) vs B12v5 (128L+16-ICM+Indel+Record) on {len(sl):,} B V20 bodies.bin", flush=True)
             print("=" * 98, flush=True)
-            ac4, bpb4, dt4 = run_b12_nolm(lib, sl, "v4", work / "t1_v4.b12", 25, args.ppmd_mem, args.table_bits, 7.5)
-            ac5, bpb5, dt5 = run_b12_nolm(lib, sl, "v5", work / "t1_v5.b12", 25, args.ppmd_mem, args.table_bits, 7.0)
+            ac4, _, dt4 = run_b12_nolm(lib, sl, "v4", work / "t1_v4.b12", 25, args.ppmd_mem, args.table_bits, 7.5)
+            ac5, _, dt5 = run_b12_nolm(lib, sl, "v5", work / "t1_v5.b12", 25, args.ppmd_mem, args.table_bits, 7.0)
+            bpb4 = ac4 * 8.0 / len(sl)
+            bpb5 = ac5 * 8.0 / len(sl)
             gain_pct = 100.0 * (ac5 - ac4) / max(ac4, 1)
             proj_mb = (bpb5 - bpb4) * (352_001_901.0 / 8e6)
-            print(f"  B12v4 (64L, tau=7.5, tb={args.table_bits}): {ac4:>10,} B ({bpb4:.4f} bpb) | {dt4:6.1f}s ({len(sl)/1024/dt4:5.1f} KB/s)", flush=True)
-            print(f"  B12v5 (128L,tau=7.0, tb={args.table_bits}): {ac5:>10,} B ({bpb5:.4f} bpb) | {dt5:6.1f}s ({len(sl)/1024/dt5:5.1f} KB/s)", flush=True)
+            print(f"  B12v4 (64L,  tau=7.5, tb={args.table_bits}): {ac4:>10,} B ({bpb4:.4f} bpb) | {dt4:6.1f}s ({len(sl)/1024/dt4:5.1f} KB/s)", flush=True)
+            print(f"  B12v5 (128L, tau=7.0, tb={args.table_bits}): {ac5:>10,} B ({bpb5:.4f} bpb) | {dt5:6.1f}s ({len(sl)/1024/dt5:5.1f} KB/s)", flush=True)
             print(f"  ==> COMPONENT 5 ISOLATED DELTA: {ac5 - ac4:+,d} B ({gain_pct:+.2f}% | proj 352M bodies = {proj_mb:+.2f} MB!)", flush=True)
 
         # TEST 2: Component 1 + Component 5 Full Matrix on Real Wikipedia XML!
@@ -359,6 +361,7 @@ def main() -> None:
             ]
 
             base_tot = None
+            base_scale = None
             cached_v20: dict[str, bytes] | None = None
             results = []
             for name, ver, enc_fn, dec_fn in arms:
@@ -381,24 +384,28 @@ def main() -> None:
                     tau=(7.0 if ver == "v5" else 7.5),
                 )
                 side_b, n_s, top_s = compress_sides_real(lib, raw_sides, ver, work, table_bits=min(args.table_bits, 20))
+                dict_b = top_s.get("mdl_dict", 0)
                 tot_b = ac_bod + side_b
+                scale_b = tot_b - dict_b  # True 1 GB scaling bytes (excludes fixed 15-26 KB mdl_dict!)
                 if base_tot is None:
                     base_tot = tot_b
+                    base_scale = scale_b
                 rel = 100.0 * (tot_b - base_tot) / max(base_tot, 1)
+                rel_sc = 100.0 * (scale_b - base_scale) / max(base_scale, 1)
                 bpb_raw = tot_b * 8.0 / len(raw_xml)
-                results.append((name, len(bod), ac_bod, side_b, tot_b, bpb_raw, rel, dt_b))
+                results.append((name, len(bod), ac_bod, side_b, tot_b, scale_b, bpb_raw, rel, rel_sc, dt_b))
                 top3 = ", ".join(f"{k}={sz/1e3:.1f}K" for k, sz in sorted(top_s.items(), key=lambda x: -x[1])[:3])
                 print(
-                    f"  {name:22s} | bod_raw={len(bod)/1e6:5.2f}MB | ac_bod={ac_bod/1e6:6.3f}MB + sides({n_s:2d})={side_b/1e6:5.3f}MB "
-                    f"= {tot_b/1e6:6.3f}MB ({bpb_raw:.4f} bpb | {rel:+6.2f}%) | {len(bod)/1024/max(dt_b,1e-6):5.1f} KB/s | top3_sides=[{top3}]",
+                    f"  {name:22s} | bod={len(bod)/1e6:5.2f}MB | ac={ac_bod/1e6:6.3f}MB + side({n_s:2d})={side_b/1e6:5.3f}MB "
+                    f"= {tot_b/1e6:6.3f}MB ({rel:+5.2f}% | 1GB_scale={rel_sc:+5.2f}%) | {len(bod)/1024/max(dt_b,1e-6):4.1f} KB/s | [{top3}]",
                     flush=True,
                 )
 
             print("\n" + "-" * 108, flush=True)
-            best = min(results, key=lambda x: x[4])
+            best = min(results, key=lambda x: x[5])  # Rank by true 1 GB scaling bytes!
             print(
-                f"  ==> PRE-LM WINNER: {best[0]} | {best[4]:,} B ({best[5]:.4f} bpb_raw, {best[6]:+.2f}% vs V20+B12v4!) "
-                f"| side share={100.0*best[3]/best[4]:.1f}% of archive (vs V20's {100.0*results[0][3]/results[0][4]:.1f}%!)",
+                f"  ==> TRUE 1 GB SCALING WINNER: {best[0]} | tot={best[4]:,} B (scale={best[5]:,} B, {best[8]:+.2f}% vs V20+B12v4!) "
+                f"| non-dict side share={100.0*(best[3]-(best[4]-best[5]))/best[5]:.1f}% (vs V20's {100.0*(results[0][3]-(results[0][4]-results[0][5]))/results[0][5]:.1f}%!)",
                 flush=True,
             )
             print("-" * 108, flush=True)

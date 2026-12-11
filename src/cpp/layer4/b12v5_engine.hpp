@@ -1,9 +1,11 @@
 #pragma once
 // ============================================================================
-// Brick B12v5: 128-Lane AVX2 Context Mixer + 16 Indirect Context Models (ICM)
-//              + 6-Order 4-Way Indel-Recovery Match Bank + Record Stride Model
-//              + Fixed Multi-Byte Dict Word/Title/Bracket Trackers
-//              + 24 L0 Mixers + 3-Stage SSE + Mixer/SSE Blend
+// Brick B12v5.2: 128-Lane AVX2 Context Mixer + 4-Way Associative Cache-Line
+//                Context Maps (AssocNC4) + 16 Indirect Context Models (ICM)
+//                + Dual PPMd (Long O25 + Fast Local O6)
+//                + 6-Order 4-Way Indel-Recovery Match Bank + Record Stride
+//                + Fixed Multi-Byte Dict Word/Title/Bracket Trackers
+//                + 24 Per-Row-Adaptive L0 Mixers + 5-Stage High-Res APM/SSE
 //
 // Zero duplication: ONE `B12V5Engine` drives BOTH batch AND streaming enc/dec
 // so batch<->streaming bit-exact parity is guaranteed by construction!
@@ -79,6 +81,125 @@ static inline void axpy128_clamp(float* __restrict w, const float* __restrict x,
 }
 
 // ---------------------------------------------------------------------------
+// Per-Nibble StateMap Bank (splits k<4 vs k>=4 -> 2x sharper calibration!)
+// ---------------------------------------------------------------------------
+template <int N_MODELS>
+struct StateMapBankNib {
+    struct Entry { float p; float l; };
+    Entry tab[N_MODELS][2][256];
+    uint16_t cnt[N_MODELS][2][256];
+    float rate_lut[513];
+
+    void init(const StateAutomaton& sa, const MathLUT& lut) {
+        for (int c = 0; c <= 512; ++c) {
+            rate_lut[c] = (c < 16) ? (1.0f / (float)(c + 2)) : ((c < 64) ? 0.04f : 0.014f);
+        }
+        for (int m = 0; m < N_MODELS; ++m) {
+            for (int nb = 0; nb < 2; ++nb) {
+                for (int s = 0; s < 256; ++s) {
+                    tab[m][nb][s].p = sa.init_p[s];
+                    tab[m][nb][s].l = lut.stretch(sa.init_p[s]);
+                    cnt[m][nb][s] = 4;
+                }
+            }
+        }
+    }
+
+    inline float predict_logit(int m, int nb, uint8_t s) const {
+        return tab[m][nb][s].l;
+    }
+
+    inline void update(int m, int nb, uint8_t s, int bit, const MathLUT& lut) {
+        uint16_t c = cnt[m][nb][s];
+        cnt[m][nb][s] = (uint16_t)(c + (c < 512));
+        Entry& e = tab[m][nb][s];
+        float p = clampf(e.p + ((float)bit - e.p) * rate_lut[c], 1e-4f, 1.0f - 1e-4f);
+        e.p = p;
+        e.l = lut.stretch(p);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Dual-Bin Interpolated High-Resolution APM / SSE Stage (exact Shelwien style!)
+// ---------------------------------------------------------------------------
+struct APMStage {
+    int n_ctx = 0;
+    static constexpr int BINS = 65;
+    std::vector<float> p_tab;
+    std::vector<uint16_t> n_tab;
+
+    void init(int contexts, const MathLUT& lut) {
+        n_ctx = contexts;
+        p_tab.resize((size_t)n_ctx * BINS);
+        n_tab.assign((size_t)n_ctx * BINS, 8);
+        for (int c = 0; c < n_ctx; ++c) {
+            float* row = &p_tab[(size_t)c * BINS];
+            for (int b = 0; b < BINS; ++b) {
+                float lg = -8.0f + (float)b * (16.0f / (float)(BINS - 1));
+                row[b] = lut.squash(lg);
+            }
+        }
+    }
+
+    inline float predict_and_prep(int ctx, float logit_in, int& out_b0, float& out_frac, const MathLUT& lut, float alpha) const {
+        const float* row = &p_tab[(size_t)ctx * BINS];
+        float fbin = clampf((logit_in + 8.0f) * ((float)(BINS - 1) / 16.0f), 0.0f, (float)(BINS - 2) + 0.9999f);
+        int b0 = (int)fbin;
+        if (b0 > BINS - 2) b0 = BINS - 2;
+        float frac = fbin - (float)b0;
+        float p_raw = row[b0] * (1.0f - frac) + row[b0 + 1] * frac;
+        out_b0 = b0;
+        out_frac = frac;
+        return alpha * lut.stretch(clampf(p_raw, 1e-6f, 1.0f - 1e-6f)) + (1.0f - alpha) * logit_in;
+    }
+
+    inline void update(int ctx, int b0, float frac, int bit) {
+        size_t i0 = (size_t)ctx * BINS + (size_t)b0;
+        size_t i1 = i0 + 1;
+        uint16_t c0 = n_tab[i0];
+        if (c0 < 1024) n_tab[i0] = (uint16_t)(c0 + 1);
+        uint16_t c1 = n_tab[i1];
+        if (c1 < 1024) n_tab[i1] = (uint16_t)(c1 + 1);
+        float w0 = 1.0f - frac;
+        float w1 = frac;
+        p_tab[i0] = clampf(p_tab[i0] + w0 * ((float)bit - p_tab[i0]) / (float)n_tab[i0], 1e-5f, 1.0f - 1e-5f);
+        p_tab[i1] = clampf(p_tab[i1] + w1 * ((float)bit - p_tab[i1]) / (float)n_tab[i1], 1e-5f, 1.0f - 1e-5f);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 4-Way Set-Associative Cache-Line Nibble Block Lookup (64B = 4 x 16B slots!)
+// Single CPU cache-line read, slashes hash collisions by 4x on top 32 models!
+// ---------------------------------------------------------------------------
+static inline uint8_t* lookup_assoc4_nc16(uint8_t* __restrict bucket64, uint8_t tag) {
+    // Slot s sits at bucket64 + s*16; byte 0 = tag (1..255, 0=empty), byte 1 = root state (priority proxy!)
+    uint8_t* s0 = bucket64 + 0;
+    if (s0[0] == tag) return s0;
+    uint8_t* s1 = bucket64 + 16;
+    if (s1[0] == tag) return s1;
+    uint8_t* s2 = bucket64 + 32;
+    if (s2[0] == tag) return s2;
+    uint8_t* s3 = bucket64 + 48;
+    if (s3[0] == tag) return s3;
+
+    // Miss: pick empty slot first, else lowest root-state value (protects hot contexts!)
+    uint8_t* best = s0;
+    if (s0[0] != 0) {
+        int best_pri = (int)s0[1];
+        if (s1[0] == 0) { best = s1; }
+        else if (s2[0] == 0) { best = s2; }
+        else if (s3[0] == 0) { best = s3; }
+        else {
+            if ((int)s1[1] < best_pri) { best_pri = (int)s1[1]; best = s1; }
+            if ((int)s2[1] < best_pri) { best_pri = (int)s2[1]; best = s2; }
+            if ((int)s3[1] < best_pri) { best = s3; }
+        }
+    }
+    reset_nc_block16(best, tag);
+    return best;
+}
+
+// ---------------------------------------------------------------------------
 // Selective 128-Lane Column RMS Preconditioning (lanes 6..127)
 // ---------------------------------------------------------------------------
 struct ColPrecond128 {
@@ -124,26 +245,20 @@ struct ColPrecond128 {
 
 // ---------------------------------------------------------------------------
 // 16-Channel True Indirect Context Model (ICM) Bank
-// Maps context hash -> {tag, last_b0, last_b1, hit_cnt} -> adaptive StateMap!
 // ---------------------------------------------------------------------------
 struct ICMModel {
     struct Entry {
         uint8_t tag;
         uint8_t b0;
         uint8_t b1;
-        uint8_t cnt;  // saturating count of consecutive/total hits on b0 (0..255)
+        uint8_t cnt;
     };
     std::vector<Entry> tab;
     uint32_t mask = 0;
-    // Per-ICM adaptive bit probability table:
-    // state_idx in [0..511]:
-    //   0..255:   b0 matches partial byte (`(cnt_bin << 5) | (k << 2) | (b0_bit << 1) | same_b1`)
-    //   256..511: b0 mismatched, b1 matches (`(cnt_bin << 5) | (k << 2) | (b1_bit << 1) | 0`)
     float p_tab[512];
     float l_tab[512];
     uint16_t u_cnt[512];
 
-    // Cached per-byte state (hoisted once per byte!)
     Entry* cur_e = nullptr;
     uint8_t cur_tag = 1;
     bool hit_tag = false;
@@ -240,29 +355,26 @@ struct ICMModel {
 };
 
 // ---------------------------------------------------------------------------
-// 4-Way Associative Match Slot v5 with Indel Recovery (+1 / 1-byte sub)
-// & Learned Match-Length x Bit-Position StateMap!
+// 4-Way Associative Match Slot v5 with Indel Recovery & Learned StateMap
 // ---------------------------------------------------------------------------
 struct MatchSlotV5 {
-    std::vector<int32_t> tab;  // 4 positions per bucket
+    std::vector<int32_t> tab;
     uint32_t mask = 0;
     int min_order = 4;
     int32_t ptr = -1;
     int len = 0;
-    // 1-byte substitution recovery candidate (strictly causal!)
     int32_t sub_ptr = -1;
     int sub_len = 0;
     bool bit_alive = false;
     uint8_t pred_byte = 0;
     int cur_lbin = 0;
 
-    // Learned calibration table: [16 len bins][8 bit positions]
     float p_hit[16][8];
     float l_hit[16][8];
     uint16_t cnt_hit[16][8];
 
     void init(int bits, int order, const MathLUT& lut) {
-        int b_eff = std::max(10, bits - 2);  // 4-way: same total RAM as 1-way (1<<bits)!
+        int b_eff = std::max(10, bits - 2);
         mask = (1u << b_eff) - 1u;
         min_order = order;
         tab.assign((size_t)(mask + 1u) * 4u, -1);
@@ -320,19 +432,16 @@ struct MatchSlotV5 {
             sub_ptr = -1;
             sub_len = 0;
         } else if (len >= 8 && ptr >= 0 && (ptr + 1) < i && data[ptr + 1] == true_b) {
-            // Immediate 1-byte skip/deletion indel recovery!
             ptr += 2;
             len = std::max(min_order, len - 2);
             sub_ptr = -1;
             sub_len = 0;
         } else if (sub_ptr >= 0 && sub_ptr < i && data[sub_ptr] == true_b) {
-            // 1-byte substitution indel recovery from previous mismatch!
             ptr = sub_ptr + 1;
             len = std::max(min_order, sub_len - 2);
             sub_ptr = -1;
             sub_len = 0;
         } else {
-            // Save 1-byte substitution candidate if this was a long match
             if (len >= 10 && ptr >= 0 && (ptr + 1) < i) {
                 sub_ptr = ptr + 1;
                 sub_len = len;
@@ -357,7 +466,6 @@ struct MatchSlotV5 {
                 if (pc >= min_order && pc < i && data[pc] == true_b &&
                     data[pc - 1] == data[i - 1] && data[pc - 2] == data[i - 2] && data[pc - 3] == data[i - 3]) {
                     ptr = pc + 1;
-                    // Measure true backward match length up to min(min_order + 8, 24)
                     int ml = 4;
                     int lim = std::min<int>((int)std::min<int64_t>(pc, i), 24);
                     while (ml < lim && data[pc - ml] == data[i - ml]) ml++;
@@ -374,7 +482,7 @@ struct MatchSlotV5 {
 };
 
 // ---------------------------------------------------------------------------
-// Fixed Multi-Byte Dict Word Tracker (handles V14/V20/V21 1B/2B/3B words!)
+// Fixed Multi-Byte Dict Word Tracker
 // ---------------------------------------------------------------------------
 struct WordTrackerV5 {
     uint64_t wh[5];
@@ -384,9 +492,8 @@ struct WordTrackerV5 {
     uint16_t w0_first2 = 0, w1_first2 = 0, w1_last2 = 0, w0_last2 = 0;
     int cur_wlen = 0, dist_sp = 0;
 
-    // Multi-byte V14/V20/V21 token decoder state
     int mb_rem = 0;
-    int mb_kind = 0;  // 0=none, 1=dict2(0xD0..0xEF), 2=dict3(0xF0..0xFE), 3=utf8_esc(0xFF), 4=esc2(0x10/0x1A/0x1B)
+    int mb_kind = 0;
     uint32_t mb_acc = 0;
 
     WordTrackerV5() { reset(); }
@@ -425,25 +532,21 @@ struct WordTrackerV5 {
     }
 
     inline void update(uint8_t b) {
-        // 1) Continue active multi-byte dictionary or escape sequence
         if (mb_rem > 0) {
             mb_acc = (mb_acc << 8) | (uint32_t)b;
             mb_rem--;
             if (mb_rem == 0) {
                 if (mb_kind == 1 || mb_kind == 2) {
-                    // Complete 2-byte (0xD0..0xEF) or 3-byte (0xF0..0xFE) space-absorbed dictionary word!
                     uint64_t th = splitmix64(0xD0000000ULL | (uint64_t)mb_acc);
                     uint16_t low16 = (uint16_t)(mb_acc & 0xFFFFu);
                     push_word_hash(th, th, low16, low16);
                     dist_sp = 0;
                 } else if (mb_kind == 3) {
-                    // 0xFF + byte UTF-8 literal: part of current word!
                     wh[0] = hash_mix(wh[0], (uint64_t)b);
                     wh_lo[0] = hash_mix(wh_lo[0], (uint64_t)b);
                     if (cur_wlen < 64) cur_wlen++;
                     if (dist_sp < 64) dist_sp++;
                 } else {
-                    // 0x10 / 0x1A / 0x1B 2-byte structural/markup token -> word separator
                     flush_open_word();
                     if (dist_sp < 64) dist_sp++;
                 }
@@ -452,9 +555,7 @@ struct WordTrackerV5 {
             return;
         }
 
-        // 2) Start of V14/V20/V21 multi-byte tokens!
         if (b >= 0x80 && b < 0xD0) {
-            // 1-byte space-absorbed dictionary word
             flush_open_word();
             uint64_t th = splitmix64(0x80000000ULL | (uint64_t)b);
             push_word_hash(th, th, (uint16_t)b, (uint16_t)b);
@@ -462,32 +563,27 @@ struct WordTrackerV5 {
             return;
         }
         if (b >= 0xD0 && b < 0xF0) {
-            // 2-byte space-absorbed dictionary word (lead + 1 payload byte)
             flush_open_word();
             mb_kind = 1; mb_rem = 1; mb_acc = (uint32_t)b;
             dist_sp = 0;
             return;
         }
         if (b >= 0xF0 && b < 0xFF) {
-            // 3-byte space-absorbed dictionary word (lead + 2 payload bytes)
             flush_open_word();
             mb_kind = 2; mb_rem = 2; mb_acc = (uint32_t)b;
             dist_sp = 0;
             return;
         }
         if (b == 0xFF) {
-            // UTF-8 escape: next byte is literal part of word
             mb_kind = 3; mb_rem = 1; mb_acc = 0xFFu;
             return;
         }
         if (b == 0x10 || b == 0x1A || b == 0x1B) {
-            // Boilerplate / XML / Markup 2-byte escape sequence
             flush_open_word();
             mb_kind = 4; mb_rem = 1; mb_acc = (uint32_t)b;
             return;
         }
 
-        // 3) Standard ASCII / V5 / V21 separators
         bool is_sep = (b == 32 || b == 10 || b == 9 || b == 0 ||
                        b == 0x11 || b == 0x12 || b == 0x0B || b == 0x0C ||
                        b == '<' || b == '>' || b == '[' || b == ']' ||
@@ -514,7 +610,7 @@ struct WordTrackerV5 {
 };
 
 // ---------------------------------------------------------------------------
-// Fixed Bracket Tracker v5 (does NOT confuse V5_YEAR 0x05 / V5_DATE 0x06!)
+// Fixed Bracket Tracker v5
 // ---------------------------------------------------------------------------
 struct BracketTrackerV5 {
     static constexpr int MAX_D = 16;
@@ -609,7 +705,6 @@ struct GrammarTitleV5 {
             } else br_state = 0;
         }
 
-        // Exact V21 inline article title framing: \x11 <title> \x12
         if (!in_mb && c == 0x11) {
             in_title = true;
             title_len = 0;
@@ -644,7 +739,7 @@ struct GrammarTitleV5 {
 };
 
 // ---------------------------------------------------------------------------
-// Record / Repeating Table Stride Tracker (paq8/cmix classic!)
+// Record / Repeating Table Stride Tracker
 // ---------------------------------------------------------------------------
 struct RecordTrackerV5 {
     int64_t last_pos[256];
@@ -679,7 +774,7 @@ struct RecordTrackerV5 {
 };
 
 // ---------------------------------------------------------------------------
-// 32-Wide AdaGrad Update for L1 Base Weights (supports all 32 lanes: 24 L0 + 8 meta!)
+// 32-Wide AdaGrad Update for L1 Base Weights
 // ---------------------------------------------------------------------------
 static inline void update_w1_base_adagrad32(
     float* __restrict W1_base,
@@ -714,11 +809,11 @@ static inline void update_w1_base_adagrad32(
 }
 
 // ============================================================================
-// Unified B12v5 Engine Core (100% shared by BOTH Batch and Streaming Sessions!)
+// Unified B12v5.2 Engine Core (100% shared by BOTH Batch and Streaming!)
 // ============================================================================
 struct B12V5Engine {
-    static constexpr int N_NC = 100;   // 100 Nibble-Coalesced tables (52 core + 48 new orthogonal!)
-    static constexpr int N_SM = 101;   // 100 NC + 1 Dense O1
+    static constexpr int N_NC = 99;    // 99 Nibble-Coalesced tables (lane 127 = Local PPMd O6!)
+    static constexpr int N_SM = 100;   // 99 NC + 1 Dense O1
     static constexpr int N_ICM = 16;   // 16 True Indirect Context Models (lanes 64..79!)
     static constexpr int N_MAT = 6;    // O4, O6, O8, O11, O15, Word-Bigram
     static constexpr int M0 = 24;      // 24 Flat 128-wide AVX2 L0 Mixers
@@ -731,7 +826,8 @@ struct B12V5Engine {
     bool is_decode = false;
     bool has_lm_mode = false;
     bool has_ppmd = false;
-    float adaptive_tau = 7.0f;  // cmix-neif-2.0 proven threshold 7.0!
+    bool has_ppmd_loc = false;
+    float adaptive_tau = 7.0f;
     int table_bits = 22;
     int64_t expected_n = 0;
     int64_t i = 0;
@@ -739,18 +835,21 @@ struct B12V5Engine {
     BinRangeEncoder range_enc;
     BinRangeDecoderMem range_dec;
     std::vector<uint8_t> dec_payload;
-    std::vector<uint8_t> history;  // used only in streaming mode; in batch mode we read `ext_data`!
+    std::vector<uint8_t> history;
 
 #ifdef ENABLE_STREAM_PPMD
     std::unique_ptr<PPMD::PPMD> ppmd_live;
+    std::unique_ptr<PPMD::PPMD> ppmd_local;  // Fast-adapting local 8 MB PPMd O6 expert!
     unsigned int ppmd_byte_ctx = 0;
+    unsigned int ppmd_loc_ctx = 0;
     std::vector<bool> ppmd_vocab;
 #endif
 
-    StateMapBank<N_SM> sm;
+    StateMapBankNib<N_SM> sm;
     std::vector<uint8_t> t_o1;
     std::vector<uint8_t> nc_tab[N_NC];
     uint32_t nc_blk_mask[N_NC];
+    bool nc_is_assoc4[N_NC];  // Top 32 models use 4-way 64B cache-line associative buckets!
     ICMModel icm[N_ICM];
 
     std::vector<uint8_t> last_byte_after;
@@ -765,11 +864,13 @@ struct B12V5Engine {
     Bayes4 bayes;
 
     int row_off[M0];
-    std::vector<float> W0;  // [total_l0_rows * 128]
+    std::vector<float> W0;         // [total_l0_rows * 128]
+    std::vector<uint16_t> W0_cnt;  // Per-row adaptive visit counter!
+    float row_lr_lut[2049];        // Precomputed 1 / sqrt(1 + c / 48)
     alignas(32) float W1_base[32];
     alignas(32) float G1_base[32];
-    std::vector<float> W1_add;  // [L1_ADD_ROWS * 32]
-    SSEStage sse1, sse2, sse3;
+    std::vector<float> W1_add;
+    APMStage sse1, sse2, sse3, sse4, sse5;
 
     int col_pos = 0, run_len = 0, dist_nl = 0;
     uint8_t prev_nl_byte = 0, prev_nl_byte2 = 0;
@@ -778,8 +879,8 @@ struct B12V5Engine {
     uint8_t last_hi_byte = 0, last_dig_byte = 0;
     int prev_cls1 = 0, prev_cls2 = 0, prev_cls3 = 0, prev_cls4 = 0, prev_cls5 = 0, prev_cls6 = 0;
 
-    float lm_p[256], ppmd_p[256], fw_p[256];
-    float lm_tree[512], ppmd_tree[512], fw_tree[512];
+    float lm_p[256], ppmd_p[256], ppmd_loc_p[256], fw_p[256];
+    float lm_tree[512], ppmd_tree[512], ppmd_loc_tree[512], fw_tree[512];
     float live_ppmd_pmax = 1.0f / 256.0f;
     int live_ppmd_top1 = 0;
 
@@ -809,6 +910,7 @@ struct B12V5Engine {
         adaptive_tau = tau;
         table_bits = std::max(16, std::min(tbits, 25));
         has_ppmd = (stream_ppmd_order > 0 && stream_ppmd_mem_mb > 0);
+        has_ppmd_loc = (has_ppmd && stream_ppmd_order >= 12 && stream_ppmd_mem_mb >= 64);
         if (alloc_history && exp_n > 0) history.reserve((size_t)exp_n);
 
 #ifdef ENABLE_STREAM_PPMD
@@ -816,28 +918,43 @@ struct B12V5Engine {
             PPMD::mmap_to_disk = (stream_ppmd_use_disk != 0);
             ppmd_vocab.assign(256, true);
             ppmd_live.reset(new PPMD::PPMD(stream_ppmd_order, stream_ppmd_mem_mb, ppmd_byte_ctx, ppmd_vocab));
+            if (has_ppmd_loc) {
+                bool prev_disk = PPMD::mmap_to_disk;
+                PPMD::mmap_to_disk = false;  // Tiny 8 MB local PPMd O6 stays 100% in L3/RAM!
+                ppmd_local.reset(new PPMD::PPMD(6, 8, ppmd_loc_ctx, ppmd_vocab));
+                PPMD::mmap_to_disk = prev_disk;
+            }
         }
 #else
         (void)stream_ppmd_use_disk;
 #endif
 
         sm.init(*sa, *lut);
-        const uint32_t BLK_BIG = (1u << (table_bits - 4)) - 1u;
+        // 4-way associative (64B buckets = 4 x 16B slots) for the 32 highest-value models!
+        const uint32_t BLK_A4  = (1u << (table_bits - 6)) - 1u;  // Same RAM as BLK_BIG, 4-way associative!
+        const size_t   SZ_A4   = (size_t)(BLK_A4 + 1u) << 6;
         const uint32_t BLK_MED = (1u << (table_bits - 5)) - 1u;
         const uint32_t BLK_SML = (1u << (table_bits - 6)) - 1u;
-        const size_t SZ_BIG = (size_t)(BLK_BIG + 1u) << 4;
-        const size_t SZ_MED = (size_t)(BLK_MED + 1u) << 4;
-        const size_t SZ_SML = (size_t)(BLK_SML + 1u) << 4;
+        const size_t   SZ_MED  = (size_t)(BLK_MED + 1u) << 4;
+        const size_t   SZ_SML  = (size_t)(BLK_SML + 1u) << 4;
 
         t_o1.assign(256 * 256, 0);
         for (int j = 0; j < N_NC; ++j) {
-            bool is_big = (j < 4 || (j >= 9 && j <= 11) || (j >= 18 && j <= 23) || (j >= 52 && j <= 56));
-            bool is_med = (!is_big && (j < 52 || j < 80));
-            nc_blk_mask[j] = is_big ? BLK_BIG : (is_med ? BLK_MED : BLK_SML);
-            nc_tab[j].assign(is_big ? SZ_BIG : (is_med ? SZ_MED : SZ_SML), 0);
+            bool use_a4 = (j <= 7 || (j >= 9 && j <= 24) || j == 30 || j == 31 || j == 32 ||
+                           (j >= 52 && j <= 55) || j == 66 || j == 68 || j == 71);
+            nc_is_assoc4[j] = use_a4;
+            if (use_a4) {
+                nc_blk_mask[j] = BLK_A4;
+                nc_tab[j].assign(SZ_A4, 0);
+            } else if (j < 66) {
+                nc_blk_mask[j] = BLK_MED;
+                nc_tab[j].assign(SZ_MED, 0);
+            } else {
+                nc_blk_mask[j] = BLK_SML;
+                nc_tab[j].assign(SZ_SML, 0);
+            }
         }
 
-        // 16 ICM tables: 4 bytes/entry; at tb=22 -> 2^19 * 4 = 2 MB each = 32 MB total!
         int icm_bits = std::max(14, table_bits - 3);
         for (int c = 0; c < N_ICM; ++c) {
             icm[c].init(icm_bits, *lut);
@@ -856,21 +973,28 @@ struct B12V5Engine {
 
         adepth.init(has_lm_mode, has_ppmd);
 
+        // Higher-resolution L0 mixer contexts + per-row adaptive LR schedule!
         static const int kRows[M0] = {
             256, 2048, 512, 256, 512, 512, 512, 1024,
-            256, 256,  256, 256, 1024, 256, 256, 8,
-            // 8 new V5 orthogonal mixer contexts (16..23):
-            256, 256, 512, 256, 256, 256, 512, 256
+            256, 256,  256, 256, 2048, 256, 256, 8,
+            512, 256,  512, 256, 256,  256, 1024, 256
         };
         int total_l0_rows = 0;
         for (int m = 0; m < M0; ++m) { row_off[m] = total_l0_rows; total_l0_rows += kRows[m]; }
         W0.assign((size_t)total_l0_rows * 128, 0.0f);
+        W0_cnt.assign((size_t)total_l0_rows, 0);
+        for (int c = 0; c <= 2048; ++c) {
+            row_lr_lut[c] = 1.65f / std::sqrt(1.0f + (float)c * (1.0f / 48.0f));
+        }
+
         for (int r = 0; r < total_l0_rows; ++r) {
             float* wr = &W0[(size_t)r * 128];
             if (has_lm_mode) {
-                wr[0] = 0.76f; wr[1] = has_ppmd ? 0.16f : 0.0f; wr[10] = 0.08f; wr[21] = 0.04f;
+                wr[0] = 0.74f; wr[1] = has_ppmd ? 0.16f : 0.0f; wr[10] = 0.08f; wr[21] = 0.04f;
+                if (has_ppmd_loc) wr[127] = 0.04f;
             } else if (has_ppmd) {
-                wr[1] = 0.68f; wr[10] = 0.12f; wr[21] = 0.05f; wr[22] = 0.05f; wr[64] = 0.04f; wr[66] = 0.04f;
+                wr[1] = 0.62f; wr[10] = 0.12f; wr[21] = 0.05f; wr[22] = 0.05f; wr[64] = 0.04f; wr[66] = 0.04f;
+                if (has_ppmd_loc) wr[127] = 0.12f;
             } else {
                 wr[4] = 0.12f; wr[10] = 0.20f; wr[21] = 0.14f; wr[22] = 0.12f; wr[23] = 0.10f;
                 wr[64] = 0.08f; wr[66] = 0.08f; wr[12] = 0.10f;
@@ -882,16 +1006,23 @@ struct B12V5Engine {
         for (int m = 0; m < M0; ++m) W1_base[m] = 1.0f / (float)M0;
         W1_add.assign(L1_ADD_ROWS * 32, 0.0f);
 
+        // 5-Stage High-Resolution APM/SSE Cascade!
         sse1.init(256, *lut);
         sse2.init(512, *lut);
-        sse3.init(1024, *lut);
+        sse3.init(2048, *lut);
+        sse4.init(4096, *lut);
+        sse5.init(4096, *lut);
 
         wt.reset();
         std::memset(prev_line, 0, sizeof(prev_line));
         std::memset(cur_line, 0, sizeof(cur_line));
 
-        for (int j = 0; j < 256; ++j) ppmd_p[j] = 1.0f / 256.0f;
+        for (int j = 0; j < 256; ++j) {
+            ppmd_p[j] = 1.0f / 256.0f;
+            ppmd_loc_p[j] = 1.0f / 256.0f;
+        }
         build_bit_tree(ppmd_p, ppmd_tree);
+        build_bit_tree(ppmd_loc_p, ppmd_loc_tree);
         live_ppmd_pmax = 1.0f / 256.0f;
         live_ppmd_top1 = 0;
         return true;
@@ -907,7 +1038,6 @@ struct B12V5Engine {
         return 1;
     }
 
-    // Core byte step: called identically by BOTH batch and streaming sessions!
     uint8_t step_byte(
         const uint8_t* data,
         uint8_t enc_byte,
@@ -920,9 +1050,9 @@ struct B12V5Engine {
         float* out_byte_bits = nullptr
     ) {
         static const float kLr0[M0] = {
-            0.0040f, 0.0030f, 0.0040f, 0.0045f, 0.0035f, 0.0035f, 0.0035f, 0.0030f,
-            0.0045f, 0.0040f, 0.0045f, 0.0045f, 0.0030f, 0.0040f, 0.0045f, 0.0012f,
-            0.0035f, 0.0040f, 0.0035f, 0.0040f, 0.0040f, 0.0035f, 0.0030f, 0.0040f
+            0.0045f, 0.0038f, 0.0045f, 0.0048f, 0.0040f, 0.0040f, 0.0040f, 0.0035f,
+            0.0048f, 0.0045f, 0.0048f, 0.0048f, 0.0038f, 0.0045f, 0.0048f, 0.0018f,
+            0.0042f, 0.0045f, 0.0042f, 0.0045f, 0.0045f, 0.0042f, 0.0038f, 0.0045f
         };
 
         const uint8_t prev1  = (i >= 1)  ? data[i - 1]  : 0;
@@ -1047,14 +1177,12 @@ struct B12V5Engine {
         const uint8_t plm = prev_line[(col_pos > 0 ? col_pos - 1 : 0) & 255];
         const uint8_t plp = prev_line[(col_pos + 1) & 255];
 
-        // Record stride bytes
         const int rlen_eff = (rec.rconf >= 3 && rec.rlen >= 4) ? rec.rlen : 1;
         const uint8_t rec_b1 = (rlen_eff > 1 && i >= rlen_eff) ? data[i - rlen_eff] : 0;
         const uint8_t rec_bm = (rlen_eff > 1 && i >= rlen_eff + 1) ? data[i - rlen_eff - 1] : 0;
         const uint8_t rec_b2 = (rlen_eff > 1 && i >= 2 * rlen_eff) ? data[i - 2 * rlen_eff] : 0;
         const uint32_t rec_col = (rlen_eff > 1) ? (uint32_t)(i % rlen_eff) : 0u;
 
-        // Case-insensitive lower bytes for O3_lo / O5_lo
         auto to_lo = [](uint8_t c) -> uint8_t { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; };
         const uint64_t h_o3_lo = splitmix64(((uint64_t)to_lo(prev1) << 16) | ((uint64_t)to_lo(prev2) << 8) | to_lo(prev3) | 0x71000000ULL);
         const uint64_t h_o5_lo = hash_mix(h_o3_lo, ((uint64_t)to_lo(prev4) << 8) | to_lo(prev5));
@@ -1063,7 +1191,6 @@ struct B12V5Engine {
         const uint64_t h_w1w2 = hash_mix(wt.wh[1], wt.wh[2]);
         const uint64_t h_th = gram.title_hash;
 
-        // 1) Prefetch all 16 ICM tables!
         const uint64_t h_icm[N_ICM] = {
             h_o1, h_o2, h_o3, h_o4, h_o5, h_o6,
             h_sp13, h_sp24, h_sp14,
@@ -1074,9 +1201,7 @@ struct B12V5Engine {
         };
         for (int c = 0; c < N_ICM; ++c) icm[c].prefetch(h_icm[c]);
 
-        // 2) Assemble ALL 100 Nibble-Coalesced hashes!
         uint64_t h_nc[N_NC];
-        // Core 52 (0..51)
         h_nc[0]  = wt.wh[0];
         h_nc[1]  = h_w0w1;
         h_nc[2]  = wt.wh[1];
@@ -1120,14 +1245,7 @@ struct B12V5Engine {
         h_nc[50] = hash_mix(wt.wh[0], ((uint64_t)br.top_type() << 8) | br.depth_bin());
         h_nc[51] = splitmix64(((uint64_t)prev1 << 8) | ((uint64_t)prev_cls2 << 3) | (uint64_t)prev_cls3 | 0xF5000000ULL);
 
-        // NEW 48 High-ROI Orthogonal V5 Models (52..99 -> lanes 80..127!)
-        // High-order byte models (52..56)
-        h_nc[52] = h_o9;
-        h_nc[53] = h_o11;
-        h_nc[54] = h_o14;
-        h_nc[55] = h_o16;
-        h_nc[56] = h_o20;
-        // Rich sparse gaps (57..65)
+        h_nc[52] = h_o9;  h_nc[53] = h_o11; h_nc[54] = h_o14; h_nc[55] = h_o16; h_nc[56] = h_o20;
         h_nc[57] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev2 << 8) | prev5 | 0x125000000ULL);
         h_nc[58] = splitmix64(((uint64_t)prev1 << 16) | ((uint64_t)prev3 << 8) | prev4 | 0x134000000ULL);
         h_nc[59] = splitmix64(((uint64_t)prev2 << 16) | ((uint64_t)prev3 << 8) | prev5 | 0x235000000ULL);
@@ -1137,19 +1255,16 @@ struct B12V5Engine {
         h_nc[63] = splitmix64(((uint64_t)prev1 << 8) | prev6 | 0x160000ULL);
         h_nc[64] = splitmix64(((uint64_t)prev1 << 8) | prev7 | 0x170000ULL);
         h_nc[65] = splitmix64(((uint64_t)prev1 << 8) | prev8 | 0x180000ULL);
-        // V21 Article-Title Conditioned Models (66..70)
         h_nc[66] = hash_mix(h_th, (uint64_t)prev1);
         h_nc[67] = hash_mix(h_th, h_o2);
         h_nc[68] = hash_mix(h_th, wt.wh[0]);
         h_nc[69] = hash_mix(h_th, wt.wh[1]);
         h_nc[70] = hash_mix(h_th, ((uint64_t)prev_cls1 << 8) | (uint64_t)prev1);
-        // Record / Repeating Table Stride Models (71..75)
         h_nc[71] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)prev1 << 8) | (uint64_t)(rlen_eff & 255) | 0xB1000000ULL);
         h_nc[72] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)rec_bm << 8) | prev1 | 0xB2000000ULL);
         h_nc[73] = splitmix64(((uint64_t)rec_b1 << 16) | ((uint64_t)rec_b2 << 8) | prev1 | 0xB3000000ULL);
         h_nc[74] = splitmix64(((uint64_t)(rec_col & 255) << 16) | ((uint64_t)rec_b1 << 8) | prev1 | 0xB4000000ULL);
         h_nc[75] = splitmix64(((uint64_t)plp << 16) | ((uint64_t)pl0 << 8) | prev1 | 0xB5000000ULL);
-        // Deep Word & Morphology Models (76..87)
         h_nc[76] = hash_mix(h_w0w1, wt.wh[2]);
         h_nc[77] = hash_mix(h_nc[6], wt.wh[4]);
         h_nc[78] = hash_mix(wt.wh[1], wt.wh[4]);
@@ -1162,7 +1277,6 @@ struct B12V5Engine {
         h_nc[85] = hash_mix(wt.wh[1], (uint64_t)wt.cur_wlen);
         h_nc[86] = hash_mix(wt.wh[0], ((uint64_t)prev_cls1 << 4) | (uint64_t)prev_cls2);
         h_nc[87] = hash_mix(wt.wh_lo[0], wt.wh[2]);
-        // Structural / Wiki / Case-Insensitive / Match-Interaction Models (88..99)
         h_nc[88] = splitmix64(((uint64_t)br.top_type() << 20) | ((uint64_t)br.depth_bin() << 16) | ((uint64_t)prev1 << 8) | prev2);
         h_nc[89] = hash_mix(wt.wh[1], ((uint64_t)br.top_type() << 4) | br.depth_bin());
         h_nc[90] = splitmix64(((uint64_t)br.top_type() << 16) | ((uint64_t)prev_nl_byte << 8) | prev1 | 0xC1000000ULL);
@@ -1174,26 +1288,33 @@ struct B12V5Engine {
         h_nc[96] = splitmix64(((uint64_t)m_bin << 16) | ((uint64_t)prev1 << 8) | prev2 | 0xC7000000ULL);
         h_nc[97] = splitmix64(((uint64_t)longest_m_byte << 16) | ((uint64_t)prev1 << 8) | (uint64_t)m_bin | 0xC8000000ULL);
         h_nc[98] = hash_mix(h_o3_lo, (uint64_t)prev1);
-        h_nc[99] = h_o5_lo;
 
-        // Prefetch high-nibble 16-byte cache blocks!
+        // Prefetch high-nibble blocks (4-way 64B cache lines on top 32 models!)
         uint8_t* blk_ptr[N_NC];
         uint8_t tag_nc[N_NC];
         uint8_t s_nc[N_NC];
         for (int j = 0; j < N_NC; ++j) {
-            uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
-            uint8_t* ptr = nc_tab[j].data() + b0;
-            blk_ptr[j] = ptr;
             uint8_t tag = (uint8_t)((h_nc[j] >> 32) & 0xFFu);
             tag_nc[j] = (tag == 0) ? 1 : tag;
+            if (nc_is_assoc4[j]) {
+                uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 6;
+                blk_ptr[j] = nc_tab[j].data() + b0;
+            } else {
+                uint32_t b0 = (uint32_t)(h_nc[j] & (uint64_t)nc_blk_mask[j]) << 4;
+                blk_ptr[j] = nc_tab[j].data() + b0;
+            }
 #if defined(__GNUC__) || defined(__clang__)
-            __builtin_prefetch(ptr, 1, 1);
+            __builtin_prefetch(blk_ptr[j], 1, 1);
 #endif
         }
         for (int c = 0; c < N_ICM; ++c) icm[c].begin_byte();
         for (int j = 0; j < N_NC; ++j) {
-            uint8_t* ptr = blk_ptr[j];
-            if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+            if (nc_is_assoc4[j]) {
+                blk_ptr[j] = lookup_assoc4_nc16(blk_ptr[j], tag_nc[j]);
+            } else {
+                uint8_t* ptr = blk_ptr[j];
+                if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+            }
         }
 
         const int p1_c4 = prev_cls1 >> 1;
@@ -1202,7 +1323,7 @@ struct B12V5Engine {
         const int lent_bin = (lent < 1.2f) ? 0 : ((lent < 2.8f) ? 1 : ((lent < 4.5f) ? 2 : 3));
         const int lm_t1_c = byte_class8((uint8_t)lm_top1) >> 1;
         const int pnl_c = byte_class8(prev_nl_byte) >> 1;
-        const int th_bin = (int)(h_th & 31ULL);
+        const int th_bin = (int)(h_th & 63ULL);
         const int rec_act = (rlen_eff > 1) ? 1 : 0;
 
         int node = 1;
@@ -1211,22 +1332,31 @@ struct B12V5Engine {
         float byte_sse_bits = 0.0f;
 
         for (int k = 0; k < 8; ++k) {
+            const int nb = (k >= 4) ? 1 : 0;
             if (k == 4) {
                 uint64_t hi_nib = (uint64_t)(node & 15) + 0xA5A5A5A5ULL;
                 for (int j = 0; j < N_NC; ++j) {
                     uint64_t hl = hash_mix(h_nc[j], hi_nib);
-                    uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 4;
-                    uint8_t* ptr = nc_tab[j].data() + b0;
-                    blk_ptr[j] = ptr;
                     uint8_t tag = (uint8_t)((hl >> 32) & 0xFFu);
                     tag_nc[j] = (tag == 0) ? 1 : tag;
+                    if (nc_is_assoc4[j]) {
+                        uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 6;
+                        blk_ptr[j] = nc_tab[j].data() + b0;
+                    } else {
+                        uint32_t b0 = (uint32_t)(hl & (uint64_t)nc_blk_mask[j]) << 4;
+                        blk_ptr[j] = nc_tab[j].data() + b0;
+                    }
 #if defined(__GNUC__) || defined(__clang__)
-                    __builtin_prefetch(ptr, 1, 1);
+                    __builtin_prefetch(blk_ptr[j], 1, 1);
 #endif
                 }
                 for (int j = 0; j < N_NC; ++j) {
-                    uint8_t* ptr = blk_ptr[j];
-                    if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+                    if (nc_is_assoc4[j]) {
+                        blk_ptr[j] = lookup_assoc4_nc16(blk_ptr[j], tag_nc[j]);
+                    } else {
+                        uint8_t* ptr = blk_ptr[j];
+                        if (__builtin_expect(ptr[0] != tag_nc[j], 0)) reset_nc_block16(ptr, tag_nc[j]);
+                    }
                 }
                 sub_node = 1;
             }
@@ -1237,7 +1367,6 @@ struct B12V5Engine {
             const uint32_t i_o1 = ((uint32_t)prev1 << 8) | (uint32_t)node;
             const uint8_t s_o1 = t_o1[i_o1];
 
-            // Tighter probability clamps (cmix-neif-2.0 proven: 3e-8 LM / 1e-6 others)
             float p_lm = 0.5f;
             if (step_has_lm) {
                 p_lm = clampf(lm_tree[2 * node + 1] / std::max(lm_tree[node], 1e-12f), 3e-8f, 1.0f - 3e-8f);
@@ -1258,7 +1387,7 @@ struct B12V5Engine {
                 float p_fw = clampf(fw_tree[2 * node + 1] / std::max(fw_tree[node], 1e-12f), 1e-6f, 1.0f - 1e-6f);
                 x[4] = lut->stretch(p_fw);
             } else {
-                x[4] = sm.predict_logit(19, s_nc[18]);
+                x[4] = sm.predict_logit(19, nb, s_nc[18]);
             }
             x[5] = 1.0f;
 
@@ -1286,18 +1415,17 @@ struct B12V5Engine {
             }
 
             x[10] = best_mlog;
-            x[11] = sm.predict_logit(0, s_nc[0]);
-            x[12] = sm.predict_logit(1, s_nc[1]);
-            x[13] = sm.predict_logit(2, s_nc[2]);
-            x[14] = sm.predict_logit(3, s_nc[3]);
-            x[21] = sm.predict_logit(9, s_o1);
-            x[22] = sm.predict_logit(10, s_nc[9]);
-            x[23] = sm.predict_logit(11, s_nc[10]);
-            x[24] = sm.predict_logit(12, s_nc[11]);
-            x[27] = sm.predict_logit(15, s_nc[14]);
+            x[11] = sm.predict_logit(0, nb, s_nc[0]);
+            x[12] = sm.predict_logit(1, nb, s_nc[1]);
+            x[13] = sm.predict_logit(2, nb, s_nc[2]);
+            x[14] = sm.predict_logit(3, nb, s_nc[3]);
+            x[21] = sm.predict_logit(9, nb, s_o1);
+            x[22] = sm.predict_logit(10, nb, s_nc[9]);
+            x[23] = sm.predict_logit(11, nb, s_nc[10]);
+            x[24] = sm.predict_logit(12, nb, s_nc[11]);
+            x[27] = sm.predict_logit(15, nb, s_nc[14]);
             x[29] = gram.predict_bit_logit(k, *lut);
 
-            // Always evaluate ICMs so their bit_alive state stays strictly synced even on skipped bits!
             float icm_logits[N_ICM];
             for (int c = 0; c < N_ICM; ++c) icm_logits[c] = icm[c].predict_bit(k);
 
@@ -1310,7 +1438,9 @@ struct B12V5Engine {
             alignas(32) float xt[128];
             alignas(32) float z1_in[32];
             int c0[M0];
-            int l1_ctx = 0, s1_ctx = 0, s2_ctx = 0, s3_ctx = 0, bu1 = 0, bu2 = 0, bu3 = 0;
+            int l1_ctx = 0, s1_ctx = 0, s2_ctx = 0, s3_ctx = 0, s4_ctx = 0, s5_ctx = 0;
+            int b0_1 = 0, b0_2 = 0, b0_3 = 0, b0_4 = 0, b0_5 = 0;
+            float fr1 = 0.0f, fr2 = 0.0f, fr3 = 0.0f, fr4 = 0.0f, fr5 = 0.0f;
 
             if (skip_bit) {
                 skipped_bits_cnt++;
@@ -1318,7 +1448,7 @@ struct B12V5Engine {
                     float* tf = out_trace_feats + k * 32;
                     for (int m = 0; m < 20; ++m) tf[m] = adepth.z;
                     tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29];
-                    tf[24] = sm.predict_logit(16, s_nc[15]);
+                    tf[24] = sm.predict_logit(16, nb, s_nc[15]);
                     tf[25] = (float)k * (1.0f / 7.0f); tf[26] = prev_bit_f;
                     tf[27] = prev_surprise; tf[28] = lmax; tf[29] = lent * 0.125f;
                     tf[30] = (float)best_mlen_bit * (1.0f / 16.0f);
@@ -1326,25 +1456,29 @@ struct B12V5Engine {
                     if (out_trace_skipped) out_trace_skipped[k] = 1;
                 }
             } else {
-                // Phase B: Fill remaining lanes 6..127!
-                x[6]  = sm.predict_logit(20, s_nc[19]);
+                x[6]  = sm.predict_logit(20, nb, s_nc[19]);
                 x[7]  = short_mlog;
                 x[8]  = long_mlog;
-                x[9]  = sm.predict_logit(21, s_nc[20]);
-                for (int j = 4; j < 8; ++j) x[11 + j] = sm.predict_logit(j, s_nc[j]);
+                x[9]  = sm.predict_logit(21, nb, s_nc[20]);
+                for (int j = 4; j < 8; ++j) x[11 + j] = sm.predict_logit(j, nb, s_nc[j]);
                 x[19] = wm_log;
-                x[20] = sm.predict_logit(8,  s_nc[8]);
-                x[25] = sm.predict_logit(13, s_nc[12]);
-                x[26] = sm.predict_logit(14, s_nc[13]);
-                x[28] = sm.predict_logit(16, s_nc[15]);
-                x[30] = sm.predict_logit(17, s_nc[16]);
-                x[31] = sm.predict_logit(18, s_nc[17]);
-                for (int j = 21; j < 52; ++j) x[11 + j] = sm.predict_logit(j + 1, s_nc[j]);
+                x[20] = sm.predict_logit(8,  nb, s_nc[8]);
+                x[25] = sm.predict_logit(13, nb, s_nc[12]);
+                x[26] = sm.predict_logit(14, nb, s_nc[13]);
+                x[28] = sm.predict_logit(16, nb, s_nc[15]);
+                x[30] = sm.predict_logit(17, nb, s_nc[16]);
+                x[31] = sm.predict_logit(18, nb, s_nc[17]);
+                for (int j = 21; j < 52; ++j) x[11 + j] = sm.predict_logit(j + 1, nb, s_nc[j]);
                 x[63] = second_mlog;
-                // Lanes 64..79: 16 True ICM models!
                 for (int c = 0; c < N_ICM; ++c) x[64 + c] = icm_logits[c];
-                // Lanes 80..127: 48 NEW V5 Orthogonal NC models (j = 52..99)!
-                for (int j = 52; j < N_NC; ++j) x[28 + j] = sm.predict_logit(j + 1, s_nc[j]);
+                for (int j = 52; j < N_NC; ++j) x[28 + j] = sm.predict_logit(j + 1, nb, s_nc[j]);
+                // Lane 127: Fast-Adapting Local 8 MB PPMd O6 Expert!
+                if (has_ppmd_loc) {
+                    float p_loc = clampf(ppmd_loc_tree[2 * node + 1] / std::max(ppmd_loc_tree[node], 1e-12f), 1e-6f, 1.0f - 1e-6f);
+                    x[127] = lut->stretch(p_loc);
+                } else {
+                    x[127] = x[1];
+                }
 
                 precond.apply(x, xt);
 
@@ -1366,19 +1500,18 @@ struct B12V5Engine {
                 c0[9]  = (pp_cbin << 6) | ((best_mlen_bit > 0 ? 1 : 0) << 5) | (k << 2) | p1_c4;
                 c0[10] = (v15_zone << 6) | (k << 3) | prev_cls1;
                 c0[11] = ((gram.active ? 1 : 0) << 7) | ((int)(br.top_type() & 3) << 5) | (k << 2) | p1_c4;
-                c0[12] = ((int)prev2 << 2) | (k >> 1);
+                c0[12] = ((int)prev2 << 3) | k;  // 2048 rows!
                 c0[13] = ((int)run_bin << 6) | (p1_c4 << 4) | (k << 1) | agree;
                 c0[14] = (dis_bin << 6) | (mb_now << 4) | (k << 1) | (lm_cbin >> 1);
                 c0[15] = k;
-                // 8 NEW V5 L0 mixer contexts (16..23)
-                c0[16] = (th_bin << 3) | k;                                            // 256: Article-title cluster x bit
-                c0[17] = (rec_act << 7) | (col_bin << 5) | (p1_c4 << 3) | k;          // 256: Table/record mode x bit
-                c0[18] = ((int)(prev3 & 63) << 3) | k;                                // 512: prev3 x bit
-                c0[19] = (icm_agree << 7) | (pp_cbin << 5) | (mb_now << 3) | k;       // 256: ICM-PPMd agreement x match
-                c0[20] = (v15_zone << 6) | (dsp_bin << 4) | (p1_c4 << 2) | (k >> 1);  // 256: Dict/word zone x dist_sp
-                c0[21] = (wt.in_multibyte_payload() ? 128 : 0) | ((prev1 & 15) << 3) | k; // 256: Multi-byte dict payload!
-                c0[22] = ((ntop4 & 15) << 5) | (prev_cls1 << 2) | mb_now;             // 512: Partial-byte tree x match
-                c0[23] = (lm_cbin << 6) | (pp_cbin << 4) | (mb_now << 2) | (k >> 1);  // 256: 3-way expert confidence!
+                c0[16] = (th_bin << 3) | k;                                            // 512 rows
+                c0[17] = (rec_act << 7) | (col_bin << 5) | (p1_c4 << 3) | k;          // 256 rows
+                c0[18] = ((int)(prev3 & 63) << 3) | k;                                // 512 rows
+                c0[19] = (icm_agree << 7) | (pp_cbin << 5) | (mb_now << 3) | k;       // 256 rows
+                c0[20] = (v15_zone << 6) | (dsp_bin << 4) | (p1_c4 << 2) | (k >> 1);  // 256 rows
+                c0[21] = (wt.in_multibyte_payload() ? 128 : 0) | ((prev1 & 15) << 3) | k;
+                c0[22] = ((ntop4 & 15) << 6) | (prev_cls1 << 3) | k;                  // 1024 rows
+                c0[23] = (lm_cbin << 6) | (pp_cbin << 4) | (mb_now << 2) | (k >> 1);
 
                 std::memset(z1_in, 0, sizeof(z1_in));
                 float l0_sum = 0.0f, best_l0_abs = -1.0f, best_l0_z = 0.0f;
@@ -1396,12 +1529,11 @@ struct B12V5Engine {
                 }
                 p_l0_eval = lut->squash(l0_sum * (1.0f / (float)M0));
 
-                // Remaining 8 lanes of L1 input vector (24..31 -> exact 32-wide AVX2 dot32!)
                 z1_in[24] = x[0];
                 z1_in[25] = x[1];
                 z1_in[26] = x[10];
                 z1_in[27] = 1.0f;
-                z1_in[28] = clampf(std::fabs(x[2]), 0.0f, 8.0f);
+                z1_in[28] = x[127];  // Local PPMd O6 directly in L1!
                 z1_in[29] = lmax;
                 z1_in[30] = (float)k * (1.0f / 7.0f);
                 z1_in[31] = prev_err;
@@ -1410,30 +1542,36 @@ struct B12V5Engine {
                 float* w1a = &W1_add[(size_t)l1_ctx * 32];
                 float z_l1 = dot32(W1_base, z1_in) + dot32(w1a, z1_in);
 
-                const float s4[4] = {x[0], x[1], x[10], best_l0_z};
+                const float s4[4] = {step_has_lm ? x[0] : x[127], x[1], x[10], best_l0_z};
                 float s_bay = bayes.predict(s4, *lut);
                 float z_bay = clampf(z_l1 + bayes.w_bay * s_bay, -15.5f, 15.5f);
                 p_l1_eval = lut->squash(z_bay);
 
-                // 3-Stage Context-Conditioned SSE + cmix-neif-2.0 proven 0.45*SSE + 0.55*L1 blend!
+                // 5-Stage High-Resolution Interpolated APM/SSE Cascade!
                 s1_ctx = (k << 5) | (lm_cbin << 3) | prev_cls1;
-                float z_sse1 = sse1.predict_and_prep(s1_ctx, z_bay, bu1, *lut, 0.35f);
+                float z_sse1 = sse1.predict_and_prep(s1_ctx, z_bay, b0_1, fr1, *lut, 0.32f);
                 p_s1_eval = lut->squash(z_sse1);
 
                 s2_ctx = ((ntop4 & 15) << 5) | (v15_zone << 3) | prev_cls1;
-                float z_sse2 = sse2.predict_and_prep(s2_ctx, z_sse1, bu2, *lut, 0.30f);
+                float z_sse2 = sse2.predict_and_prep(s2_ctx, z_sse1, b0_2, fr2, *lut, 0.28f);
 
-                s3_ctx = ((int)(prev1 & 31) << 5) | (mb_now << 3) | k;
-                float z_sse3 = sse3.predict_and_prep(s3_ctx, z_sse2, bu3, *lut, 0.28f);
+                s3_ctx = ((int)prev1 << 3) | k;  // 2048 ctx: EXACT prev1 x bit_k!
+                float z_sse3 = sse3.predict_and_prep(s3_ctx, z_sse2, b0_3, fr3, *lut, 0.28f);
 
-                float z_blend = clampf(0.65f * z_sse3 + 0.35f * z_bay, -15.5f, 15.5f);
+                s4_ctx = ((int)(prev1 & 63) << 6) | ((ntop4 & 7) << 3) | (mb_now << 1) | agree;  // 4096 ctx
+                float z_sse4 = sse4.predict_and_prep(s4_ctx, z_sse3, b0_4, fr4, *lut, 0.25f);
+
+                s5_ctx = ((int)(prev2 & 31) << 7) | (prev_cls1 << 4) | (pp_cbin << 2) | (k >> 1);  // 4096 ctx
+                float z_sse5 = sse5.predict_and_prep(s5_ctx, z_sse4, b0_5, fr5, *lut, 0.25f);
+
+                float z_blend = clampf(0.60f * z_sse5 + 0.40f * z_bay, -15.5f, 15.5f);
                 p_final = lut->squash(z_blend);
 
                 if (out_trace_feats) {
                     float* tf = out_trace_feats + k * 32;
                     for (int m = 0; m < 16; ++m) tf[m] = z1_in[m];
-                    tf[16] = z_l1; tf[17] = z_bay; tf[18] = z_sse2; tf[19] = z_blend;
-                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29]; tf[24] = x[64];
+                    tf[16] = z_l1; tf[17] = z_bay; tf[18] = z_sse3; tf[19] = z_blend;
+                    tf[20] = x[0]; tf[21] = x[1]; tf[22] = x[10]; tf[23] = x[29]; tf[24] = x[127];
                     tf[25] = (float)k * (1.0f / 7.0f); tf[26] = prev_bit_f;
                     tf[27] = prev_surprise; tf[28] = lmax; tf[29] = lent * 0.125f;
                     tf[30] = (float)best_mlen_bit * (1.0f / 16.0f);
@@ -1442,7 +1580,6 @@ struct B12V5Engine {
                 }
             }
 
-            // Symmetric Arithmetic Code / Decode!
             int bit;
             if (is_decode) {
                 bit = range_dec.decode_bit(p_final);
@@ -1455,31 +1592,35 @@ struct B12V5Engine {
 
             if (!skip_bit) {
                 active_steps++;
-                // Longer cmix-neif-2.0 style learning-rate schedule
-                float decay = (active_steps < 4000000ULL) ? 1.0f :
-                              ((active_steps < 20000000ULL) ? 0.65f :
-                              ((active_steps < 80000000ULL) ? 0.35f : 0.22f));
+                float decay = (active_steps < 6000000ULL) ? 1.0f :
+                              ((active_steps < 30000000ULL) ? 0.65f :
+                              ((active_steps < 120000000ULL) ? 0.35f : 0.22f));
                 const float e_bay = p_l1_eval - (float)bit;
-                const float lr1 = 0.0022f * decay;
+                const float lr1 = 0.0025f * decay;
                 bayes.update(bit, e_bay, lr1);
                 if (std::fabs(e_bay) > 0.004f) {
-                    const float lr1_ada = 0.022f * decay;
+                    const float lr1_ada = 0.024f * decay;
                     update_w1_base_adagrad32(W1_base, G1_base, z1_in, e_bay, lr1_ada);
                     axpy32_clamp(&W1_add[(size_t)l1_ctx * 32], z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                 }
                 float* w1a = &W1_add[(size_t)l1_ctx * 32];
                 for (int m = 0; m < M0; ++m) {
+                    int r_idx = row_off[m] + c0[m];
+                    uint16_t rc = W0_cnt[r_idx];
+                    if (rc < 2048) W0_cnt[r_idx] = (uint16_t)(rc + 1);
                     float e_local = lut->squash(z1_in[m]) - (float)bit;
                     float w_eff = clampf(W1_base[m] + w1a[m], 0.04f, 1.5f);
                     float e_e2e = 0.45f * e_local + 0.55f * e_bay * (w_eff * (float)M0 * 0.45f);
-                    float step = -kLr0[m] * decay * e_e2e;
+                    float step = -kLr0[m] * row_lr_lut[rc] * e_e2e;
                     if (std::fabs(step) > 5e-5f) {
-                        axpy128_clamp(&W0[(size_t)(row_off[m] + c0[m]) * 128], xt, step, 4.0f);
+                        axpy128_clamp(&W0[(size_t)r_idx * 128], xt, step, 4.0f);
                     }
                 }
-                sse1.update(s1_ctx, bu1, bit);
-                sse2.update(s2_ctx, bu2, bit);
-                sse3.update(s3_ctx, bu3, bit);
+                sse1.update(s1_ctx, b0_1, fr1, bit);
+                sse2.update(s2_ctx, b0_2, fr2, bit);
+                sse3.update(s3_ctx, b0_3, fr3, bit);
+                sse4.update(s4_ctx, b0_4, fr4, bit);
+                sse5.update(s5_ctx, b0_5, fr5, bit);
             }
 
             float pt_lm = bit ? p_lm : (1.0f - p_lm);
@@ -1500,11 +1641,11 @@ struct B12V5Engine {
             gram.perceive_bit(k, bit);
             for (int c = 0; c < N_ICM; ++c) icm[c].update_bit(k, bit, *lut);
 
-            sm.update(9, s_o1, bit, *lut);
+            sm.update(9, nb, s_o1, bit, *lut);
             t_o1[i_o1] = sa->next[s_o1][bit];
             for (int j = 0; j < N_NC; ++j) {
                 int sm_id = (j < 9) ? j : (j + 1);
-                sm.update(sm_id, s_nc[j], bit, *lut);
+                sm.update(sm_id, nb, s_nc[j], bit, *lut);
                 blk_ptr[j][sub_node] = sa->next[s_nc[j]][bit];
             }
 
@@ -1518,7 +1659,6 @@ struct B12V5Engine {
         if (out_byte_bits) *out_byte_bits = byte_sse_bits;
         const uint8_t true_b = decoded_b;
 
-        // End-of-Byte Updates (strictly causal!)
 #ifdef ENABLE_STREAM_PPMD
         if (ppmd_live) {
             ppmd_byte_ctx = true_b;
@@ -1535,6 +1675,14 @@ struct B12V5Engine {
             live_ppmd_pmax = mx;
             live_ppmd_top1 = top1;
             for (int j = 255; j >= 1; --j) ppmd_tree[j] = ppmd_tree[2 * j] + ppmd_tree[2 * j + 1];
+        }
+        if (ppmd_local) {
+            ppmd_loc_ctx = true_b;
+            ppmd_local->Perceive(true_b);
+            ppmd_local->ByteUpdate();
+            const auto& prl = ppmd_local->BytePredict();
+            for (int j = 0; j < 256; ++j) ppmd_loc_tree[256 + j] = prl[j];
+            for (int j = 255; j >= 1; --j) ppmd_loc_tree[j] = ppmd_loc_tree[2 * j] + ppmd_loc_tree[2 * j + 1];
         }
 #endif
         for (int c = 0; c < N_ICM; ++c) icm[c].end_byte(true_b);
