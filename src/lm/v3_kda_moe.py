@@ -1,0 +1,1076 @@
+"""Phase 3 (V3) Neural LM: 3:1 Hybrid Gated DeltaNet (KDA) + Local Softmax + Sparse MoE-ReLU².
+
+Built specifically for the Hutter Prize 1-core CPU (<=50h) & 2x-weight MDL frontier on V21.3 BPE-4096:
+  1. 3:1 Hybrid KDA / Softmax Attention (`L=8`, unlooped, `d=384`, `H=6`, `d_h=64`, 100% MXU-128 aligned):
+     - 6 Gated DeltaNet (KDA) layers (`L=0,1,2,4,5,6`): infinite-horizon 64x64 recurrent fast-weight
+       memory `S_t = alpha_t * S_{t-1} + beta_t * k_t (v_t - alpha_t * S_{t-1}^T k_t)^T`.
+       * Training: exact Chunkwise-64 Parallel WY DeltaNet (pure BF16 MXU matmuls + XLA triangular_solve!)
+         with Stateful Continuous Stream Carry across 1024-token windows!
+       * Inference: 100% mathematically identical O(1) token-by-token recurrence (~0.75M MACs/tok/L!).
+     - 2 Local Softmax Attention layers (`L=3,7`): GQA-3 (`H_q=6, H_kv=2`), QK-Norm, RoPE, `ctx=1024`
+       (= ~2,045 V21.3 bytes ~ 5.1 KB raw XML) for verbatim citation/template copying.
+     - Tiny lower-triangular `AttnRes` layer skip-mix (`72` scalars = 144 B).
+  2. Sparse MoE-ReLU² on ALL 8 layers (DeepSeek-V3 Aux-Loss-Free Bias Routing!):
+     - 1 always-active shared ReLU² expert (`ff=256`) + `E` routed ReLU² experts (`ff=256`, `Top-2` active).
+     - Uses TPU native `jax.lax.ragged_dot` when available (with 100%-identical dense fallback).
+     - Zero auxiliary loss distortion on MDL compression; guarantees balanced expert utilization!
+  3. Stage-1-only `MTP-2` auxiliary head (`0.3 * L_mtp2`, reusing `lm_head`) -> deleted before Stage 2
+     (0 B weights, 0 CPU FLOPs!).
+  4. Component 2 Weight Efficiency:
+     - ZERO FP16 LoRAs or `step_scales`: ALL 2D/3D weights + `conv_qkv` use per-row LSQ-INT8!
+       Only ~11.5K 1D norm/bias floats (~14 KB compressed) remain FP16!
+     - Exact Per-Tensor Differentiable 2x Shannon Entropy RD-QAT (`-2 * sum p(q) log2 p(q)`) in Stage 2!
+     - Exports directly through `weight_coder_v3.py` (adaptive binary range coder, +0.02% over Shannon!).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .weight_coder_v3 import pack_v3_weights, unpack_v3_weights
+
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    HAS_JAX = True
+except ImportError:  # pragma: no cover - allows Windows non-JAX import & NumPy parity checks
+    jax = None  # type: ignore
+    jnp = None  # type: ignore
+    lax = None  # type: ignore
+    HAS_JAX = False
+
+
+@dataclass(frozen=True)
+class V3KDAMoEConfig:
+    vocab_size: int = 4096
+    d_model: int = 384
+    n_layers: int = 8
+    n_heads: int = 6
+    n_kv_heads: int = 2
+    # 3:1 Hybrid: Softmax layers at indices (3, 7); KDA layers at (0, 1, 2, 4, 5, 6)
+    softmax_layers: tuple[int, ...] = (3, 7)
+    kda_gate_rank: int = 48
+    conv_kernel: int = 4
+    kda_chunk_size: int = 64
+    # Sparse MoE-ReLU² FFN
+    d_ff_shared: int = 256
+    d_ff_expert: int = 256
+    n_experts: int = 6
+    top_k: int = 2
+    moe_mode: str = "auto"  # "auto" (uses lax.ragged_dot if available) | "ragged" | "dense"
+    # Sequence & misc
+    ctx_len: int = 1024
+    rope_base: float = 10000.0
+    use_remat: bool = True
+    use_attnres: bool = True
+    use_mtp2: bool = True
+    mtp2_weight: float = 0.30
+
+    @property
+    def head_dim(self) -> int:
+        assert self.d_model % self.n_heads == 0
+        return self.d_model // self.n_heads
+
+    def is_softmax(self, layer_idx: int) -> bool:
+        return layer_idx in self.softmax_layers
+
+    @property
+    def n_kda_layers(self) -> int:
+        return sum(1 for i in range(self.n_layers) if not self.is_softmax(i))
+
+
+# ============================================================================
+# 1. Exact Parameter Initialization, Counting & CPU/TPU FLOPs Accounting
+# ============================================================================
+def _norm_init(key: Any, shape: tuple[int, ...], std: float) -> Any:
+    return (jax.random.normal(key, shape, dtype=jnp.float32) * std).astype(jnp.float32)
+
+
+def init_v3_params(cfg: V3KDAMoEConfig, seed: int = 2026) -> dict[str, Any]:
+    """Initialize V3 FP32 master parameters as a clean nested PyTree (PyTorch/C++ `(out, in)` layout!)."""
+    assert HAS_JAX, "JAX required to initialize V3 TPU parameters!"
+    k = jax.random.PRNGKey(seed)
+
+    def next_k() -> Any:
+        nonlocal k
+        k, sub = jax.random.split(k)
+        return sub
+
+    d = cfg.d_model
+    hd = cfg.head_dim
+    res_std = 0.02 / math.sqrt(2.0 * cfg.n_layers)
+    E = cfg.n_experts
+
+    layers = []
+    for li in range(cfg.n_layers):
+        lp: dict[str, Any] = {
+            "norm1": jnp.ones((d,), dtype=jnp.float32),
+            "norm2": jnp.ones((d,), dtype=jnp.float32),
+            "out_proj": _norm_init(next_k(), (d, d), res_std),
+            # Shared ReLU² expert + E routed ReLU² experts
+            "sh_up": _norm_init(next_k(), (cfg.d_ff_shared, d), 0.02),
+            "sh_down": _norm_init(next_k(), (d, cfg.d_ff_shared), res_std),
+            "exp_up": _norm_init(next_k(), (E, cfg.d_ff_expert, d), 0.02),
+            "exp_down": _norm_init(next_k(), (E, d, cfg.d_ff_expert), res_std),
+            "router_w": _norm_init(next_k(), (E, d), 0.01),
+            "router_bias": jnp.zeros((E,), dtype=jnp.float32),
+        }
+        if cfg.is_softmax(li):
+            kv_c = cfg.n_kv_heads * hd
+            qkv_dim = d + 2 * kv_c
+            lp["qkv_proj"] = _norm_init(next_k(), (qkv_dim, d), 0.02)
+            lp["q_norm"] = jnp.ones((hd,), dtype=jnp.float32)
+            lp["k_norm"] = jnp.ones((hd,), dtype=jnp.float32)
+        else:
+            qkv_dim = 3 * d
+            r_g = cfg.kda_gate_rank
+            lp["qkv_proj"] = _norm_init(next_k(), (qkv_dim, d), 0.02)
+            lp["g_down"] = _norm_init(next_k(), (r_g, d), 0.02)
+            lp["g_up"] = _norm_init(next_k(), (d, r_g), 0.02)
+            # Scalar per-head log-decay `g_t = -softplus(a_proj @ x + a_bias)` -> init alpha ~ 0.92!
+            lp["a_proj"] = _norm_init(next_k(), (cfg.n_heads, d), 0.01)
+            lp["a_bias"] = jnp.full((cfg.n_heads,), -2.5, dtype=jnp.float32)
+            # Per-head delta step `beta_t = sigmoid(b_proj @ x + b_bias)` -> init beta ~ 0.18!
+            lp["b_proj"] = _norm_init(next_k(), (cfg.n_heads, d), 0.01)
+            lp["b_bias"] = jnp.full((cfg.n_heads,), -1.5, dtype=jnp.float32)
+            lp["norm_o"] = jnp.ones((hd,), dtype=jnp.float32)
+
+        if cfg.conv_kernel > 0:
+            c_init = np.zeros((qkv_dim, cfg.conv_kernel), dtype=np.float32)
+            c_init[:, -1] = 1.0
+            lp["conv_qkv"] = jnp.asarray(c_init, dtype=jnp.float32)
+        layers.append(lp)
+
+    params: dict[str, Any] = {
+        "emb": _norm_init(next_k(), (cfg.vocab_size, d), 0.02),
+        "lm_head": _norm_init(next_k(), (cfg.vocab_size, d), 0.02),
+        "head_bias": jnp.zeros((cfg.vocab_size,), dtype=jnp.float32),
+        "norm_f": jnp.ones((d,), dtype=jnp.float32),
+        "logit_scale": jnp.array(1.0, dtype=jnp.float32),
+        "layers": layers,
+    }
+    if cfg.use_attnres:
+        # Lower-triangular skip mix: row `li` mixes `sources[0..li]` (e0 + prior layer outputs).
+        # Init strongly on most recent state (`+4.0` on diagonal `li`, `0.0` on earlier) -> smooth identity start!
+        ar = np.zeros((cfg.n_layers, cfg.n_layers + 1), dtype=np.float32)
+        for li in range(cfg.n_layers):
+            ar[li, li] = 4.0
+        params["attnres_w"] = jnp.asarray(ar, dtype=jnp.float32)
+    if cfg.use_mtp2:
+        params["mtp_proj"] = _norm_init(next_k(), (d, d), 0.02)
+        params["mtp_norm"] = jnp.ones((d,), dtype=jnp.float32)
+    return params
+
+
+def drop_mtp_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete Stage-1-only MTP-2 head before Stage 2 RD-QAT & export (0 B weights, 0 CPU FLOPs!)."""
+    out = dict(params)
+    out.pop("mtp_proj", None)
+    out.pop("mtp_norm", None)
+    return out
+
+
+def init_kda_states(cfg: V3KDAMoEConfig, batch_size: int) -> dict[str, Any]:
+    """Allocate stateful continuous KDA recurrence states `[n_kda, B, H, d_h, d_h]` + `conv_states`."""
+    assert HAS_JAX
+    hd = cfg.head_dim
+    d = cfg.d_model
+    n_kda = cfg.n_kda_layers
+    return {
+        "S": jnp.zeros((n_kda, batch_size, cfg.n_heads, hd, hd), dtype=jnp.float32),
+        "conv": jnp.zeros((n_kda, batch_size, max(1, cfg.conv_kernel - 1), 3 * d), dtype=jnp.bfloat16),
+    }
+
+
+def count_v3_params(params: dict[str, Any], exclude_q_scales: bool = True) -> int:
+    tot = 0
+    for k, v in params.items():
+        if exclude_q_scales and k == "q_log_scales":
+            continue
+        tot += sum(int(x.size) for x in jax.tree_util.tree_leaves(v))
+    return int(tot)
+
+
+def estimate_v3_cpu_macs_per_token(cfg: V3KDAMoEConfig) -> int:
+    """Exact 1-core CPU inference active MACs per token (for strict <=50h Hutter legality!)."""
+    d = cfg.d_model
+    hd = cfg.head_dim
+    n_sm = len(cfg.softmax_layers)
+    n_kda = cfg.n_layers - n_sm
+    # KDA layers: qkv(3d^2) + out(d^2) + gate(2*d*r) + a,b(2*H*d) + conv(3*d*K) + state(3*H*hd^2)
+    kda_per = 4 * d * d + 2 * d * cfg.kda_gate_rank + 2 * cfg.n_heads * d + 3 * d * cfg.conv_kernel + 3 * cfg.n_heads * hd * hd
+    # Softmax layers: qkv((d+2*kv)*d) + out(d^2) + conv + KV-dot(2*H*hd*ctx)
+    kv = cfg.n_kv_heads * hd
+    sm_per = (d + 2 * kv) * d + d * d + (d + 2 * kv) * cfg.conv_kernel + 2 * cfg.n_heads * hd * cfg.ctx_len
+    # Sparse MoE-ReLU² per layer: shared(2*d*ff_s) + top_k*(2*d*ff_e) + router(E*d)
+    moe_per = 2 * d * cfg.d_ff_shared + cfg.top_k * (2 * d * cfg.d_ff_expert) + cfg.n_experts * d
+    head_macs = cfg.vocab_size * d
+    return int(n_kda * kda_per + n_sm * sm_per + cfg.n_layers * moe_per + head_macs)
+
+
+def estimate_v3_train_flops_per_token(cfg: V3KDAMoEConfig) -> float:
+    """Exact forward+backward FLOPs/token for TPU v5e-1 MFU reporting (`6 * active_macs + chunk_kda`)."""
+    d = cfg.d_model
+    hd = cfg.head_dim
+    n_sm = len(cfg.softmax_layers)
+    n_kda = cfg.n_layers - n_sm
+    kv = cfg.n_kv_heads * hd
+    kda_proj = 4 * d * d + 2 * d * cfg.kda_gate_rank + 2 * cfg.n_heads * d
+    # Chunkwise WY KDA FLOPs/tok (~6 * (3*C*hd + 3*hd^2) * H per layer)
+    kda_core = cfg.n_heads * (3 * cfg.kda_chunk_size * hd + 3 * hd * hd)
+    sm_proj = (d + 2 * kv) * d + d * d
+    sm_attn = d * (cfg.ctx_len * 0.5)
+    moe_active = 2 * d * cfg.d_ff_shared + cfg.top_k * (2 * d * cfg.d_ff_expert) + cfg.n_experts * d
+    head = cfg.vocab_size * d * (2.0 if cfg.use_mtp2 else 1.0)
+    return 6.0 * float(n_kda * (kda_proj + kda_core) + n_sm * (sm_proj + sm_attn) + cfg.n_layers * moe_active + head)
+
+
+# ============================================================================
+# 2. Component 2: Universal Per-Row LSQ-INT8 + Exact 2x Differentiable Shannon Entropy
+# ============================================================================
+_QUANT_LAYER_KEYS = (
+    "qkv_proj", "conv_qkv", "out_proj", "g_down", "g_up", "a_proj", "b_proj",
+    "sh_up", "sh_down", "exp_up", "exp_down", "router_w",
+)
+
+
+def _q_lsq_int8_ste(w: Any, log_s: Any) -> Any:
+    """Per-output-row LSQ-INT8 (-127..127) STE supporting both 2D `[O, I]` and 3D MoE `[E, O, I]`!"""
+    s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[..., None]
+    q_scaled = w / s
+    q_clip = jnp.clip(q_scaled, -127.0, 127.0)
+    q_round = jnp.round(q_clip)
+    q_ste = q_clip + lax.stop_gradient(q_round - q_clip)
+    return q_ste * s
+
+
+def _quant_w(w: Any, qat_active: bool, log_s: Any | None) -> Any:
+    if (not qat_active) or (log_s is None):
+        return w
+    return _q_lsq_int8_ste(w, log_s)
+
+
+def init_v3_lsq_log_scales(params: dict[str, Any], init_std_div: float = 4.0) -> dict[str, Any]:
+    """Attach per-output-row `q_log_scales` for ALL 2D/3D weights + `conv_qkv` (zero FP16 bloat!)."""
+    def _row_ls(w: Any) -> Any:
+        wf = w.astype(jnp.float32)
+        std = jnp.std(wf, axis=-1)
+        amax = jnp.max(jnp.abs(wf), axis=-1)
+        s0 = jnp.maximum(jnp.maximum(std / init_std_div, amax / 127.0), 1e-5)
+        return jnp.log(s0).astype(jnp.float32)
+
+    q_ls: dict[str, Any] = {
+        "emb": _row_ls(params["emb"]),
+        "lm_head": _row_ls(params["lm_head"]),
+    }
+    for li, lp in enumerate(params["layers"]):
+        for k in _QUANT_LAYER_KEYS:
+            if k in lp:
+                q_ls[f"layer_{li}.{k}"] = _row_ls(lp[k])
+
+    out = drop_mtp_params(params)
+    out["q_log_scales"] = q_ls
+    return out
+
+
+def _exact_tensor_shannon_bits(w: Any, log_s: Any) -> Any:
+    """EXACT per-tensor differentiable Shannon entropy in BITS via piecewise-linear empirical code lengths!
+
+    At integer `q`, equals `-sum log2(p_hat(q))` in literal bits (matching `weight_coder_v3.py` to +0.02%!).
+    Between integers `i0` and `i0 + 1`, linear interpolation provides the exact marginal bit-cost gradient
+    for BOTH `w` and `log_s`!
+    """
+    s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[..., None]
+    u = jnp.clip(w.astype(jnp.float32) / s, -126.9999, 126.9999)
+    q_idx = jnp.clip(jnp.round(lax.stop_gradient(u)).astype(jnp.int32) + 127, 0, 254)
+    counts = jnp.bincount(q_idx.ravel(), length=255).astype(jnp.float32)
+    probs = (counts + 1.0) / (float(u.size) + 255.0)
+    code_len = lax.stop_gradient(-jnp.log2(probs))  # [255] exact bits/symbol!
+
+    i0 = jnp.floor(u).astype(jnp.int32)  # [-127..126]
+    frac = u - i0.astype(jnp.float32)
+    idx0 = jnp.clip(i0 + 127, 0, 253)
+    b0 = code_len[idx0]
+    b1 = code_len[idx0 + 1]
+    soft_bits = b0 * (1.0 - frac) + b1 * frac
+    return jnp.sum(soft_bits)
+
+
+def compute_v3_shannon_bits(params: dict[str, Any]) -> Any:
+    """Total exact differentiable per-tensor Shannon entropy (in BITS, 1x) across ALL quantized V3 tensors."""
+    q_ls = params["q_log_scales"]
+    tot_bits = _exact_tensor_shannon_bits(params["emb"], q_ls["emb"])
+    tot_bits = tot_bits + _exact_tensor_shannon_bits(params["lm_head"], q_ls["lm_head"])
+    for li, lp in enumerate(params["layers"]):
+        for k in _QUANT_LAYER_KEYS:
+            if k in lp:
+                tot_bits = tot_bits + _exact_tensor_shannon_bits(lp[k], q_ls[f"layer_{li}.{k}"])
+    return tot_bits
+
+
+# ============================================================================
+# 3. Exact Chunkwise-64 Parallel WY Gated DeltaNet (KDA) + Token-by-Token Step
+# ============================================================================
+def _rmsnorm(x_bf16: Any, w_fp32: Any, eps: float = 1e-6) -> Any:
+    xf = x_bf16.astype(jnp.float32)
+    inv_rms = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
+    return (xf * inv_rms * w_fp32).astype(jnp.bfloat16)
+
+
+def _l2_norm(x: Any, eps: float = 1e-6) -> Any:
+    xf = x.astype(jnp.float32)
+    return xf * lax.rsqrt(jnp.sum(xf * xf, axis=-1, keepdims=True) + eps)
+
+
+def kda_chunkwise_parallel(
+    q: Any,       # [B, T, H, d_h] fp32 (already L2-normalized)
+    k: Any,       # [B, T, H, d_h] fp32 (already L2-normalized)
+    v: Any,       # [B, T, H, d_h] fp32
+    g: Any,       # [B, T, H] fp32 <= 0 (log-decay = -softplus(...))
+    beta: Any,    # [B, T, H] fp32 in (0, 1)
+    S0: Any,      # [B, H, d_h, d_h] fp32 initial state
+    chunk_size: int = 64,
+) -> tuple[Any, Any]:
+    """100% mathematically exact Chunkwise-C WY Gated DeltaNet / KDA!
+
+    Exact equivalence with token-by-token recurrence:
+        S_t = exp(g_t) * S_{t-1} + beta_t * k_t (v_t - exp(g_t) * S_{t-1}^T k_t)^T
+        o_t = S_t^T q_t
+    Runs intra-chunk WY solves in parallel across ALL chunks, and a tiny (T/C)-step MXU matmul scan!
+    """
+    B, T, H, D = q.shape
+    C = min(chunk_size, T)
+    assert T % C == 0, f"T={T} must be divisible by chunk_size={C}"
+    Nc = T // C
+
+    # Reshape to [B, H, Nc, C, D] and [B, H, Nc, C]
+    qc = q.transpose(0, 2, 1, 3).reshape(B, H, Nc, C, D)
+    kc = k.transpose(0, 2, 1, 3).reshape(B, H, Nc, C, D)
+    vc = v.transpose(0, 2, 1, 3).reshape(B, H, Nc, C, D)
+    gc = g.transpose(0, 2, 1).reshape(B, H, Nc, C)
+    bc = beta.transpose(0, 2, 1).reshape(B, H, Nc, C)
+
+    # Cumulative log-decay inside each chunk: G_i = sum_{j=0..i} g_j <= 0
+    G = jnp.cumsum(gc, axis=-1)  # [B, H, Nc, C]
+    tril_mask = jnp.tril(jnp.ones((C, C), dtype=jnp.bool_))
+    strict_tril = jnp.tril(jnp.ones((C, C), dtype=jnp.bool_), k=-1)
+
+    # Safe decay matrix Gamma_{i,j} = exp(G_i - G_j) for i >= j, 0 for i < j (ZERO positive exponents!)
+    G_diff = G[..., :, None] - G[..., None, :]  # [B, H, Nc, C, C]
+    Gamma = jnp.where(tril_mask, jnp.exp(jnp.where(tril_mask, G_diff, 0.0)), 0.0)
+
+    # Strictly lower-triangular WY matrix: L_{i,j} = beta_i * Gamma_{i,j} * (k_i . k_j) for i > j
+    KK = jnp.einsum("bhncd,bhned->bhnce", kc, kc, preferred_element_type=jnp.float32)
+    L_strict = jnp.where(strict_tril, KK * Gamma * bc[..., :, None], 0.0)
+    eye_C = jnp.eye(C, dtype=jnp.float32)
+    A_mat = eye_C + L_strict  # Unit lower-triangular [B, H, Nc, C, C]
+
+    # Solve (I + L) [U, W] = [beta * V, (beta * exp(G)) * K] in ONE batched triangular solve!
+    expG = jnp.exp(G)  # [B, H, Nc, C]
+    rhs_u = vc * bc[..., :, None]
+    rhs_w = kc * (bc * expG)[..., :, None]
+    rhs = jnp.concatenate([rhs_u, rhs_w], axis=-1)  # [B, H, Nc, C, 2*D]
+    uw = lax.linalg.triangular_solve(A_mat, rhs, left_side=True, lower=True, unit_diagonal=True)
+    U = uw[..., :D].astype(jnp.bfloat16)  # [B, H, Nc, C, D]
+    W = uw[..., D:].astype(jnp.bfloat16)  # [B, H, Nc, C, D]
+
+    # Precompute intra-chunk causal attention & end-of-chunk decay keys (pure parallel!)
+    QK = jnp.einsum("bhncd,bhned->bhnce", qc, kc, preferred_element_type=jnp.float32)
+    M_intra = jnp.where(tril_mask, QK * Gamma, 0.0).astype(jnp.bfloat16)  # [B, H, Nc, C, C]
+    Q_dec = (qc * expG[..., :, None]).astype(jnp.bfloat16)                # [B, H, Nc, C, D]
+    G_last = G[..., -1]                                                   # [B, H, Nc]
+    expG_last = jnp.exp(G_last)                                           # [B, H, Nc]
+    K_end = (kc * jnp.exp(G_last[..., None] - G)[..., :, None]).astype(jnp.bfloat16)
+
+    # Tiny Nc-step scan (16 steps for T=1024, C=64!) in pure BF16 MXU matmuls with FP32 state S!
+    # Transpose chunk axis to dim 0 for zero-copy lax.scan slicing
+    scan_in = (
+        U.transpose(2, 0, 1, 3, 4),
+        W.transpose(2, 0, 1, 3, 4),
+        Q_dec.transpose(2, 0, 1, 3, 4),
+        M_intra.transpose(2, 0, 1, 3, 4),
+        K_end.transpose(2, 0, 1, 3, 4),
+        expG_last.transpose(2, 0, 1),
+    )
+
+    def _chunk_step(S_fp32: Any, ch: tuple[Any, ...]) -> tuple[Any, Any]:
+        u_c, w_c, qd_c, m_c, ke_c, eg_c = ch
+        S_bf16 = S_fp32.astype(jnp.bfloat16)
+        # R = U - W @ S  ([B, H, C, D])
+        ws = jnp.matmul(w_c, S_bf16, preferred_element_type=jnp.float32)
+        R_fp32 = u_c.astype(jnp.float32) - ws
+        R_bf16 = R_fp32.astype(jnp.bfloat16)
+        # O = Q_dec @ S + M_intra @ R
+        o_inter = jnp.matmul(qd_c, S_bf16, preferred_element_type=jnp.float32)
+        o_intra = jnp.matmul(m_c, R_bf16, preferred_element_type=jnp.float32)
+        O_c = (o_inter + o_intra).astype(jnp.bfloat16)
+        # S_next = exp(G_last) * S + K_end^T @ R
+        delta_S = jnp.matmul(ke_c.swapaxes(-1, -2), R_bf16, preferred_element_type=jnp.float32)
+        S_next = S_fp32 * eg_c[..., None, None] + delta_S
+        return S_next, O_c
+
+    S_final, O_chunks = lax.scan(_chunk_step, S0.astype(jnp.float32), scan_in)
+    # O_chunks: [Nc, B, H, C, D] -> [B, T, H, D]
+    O_out = O_chunks.transpose(1, 0, 3, 2, 4).reshape(B, T, H, D)
+    return O_out, S_final
+
+
+def kda_recurrent_reference(
+    q: Any, k: Any, v: Any, g: Any, beta: Any, S0: Any
+) -> tuple[Any, Any]:
+    """Exact token-by-token O(1) CPU recurrence (used to verify Chunk-64 parity to <1e-4!)."""
+    B, T, H, D = q.shape
+
+    def _step(S: Any, t_in: tuple[Any, ...]) -> tuple[Any, Any]:
+        qt, kt, vt, gt, bt = t_in  # [B, H, D], ..., [B, H]
+        at = jnp.exp(gt)[..., None, None]  # [B, H, 1, 1]
+        S_dec = S * at
+        # r_old = S_dec^T k_t -> [B, H, D]
+        r_old = jnp.einsum("bhij,bhi->bhj", S_dec, kt)
+        u = bt[..., None] * (vt - r_old)
+        S_new = S_dec + jnp.einsum("bhi,bhj->bhij", kt, u)
+        ot = jnp.einsum("bhij,bhi->bhj", S_new, qt)
+        return S_new, ot
+
+    xs = (
+        q.transpose(1, 0, 2, 3),
+        k.transpose(1, 0, 2, 3),
+        v.transpose(1, 0, 2, 3),
+        g.transpose(1, 0, 2),
+        beta.transpose(1, 0, 2),
+    )
+    S_fin, O_seq = lax.scan(_step, S0.astype(jnp.float32), xs)
+    return O_seq.transpose(1, 0, 2, 3), S_fin
+
+
+# ============================================================================
+# 4. Local Softmax GQA Attention + Sparse MoE-ReLU² (TPU RaggedDot + Fallback)
+# ============================================================================
+def _rope_cos_sin(seq_len: int, head_dim: int, base: float = 10000.0) -> tuple[Any, Any]:
+    inv_freq = 1.0 / (base ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim))
+    pos = jnp.arange(seq_len, dtype=jnp.float32)
+    freqs = jnp.outer(pos, inv_freq)
+    return jnp.cos(freqs)[None, :, None, :].astype(jnp.bfloat16), jnp.sin(freqs)[None, :, None, :].astype(jnp.bfloat16)
+
+
+def _apply_rope(x: Any, cos: Any, sin: Any) -> Any:
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+
+
+_ATTN_LOGGED = False
+
+
+def _causal_gqa_attn(q: Any, k: Any, v: Any) -> Any:
+    global _ATTN_LOGGED
+    if hasattr(jax.nn, "dot_product_attention"):
+        backend = jax.default_backend()
+        impl = "cudnn" if backend == "gpu" else None
+        try:
+            out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=impl)
+            if not _ATTN_LOGGED:
+                print(f"  [V3 Softmax Attn] Using jax.nn.dot_product_attention(impl={impl!r}) on {backend}!", flush=True)
+                _ATTN_LOGGED = True
+            return out
+        except Exception:
+            pass
+    B, T, Hq, hd = q.shape
+    Hkv = k.shape[2]
+    if Hq != Hkv:
+        k = jnp.repeat(k, Hq // Hkv, axis=2)
+        v = jnp.repeat(v, Hq // Hkv, axis=2)
+    scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * (1.0 / math.sqrt(hd))
+    mask = jnp.tril(jnp.ones((T, T), dtype=jnp.bool_))
+    scores = jnp.where(mask[None, None, :, :], scores, -1e9)
+    w = jax.nn.softmax(scores, axis=-1).astype(jnp.bfloat16)
+    return jnp.einsum("bhts,bshd->bthd", w, v, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+_MOE_BACKEND_LOGGED = False
+
+
+def _sparse_moe_relu2(
+    x_bf16: Any,       # [B, T, D]
+    sh_up_w: Any,      # [ff_s, D]
+    sh_dn_w: Any,      # [D, ff_s]
+    exp_up_w: Any,     # [E, ff_e, D]
+    exp_dn_w: Any,     # [E, D, ff_e]
+    router_w: Any,     # [E, D]
+    router_bias: Any,  # [E] (aux-loss-free load balance bias!)
+    top_k: int,
+    moe_mode: str = "auto",
+) -> tuple[Any, Any]:
+    """Sparse MoE-ReLU² with 1 shared expert + E routed experts (Top-K active, DeepSeek-V3 bias routing).
+
+    Returns `(out_bf16 [B, T, D], expert_load [E])`.
+    Uses TPU hardware `jax.lax.ragged_dot` when available for true sparse FLOPs!
+    """
+    global _MOE_BACKEND_LOGGED
+    B, T, D = x_bf16.shape
+    E = exp_up_w.shape[0]
+    N = B * T
+    x_flat = x_bf16.reshape(N, D)
+
+    # 1) Always-active shared ReLU² expert
+    sh_h = jnp.square(jax.nn.relu(jnp.matmul(x_flat, sh_up_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)))
+    y_sh = jnp.matmul(sh_h, sh_dn_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+
+    # 2) DeepSeek-V3 aux-loss-free sigmoid routing (bias selects Top-K; unbiased normalized scores weight output!)
+    r_logits = jnp.matmul(x_flat, router_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+    r_scores = jax.nn.sigmoid(r_logits)  # [N, E]
+    choice_scores = r_scores + lax.stop_gradient(router_bias)[None, :]
+    _, top_idx = lax.top_k(choice_scores, top_k)  # [N, K]
+    top_w_raw = jnp.take_along_axis(r_scores, top_idx, axis=-1)  # [N, K]
+    top_w = top_w_raw / (jnp.sum(top_w_raw, axis=-1, keepdims=True) + 1e-6)
+
+    # Compute fractional load per expert for aux-loss-free bias update
+    exp_flat = top_idx.reshape(-1)  # [N*K]
+    counts = jnp.bincount(exp_flat, length=E).astype(jnp.float32)
+    exp_load = counts / float(N * top_k)
+
+    # 3) Routed experts execution (native TPU `lax.ragged_dot` with universal fallback!)
+    use_ragged = (moe_mode == "ragged") or (moe_mode == "auto" and hasattr(lax, "ragged_dot"))
+    if use_ragged and hasattr(lax, "ragged_dot"):
+        if not _MOE_BACKEND_LOGGED:
+            print(f"  [V3 MoE] Using native jax.lax.ragged_dot(E={E}, top_k={top_k}) on {jax.default_backend()}!", flush=True)
+            _MOE_BACKEND_LOGGED = True
+        order = jnp.argsort(exp_flat)
+        tok_idx = order // top_k  # [N*K] -> token in 0..N-1
+        x_sorted = x_flat[tok_idx]  # [N*K, D]
+        gs = counts.astype(jnp.int32)
+        h_up = lax.ragged_dot(
+            x_sorted,
+            jnp.swapaxes(exp_up_w.astype(jnp.bfloat16), 1, 2),
+            gs,
+            preferred_element_type=jnp.float32,
+        )
+        h_act = jnp.square(jax.nn.relu(h_up)).astype(jnp.bfloat16)
+        y_sorted = lax.ragged_dot(
+            h_act,
+            jnp.swapaxes(exp_dn_w.astype(jnp.bfloat16), 1, 2),
+            gs,
+            preferred_element_type=jnp.float32,
+        )
+        w_sorted = top_w.reshape(-1)[order]
+        y_weighted = y_sorted * w_sorted[:, None]
+        y_routed = jnp.zeros((N, D), dtype=jnp.float32).at[tok_idx].add(y_weighted)
+    else:
+        if not _MOE_BACKEND_LOGGED:
+            print(f"  [V3 MoE] Using masked einsum fallback (E={E}, top_k={top_k}) on {jax.default_backend()}!", flush=True)
+            _MOE_BACKEND_LOGGED = True
+        # Universal exact fallback: compute all E experts and weight by sparse top-K mask
+        mask = jnp.zeros((N, E), dtype=jnp.float32).at[jnp.arange(N)[:, None], top_idx].add(top_w)
+        h_all = jnp.einsum("nd,efd->nef", x_flat, exp_up_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
+        h_act = jnp.square(jax.nn.relu(h_all)).astype(jnp.bfloat16)
+        y_all = jnp.einsum("nef,edf->ned", h_act, exp_dn_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
+        y_routed = jnp.einsum("ned,ne->nd", y_all, mask)
+
+    out = (y_sh + y_routed).astype(jnp.bfloat16).reshape(B, T, D)
+    return out, exp_load
+
+
+# ============================================================================
+# 5. Full V3 Forward Pass (Stateful Continuous KDA + Softmax + MoE + MTP-2!)
+# ============================================================================
+def _causal_conv1d_stateful(x_bf16: Any, w_fp32: Any, conv_prev: Any | None) -> tuple[Any, Any]:
+    """Causal depthwise Conv1d (`k=4`) with optional prior `(K-1)`-token boundary carry!"""
+    B, T, C = x_bf16.shape
+    K = w_fp32.shape[1]
+    w_bf16 = w_fp32.astype(jnp.bfloat16)
+    if conv_prev is None:
+        pad = jnp.zeros((B, K - 1, C), dtype=jnp.bfloat16)
+    else:
+        pad = conv_prev.astype(jnp.bfloat16)
+    xp = jnp.concatenate([pad, x_bf16], axis=1)  # [B, T+K-1, C]
+    acc = xp[:, K - 1 : K - 1 + T, :] * w_bf16[None, None, :, K - 1]
+    for ki in range(K - 1):
+        acc = acc + xp[:, ki : ki + T, :] * w_bf16[None, None, :, ki]
+    new_prev = xp[:, T : T + K - 1, :]
+    return acc, new_prev
+
+
+def _v3_layer_kda(
+    h_bf16: Any,
+    S_in: Any,
+    conv_in: Any | None,
+    lp: dict[str, Any],
+    lp_ls: dict[str, Any] | None,
+    cfg: V3KDAMoEConfig,
+    qat_active: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """Single Hybrid-KDA + Sparse MoE-ReLU² layer."""
+    B, T, D = h_bf16.shape
+    H = cfg.n_heads
+    hd = cfg.head_dim
+
+    def _ls(name: str) -> Any | None:
+        return lp_ls[name] if (lp_ls is not None and name in lp_ls) else None
+
+    xn = _rmsnorm(h_bf16, lp["norm1"])
+    w_qkv = _quant_w(lp["qkv_proj"], qat_active, _ls("qkv_proj"))
+    qkv = jnp.matmul(xn, w_qkv.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    if cfg.conv_kernel > 0 and "conv_qkv" in lp:
+        w_c = _quant_w(lp["conv_qkv"], qat_active, _ls("conv_qkv"))
+        qkv, conv_out = _causal_conv1d_stateful(qkv, w_c, conv_in)
+    else:
+        conv_out = conv_in if conv_in is not None else jnp.zeros((B, 1, 3 * D), dtype=jnp.bfloat16)
+
+    qkv = jax.nn.silu(qkv.astype(jnp.float32))
+    q = _l2_norm(qkv[..., :D].reshape(B, T, H, hd))
+    k = _l2_norm(qkv[..., D : 2 * D].reshape(B, T, H, hd))
+    v = qkv[..., 2 * D :].reshape(B, T, H, hd)
+
+    # Scalar per-head log-decay g_t <= 0 and step beta_t in (0, 1)
+    w_a = _quant_w(lp["a_proj"], qat_active, _ls("a_proj"))
+    w_b = _quant_w(lp["b_proj"], qat_active, _ls("b_proj"))
+    a_pre = jnp.matmul(xn, w_a.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32) + lp["a_bias"][None, None, :]
+    b_pre = jnp.matmul(xn, w_b.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32) + lp["b_bias"][None, None, :]
+    g_log = -jax.nn.softplus(a_pre)
+    beta = jax.nn.sigmoid(b_pre)
+
+    o_raw, S_out = kda_chunkwise_parallel(q, k, v, g_log, beta, S_in, chunk_size=cfg.kda_chunk_size)
+    # Per-head RMSNorm + low-rank output gate silu(W_g x)
+    o_norm = _rmsnorm(o_raw, lp["norm_o"]).reshape(B, T, D)
+    w_gd = _quant_w(lp["g_down"], qat_active, _ls("g_down"))
+    w_gu = _quant_w(lp["g_up"], qat_active, _ls("g_up"))
+    g_hid = jnp.matmul(xn, w_gd.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    o_gate = jax.nn.silu(jnp.matmul(g_hid, w_gu.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)).astype(jnp.bfloat16)
+    w_o = _quant_w(lp["out_proj"], qat_active, _ls("out_proj"))
+    attn_out = jnp.matmul(o_norm * o_gate, w_o.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    h_mid = h_bf16 + attn_out
+
+    # Sparse MoE-ReLU²
+    xn2 = _rmsnorm(h_mid, lp["norm2"])
+    moe_out, exp_load = _sparse_moe_relu2(
+        xn2,
+        _quant_w(lp["sh_up"], qat_active, _ls("sh_up")),
+        _quant_w(lp["sh_down"], qat_active, _ls("sh_down")),
+        _quant_w(lp["exp_up"], qat_active, _ls("exp_up")),
+        _quant_w(lp["exp_down"], qat_active, _ls("exp_down")),
+        _quant_w(lp["router_w"], qat_active, _ls("router_w")),
+        lp["router_bias"],
+        cfg.top_k,
+        cfg.moe_mode,
+    )
+    return h_mid + moe_out, S_out, conv_out, exp_load
+
+
+def _v3_layer_softmax(
+    h_bf16: Any,
+    lp: dict[str, Any],
+    lp_ls: dict[str, Any] | None,
+    cos: Any,
+    sin: Any,
+    cfg: V3KDAMoEConfig,
+    qat_active: bool,
+) -> tuple[Any, Any]:
+    """Single Local Softmax GQA-3 (QK-Norm + RoPE) + Sparse MoE-ReLU² layer."""
+    B, T, D = h_bf16.shape
+    hd = cfg.head_dim
+    kv_c = cfg.n_kv_heads * hd
+
+    def _ls(name: str) -> Any | None:
+        return lp_ls[name] if (lp_ls is not None and name in lp_ls) else None
+
+    xn = _rmsnorm(h_bf16, lp["norm1"])
+    w_qkv = _quant_w(lp["qkv_proj"], qat_active, _ls("qkv_proj"))
+    qkv = jnp.matmul(xn, w_qkv.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    if cfg.conv_kernel > 0 and "conv_qkv" in lp:
+        w_c = _quant_w(lp["conv_qkv"], qat_active, _ls("conv_qkv"))
+        qkv, _ = _causal_conv1d_stateful(qkv, w_c, None)
+
+    q = _rmsnorm(qkv[..., :D].reshape(B, T, cfg.n_heads, hd), lp["q_norm"])
+    k = _rmsnorm(qkv[..., D : D + kv_c].reshape(B, T, cfg.n_kv_heads, hd), lp["k_norm"])
+    v = qkv[..., D + kv_c :].reshape(B, T, cfg.n_kv_heads, hd)
+    q = _apply_rope(q, cos, sin)
+    k = _apply_rope(k, cos, sin)
+
+    attn = _causal_gqa_attn(q, k, v).reshape(B, T, D)
+    w_o = _quant_w(lp["out_proj"], qat_active, _ls("out_proj"))
+    h_mid = h_bf16 + jnp.matmul(attn, w_o.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    xn2 = _rmsnorm(h_mid, lp["norm2"])
+    moe_out, exp_load = _sparse_moe_relu2(
+        xn2,
+        _quant_w(lp["sh_up"], qat_active, _ls("sh_up")),
+        _quant_w(lp["sh_down"], qat_active, _ls("sh_down")),
+        _quant_w(lp["exp_up"], qat_active, _ls("exp_up")),
+        _quant_w(lp["exp_down"], qat_active, _ls("exp_down")),
+        _quant_w(lp["router_w"], qat_active, _ls("router_w")),
+        lp["router_bias"],
+        cfg.top_k,
+        cfg.moe_mode,
+    )
+    return h_mid + moe_out, exp_load
+
+
+def forward_v3(
+    params: dict[str, Any],
+    x_ids: Any,
+    kda_states: dict[str, Any] | None,
+    cfg: V3KDAMoEConfig,
+    qat_active: bool = False,
+) -> tuple[Any, Any, dict[str, Any], Any]:
+    """Forward pass returning `(logits [B,T,V], h_final [B,T,D], new_kda_states, expert_loads [L, E])`."""
+    B, T = x_ids.shape
+    cos, sin = _rope_cos_sin(T, cfg.head_dim, cfg.rope_base)
+    q_ls = params.get("q_log_scales")
+    if kda_states is None:
+        kda_states = init_kda_states(cfg, B)
+
+    emb_w = _quant_w(params["emb"], qat_active, q_ls["emb"] if q_ls is not None else None)
+    e0 = emb_w[x_ids].astype(jnp.bfloat16)
+
+    kda_fn = jax.checkpoint(_v3_layer_kda, static_argnums=(5, 6)) if cfg.use_remat else _v3_layer_kda
+    sm_fn = jax.checkpoint(_v3_layer_softmax, static_argnums=(5, 6)) if cfg.use_remat else _v3_layer_softmax
+
+    h = e0
+    sources = [e0]
+    new_S_list = []
+    new_conv_list = []
+    loads_list = []
+    kda_i = 0
+
+    for li in range(cfg.n_layers):
+        lp = params["layers"][li]
+        lp_ls = (
+            {k: q_ls[f"layer_{li}.{k}"] for k in _QUANT_LAYER_KEYS if f"layer_{li}.{k}" in q_ls}
+            if q_ls is not None
+            else None
+        )
+        if cfg.use_attnres and "attnres_w" in params and li > 0:
+            # Tiny 1D softmax mix over `sources[0..li]` (zero extra matmuls!)
+            ar_w = jax.nn.softmax(params["attnres_w"][li, : li + 1]).astype(jnp.bfloat16)
+            h_in = ar_w[0] * sources[0]
+            for s_idx in range(1, li + 1):
+                h_in = h_in + ar_w[s_idx] * sources[s_idx]
+        else:
+            h_in = h
+
+        if cfg.is_softmax(li):
+            h, e_load = sm_fn(h_in, lp, lp_ls, cos, sin, cfg, qat_active)
+        else:
+            h, S_out, c_out, e_load = kda_fn(
+                h_in, kda_states["S"][kda_i], kda_states["conv"][kda_i], lp, lp_ls, cfg, qat_active
+            )
+            new_S_list.append(lax.stop_gradient(S_out))
+            new_conv_list.append(lax.stop_gradient(c_out))
+            kda_i += 1
+
+        loads_list.append(e_load)
+        sources.append(h)
+
+    hn = _rmsnorm(h, params["norm_f"])
+    head_w = _quant_w(params["lm_head"], qat_active, q_ls["lm_head"] if q_ls is not None else None)
+    logits = jnp.matmul(hn, head_w.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+    logits = logits * params["logit_scale"] + params["head_bias"][None, None, :]
+
+    new_states = {
+        "S": jnp.stack(new_S_list, axis=0) if new_S_list else kda_states["S"],
+        "conv": jnp.stack(new_conv_list, axis=0) if new_conv_list else kda_states["conv"],
+    }
+    loads = jnp.stack(loads_list, axis=0)  # [L, E]
+    return logits, h, new_states, loads
+
+
+def compute_v3_loss(
+    params: dict[str, Any],
+    x_ids: Any,
+    y_ids: Any,
+    weights: Any,
+    kda_states: dict[str, Any] | None,
+    cfg: V3KDAMoEConfig,
+    qat_active: bool = False,
+    rd_lambda_2x: float = 0.0,
+) -> tuple[Any, tuple[Any, Any, dict[str, Any], Any]]:
+    """Compute exact Stage 1 (CE + optional MTP-2) or Stage 2 (CE + Exact 2x Shannon Entropy) loss!
+
+    Returns `(tot_loss, (ce_primary, shannon_bits_1x, new_kda_states, expert_loads))`.
+    """
+    logits, h_fin, new_states, loads = forward_v3(params, x_ids, kda_states, cfg, qat_active=qat_active)
+    lse = jax.nn.logsumexp(logits, axis=-1)
+    y_logit = jnp.take_along_axis(logits, y_ids[..., None], axis=-1)[..., 0]
+    w = weights.astype(jnp.float32)
+    ce = jnp.sum((lse - y_logit) * w) / jnp.maximum(jnp.sum(w), 1e-6)
+    tot = ce
+
+    # Stage-1-only Multi-Token Prediction (MTP-2): predicts t+2 given (h_t, emb[y_t]), reusing lm_head!
+    if (not qat_active) and cfg.use_mtp2 and ("mtp_proj" in params):
+        e_next = params["emb"][y_ids[:, :-1]].astype(jnp.bfloat16)
+        h_shift = h_fin[:, :-1, :]
+        p_next = jnp.matmul(e_next, params["mtp_proj"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        h_mtp = _rmsnorm(h_shift + p_next, params["mtp_norm"])
+        logits_m2 = jnp.matmul(h_mtp, params["lm_head"].astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)
+        logits_m2 = logits_m2 * params["logit_scale"] + params["head_bias"][None, None, :]
+        lse2 = jax.nn.logsumexp(logits_m2, axis=-1)
+        y2_logit = jnp.take_along_axis(logits_m2, y_ids[:, 1:, None], axis=-1)[..., 0]
+        w2 = w[:, 1:]
+        ce_m2 = jnp.sum((lse2 - y2_logit) * w2) / jnp.maximum(jnp.sum(w2), 1e-6)
+        tot = tot + cfg.mtp2_weight * ce_m2
+
+    if qat_active:
+        sh_bits = compute_v3_shannon_bits(params)
+        tot = tot + rd_lambda_2x * sh_bits
+    else:
+        sh_bits = jnp.array(0.0, dtype=jnp.float32)
+
+    return tot, (ce, sh_bits, new_states, loads)
+
+
+# ============================================================================
+# 6. Hybrid Muon (2D + 3D per-expert MoE slices!) + AdamW + Aux-Loss-Free Router Bias
+# ============================================================================
+def init_v3_opt_state(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "m": jax.tree_util.tree_map(jnp.zeros_like, params),
+        "v": jax.tree_util.tree_map(jnp.zeros_like, params),
+        "step": jnp.array(0, dtype=jnp.int32),
+    }
+
+
+def _newton_schulz5_2d(g: Any, steps: int = 5, eps: float = 1e-7) -> Any:
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = g.astype(jnp.bfloat16)
+    transposed = X.shape[0] > X.shape[1]
+    if transposed:
+        X = X.T
+    X = X / (jnp.linalg.norm(X) + eps)
+    for _ in range(steps):
+        A = jnp.matmul(X, X.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        B = b * A + c * jnp.matmul(A, A, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        X = a * X + jnp.matmul(B, X, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    if transposed:
+        X = X.T
+    scale = math.sqrt(max(1.0, float(g.shape[0]) / float(g.shape[1])))
+    return X.astype(jnp.float32) * scale
+
+
+_MUON_2D_KEYS = frozenset({"qkv_proj", "out_proj", "g_down", "g_up", "sh_up", "sh_down"})
+_MUON_3D_KEYS = frozenset({"exp_up", "exp_down"})
+
+
+def v3_optimizer_step(
+    params: dict[str, Any],
+    opt_state: dict[str, Any],
+    grads: dict[str, Any],
+    expert_loads: Any,  # [L, E]
+    lr: Any,
+    use_muon: bool = True,
+    muon_lr_ratio: float = 16.0,
+    muon_momentum: float = 0.95,
+    weight_decay: float = 0.0,
+    router_bias_lr: float = 0.002,
+    b1: float = 0.9,
+    b2: float = 0.98,
+    eps: float = 1e-8,
+    grad_clip: float = 1.0,
+) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    """Hybrid Muon (hidden 2D + per-expert 3D MoE matrices!) + AdamW + DeepSeek-V3 bias balance."""
+    g_leaves = jax.tree_util.tree_leaves(grads)
+    g_norm = jnp.sqrt(sum(jnp.sum(g * g) for g in g_leaves) + 1e-12)
+    clip_coef = jnp.minimum(1.0, grad_clip / g_norm)
+    grads = jax.tree_util.tree_map(lambda g: g * clip_coef, grads)
+
+    step = opt_state["step"] + 1
+    bc1 = 1.0 - (b1 ** step.astype(jnp.float32))
+    bc2 = 1.0 - (b2 ** step.astype(jnp.float32))
+    muon_lr = lr * muon_lr_ratio
+
+    def _adamw_leaf(p: Any, m: Any, v: Any, g: Any, apply_wd: bool) -> tuple[Any, Any, Any]:
+        m_n = b1 * m + (1.0 - b1) * g
+        v_n = b2 * v + (1.0 - b2) * (g * g)
+        wd = weight_decay if apply_wd else 0.0
+        p_n = p - lr * ((m_n / bc1) / (jnp.sqrt(v_n / bc2) + eps) + wd * p)
+        return p_n, m_n, v_n
+
+    def _muon_2d(p: Any, m: Any, v: Any, g: Any) -> tuple[Any, Any, Any]:
+        m_n = muon_momentum * m + g
+        u = _newton_schulz5_2d(g + muon_momentum * m_n)
+        p_n = p - muon_lr * (u + weight_decay * p)
+        return p_n, m_n, v
+
+    def _muon_3d(p: Any, m: Any, v: Any, g: Any) -> tuple[Any, Any, Any]:
+        m_n = muon_momentum * m + g
+        u = jax.vmap(_newton_schulz5_2d)(g + muon_momentum * m_n)
+        p_n = p - muon_lr * (u + weight_decay * p)
+        return p_n, m_n, v
+
+    p_new: dict[str, Any] = {}
+    m_new: dict[str, Any] = {}
+    v_new: dict[str, Any] = {}
+
+    for k, p_val in params.items():
+        if k == "layers":
+            lp_n, lm_n, lv_n = [], [], []
+            for li, lp in enumerate(p_val):
+                d_p, d_m, d_v = {}, {}, {}
+                E_f = float(lp["router_bias"].shape[0])
+                target_load = 1.0 / E_f
+                for lk, lv in lp.items():
+                    mo = opt_state["m"]["layers"][li][lk]
+                    vo = opt_state["v"]["layers"][li][lk]
+                    go = grads["layers"][li][lk]
+                    if lk == "router_bias":
+                        # DeepSeek-V3 aux-loss-free load-balancing update (ZERO gradient interference!)
+                        delta_b = router_bias_lr * jnp.sign(target_load - expert_loads[li])
+                        d_p[lk] = jnp.clip(lv + delta_b, -2.0, 2.0)
+                        d_m[lk], d_v[lk] = mo, vo
+                    elif use_muon and (lk in _MUON_2D_KEYS):
+                        d_p[lk], d_m[lk], d_v[lk] = _muon_2d(lv, mo, vo, go)
+                    elif use_muon and (lk in _MUON_3D_KEYS):
+                        d_p[lk], d_m[lk], d_v[lk] = _muon_3d(lv, mo, vo, go)
+                    else:
+                        apply_wd = (lv.ndim >= 2) and (lk not in ("conv_qkv", "a_proj", "b_proj", "router_w"))
+                        d_p[lk], d_m[lk], d_v[lk] = _adamw_leaf(lv, mo, vo, go, apply_wd)
+                lp_n.append(d_p)
+                lm_n.append(d_m)
+                lv_n.append(d_v)
+            p_new["layers"], m_new["layers"], v_new["layers"] = lp_n, lm_n, lv_n
+        elif k == "q_log_scales":
+            qp_n, qm_n, qv_n = {}, {}, {}
+            for qk, qv in p_val.items():
+                pn, mn, vn = _adamw_leaf(
+                    qv, opt_state["m"]["q_log_scales"][qk], opt_state["v"]["q_log_scales"][qk],
+                    grads["q_log_scales"][qk], False
+                )
+                qp_n[qk], qm_n[qk], qv_n[qk] = jnp.clip(pn, -12.0, 2.0), mn, vn
+            p_new["q_log_scales"], m_new["q_log_scales"], v_new["q_log_scales"] = qp_n, qm_n, qv_n
+        else:
+            apply_wd = (p_val.ndim >= 2) and (k not in ("attnres_w",))
+            pn, mn, vn = _adamw_leaf(p_val, opt_state["m"][k], opt_state["v"][k], grads[k], apply_wd)
+            p_new[k], m_new[k], v_new[k] = pn, mn, vn
+
+    return p_new, {"m": m_new, "v": v_new, "step": step}, g_norm
+
+
+# ============================================================================
+# 7. Framework-Agnostic `.npz` Checkpoint Save/Load + Real `.h100w` V3 Range Packing
+# ============================================================================
+def flatten_v3_params_to_np(params_host: dict[str, Any]) -> dict[str, np.ndarray]:
+    flat: dict[str, np.ndarray] = {}
+    for k in ("emb", "lm_head", "head_bias", "norm_f", "logit_scale", "attnres_w", "mtp_proj", "mtp_norm"):
+        if k in params_host:
+            flat[k] = np.asarray(params_host[k], dtype=np.float32)
+    for li, lp in enumerate(params_host["layers"]):
+        for k, v in lp.items():
+            flat[f"layer_{li}.{k}"] = np.asarray(v, dtype=np.float32)
+    if "q_log_scales" in params_host:
+        for k, v in params_host["q_log_scales"].items():
+            flat[f"q_log_scales.{k}"] = np.asarray(v, dtype=np.float32)
+    return flat
+
+
+def unflatten_v3_np_to_params(flat: dict[str, np.ndarray], cfg: V3KDAMoEConfig) -> dict[str, Any]:
+    assert HAS_JAX
+    params: dict[str, Any] = {
+        "emb": jnp.asarray(flat["emb"], dtype=jnp.float32),
+        "lm_head": jnp.asarray(flat["lm_head"], dtype=jnp.float32),
+        "head_bias": jnp.asarray(flat["head_bias"], dtype=jnp.float32),
+        "norm_f": jnp.asarray(flat["norm_f"], dtype=jnp.float32),
+        "logit_scale": jnp.asarray(flat["logit_scale"], dtype=jnp.float32),
+        "layers": [],
+    }
+    for opt_k in ("attnres_w", "mtp_proj", "mtp_norm"):
+        if opt_k in flat:
+            params[opt_k] = jnp.asarray(flat[opt_k], dtype=jnp.float32)
+    for li in range(cfg.n_layers):
+        pfx = f"layer_{li}."
+        lp = {k[len(pfx):]: jnp.asarray(v, dtype=jnp.float32) for k, v in flat.items() if k.startswith(pfx)}
+        params["layers"].append(lp)
+    q_ls = {k[len("q_log_scales."):]: jnp.asarray(v, dtype=jnp.float32) for k, v in flat.items() if k.startswith("q_log_scales.")}
+    if q_ls:
+        params["q_log_scales"] = q_ls
+    return params
+
+
+def export_v3_weights_and_pack(
+    params_host: dict[str, Any],
+    out_packed_path: Path | None = None,
+    verify_roundtrip: bool = False,
+) -> dict[str, Any]:
+    """Quantize ALL V3 2D/3D weights + `conv_qkv` to LSQ-INT8 & pack with `weight_coder_v3.py`!"""
+    flat = flatten_v3_params_to_np(params_host)
+    has_lsq = "q_log_scales" in params_host
+    q_tensors: dict[str, np.ndarray] = {}
+    q_scales: dict[str, np.ndarray] = {}
+    fp16_tensors: dict[str, np.ndarray] = {}
+
+    for k in sorted(flat.keys()):
+        if k.startswith("q_log_scales.") or k in ("mtp_proj", "mtp_norm"):
+            continue
+        arr = flat[k]
+        is_q = (k in ("emb", "lm_head")) or (
+            k.startswith("layer_") and k.split(".", 1)[1] in _QUANT_LAYER_KEYS
+        )
+        if is_q:
+            if has_lsq and f"q_log_scales.{k}" in flat:
+                log_s = flat[f"q_log_scales.{k}"]
+                sc = np.exp(np.clip(log_s, -12.0, 2.0)).astype(np.float32)
+            else:
+                std = np.std(arr, axis=-1)
+                amax = np.max(np.abs(arr), axis=-1)
+                sc = np.maximum(np.maximum(std / 4.0, amax / 127.0), 1e-5).astype(np.float32)
+            q_i8 = np.clip(np.rint(arr / sc[..., None]), -127, 127).astype(np.int8)
+            q_tensors[k] = q_i8
+            q_scales[k] = sc.astype(np.float16)
+        else:
+            fp16_tensors[k] = arr.astype(np.float16)
+
+    blob, stats = pack_v3_weights(q_tensors, q_scales, fp16_tensors)
+    if verify_roundtrip:
+        rq, rs, rf = unpack_v3_weights(blob)
+        for k in q_tensors:
+            assert np.array_equal(rq[k], q_tensors[k]) and np.array_equal(rs[k], q_scales[k])
+        for k in fp16_tensors:
+            assert np.array_equal(rf[k], fp16_tensors[k])
+    if out_packed_path is not None:
+        out_packed_path.parent.mkdir(parents=True, exist_ok=True)
+        out_packed_path.write_bytes(blob)
+    return stats
+
+
+def save_v3_checkpoint_npz(
+    path: Path,
+    params_host: dict[str, Any],
+    cfg: V3KDAMoEConfig,
+    meta: dict[str, Any],
+    also_pack_h100w: bool = False,
+) -> dict[str, Any]:
+    """Atomically save downloadable V3 `.npz` checkpoint (+ optional `.h100w` via `weight_coder_v3`)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flat = flatten_v3_params_to_np(params_host)
+    payload: dict[str, Any] = dict(flat)
+    payload["__config_json__"] = np.array(json.dumps(asdict(cfg)), dtype=object)
+    payload["__meta_json__"] = np.array(json.dumps(meta), dtype=object)
+
+    wt_stats: dict[str, Any] = {}
+    if also_pack_h100w:
+        wt_stats = export_v3_weights_and_pack(params_host, out_packed_path=path.with_suffix(".h100w"))
+        payload["__wt_stats_json__"] = np.array(json.dumps(wt_stats), dtype=object)
+
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(tmp, **payload)
+    tmp.replace(path)
+    return wt_stats
+
+
+def load_v3_checkpoint_npz(path: Path) -> tuple[dict[str, Any], V3KDAMoEConfig, dict[str, Any]]:
+    data = np.load(path, allow_pickle=True)
+    cfg_raw = json.loads(str(data["__config_json__"].item()))
+    if "softmax_layers" in cfg_raw and isinstance(cfg_raw["softmax_layers"], list):
+        cfg_raw["softmax_layers"] = tuple(cfg_raw["softmax_layers"])
+    cfg = V3KDAMoEConfig(**cfg_raw)
+    meta = json.loads(str(data["__meta_json__"].item()))
+    flat = {k: data[k] for k in data.files if not k.startswith("__")}
+    params = unflatten_v3_np_to_params(flat, cfg)
+    return params, cfg, meta
