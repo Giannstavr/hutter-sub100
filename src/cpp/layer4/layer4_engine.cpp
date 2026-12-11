@@ -882,9 +882,9 @@ static inline void update_w1_base_adagrad(
 #endif
 }
 
-}  // namespace
-
 #include "b12v5_engine.hpp"
+
+}  // namespace
 
 // ============================================================================
 // Exported C API: B12 + B13 Unified Engine v2 + B14 AVX2 Continuous BITLSTM
@@ -1052,8 +1052,8 @@ static void run_layer4_b12_b13_impl(
     uint8_t s_nc[N_NC];
 
     auto t_start = std::chrono::steady_clock::now();
-    const bool show_prog = (n >= 10000000LL);
-    int64_t prog_step = (n >= 20) ? (n / 20) : n;
+    const bool show_prog = (n >= 500000LL);
+    int64_t prog_step = (n >= 10) ? (n / 10) : n;
     int64_t next_prog = prog_step;
 
     for (int64_t i = 0; i < n; ++i) {
@@ -3289,8 +3289,8 @@ void run_layer4_b12v5_stream_ppmd_ex(
     BufferedFileWriter ppmd_diag_wr;
     const bool write_ppmd_diag = ppmd_diag_wr.open(out_ppmd_diag_path);
 
-    const bool show_prog = (n >= 10000000LL);
-    int64_t prog_step = (n >= 20) ? (n / 20) : n;
+    const bool show_prog = (n >= 500000LL);
+    int64_t prog_step = (n >= 10) ? (n / 10) : n;
     int64_t next_prog = prog_step;
 
     for (int64_t idx = 0; idx < n; ++idx) {

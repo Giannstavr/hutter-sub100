@@ -25,6 +25,8 @@ import ctypes
 import hashlib
 import lzma
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,10 +40,29 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.codec.layer4_b12_b14 import compile_layer4_cpp
+# Deliberately do NOT import torch / layer4_b12_b14 here so Colab TPU VMs never spin up libtpu/pjrt!
 from src.preproc.layer1_v20 import decode_layer1_v20, encode_layer1_v20
 from src.preproc.layer1_v21 import Layer1V21Config, decode_layer1_v21, encode_layer1_v21
 from src.preproc.side_stream_squeeze import decode_side_streams_v2, encode_side_streams_v2
+
+
+def compile_layer4_cpp_pure(work_dir: Path, repo_root: Path) -> Path:
+    """Pure-stdlib C++17 AVX2 compiler wrapper (zero torch/CUDA/TPU imports!)."""
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    assert cxx, "g++/clang++ required to compile layer4_engine.cpp!"
+    src = repo_root / "src" / "cpp" / "layer4" / "layer4_engine.cpp"
+    ppmd_dir = repo_root / "src" / "cpp" / "ppmd"
+    ppmd_cpp = ppmd_dir / "ppmd.cpp"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    so_path = work_dir / "liblayer4_b12_b14_v5_ppmd.so"
+    cmd = [
+        cxx, "-O3", "-march=native", "-funroll-loops", "-fno-fast-math", "-ffp-contract=off",
+        "-shared", "-fPIC", "-std=c++17", "-Wno-unused-parameter", "-Wno-strict-aliasing",
+        "-Wno-maybe-uninitialized", "-Wno-unused-but-set-variable",
+        "-DENABLE_STREAM_PPMD", f"-I{ppmd_dir}", str(ppmd_cpp), str(src), "-o", str(so_path),
+    ]
+    subprocess.run(cmd, check=True)
+    return so_path
 
 
 def _bind_lib(so_path: Path) -> ctypes.CDLL:
@@ -240,9 +261,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=str, default="/content/enwik9-data", help="Frozen 1GB Pre-LM dir (for Test 1)")
     ap.add_argument("--xml-path", type=str, default=None, help="Optional Wikipedia XML path (else auto-loads/downloads enwik8)")
-    ap.add_argument("--bodies-bytes", type=int, default=4_000_000, help="Bytes for Test 1 (B12v4 vs B12v5 on frozen bodies.bin)")
+    ap.add_argument("--bodies-bytes", type=int, default=2_000_000, help="Bytes for Test 1 (B12v4 vs B12v5 on frozen bodies.bin)")
     ap.add_argument("--bodies-offset", type=int, default=100_000_000, help="Byte offset inside bodies.bin for Test 1")
-    ap.add_argument("--xml-bytes", type=int, default=8_000_000, help="Raw Wikipedia XML bytes for Test 2 (V20 vs V21 A/B)")
+    ap.add_argument("--xml-bytes", type=int, default=4_000_000, help="Raw Wikipedia XML bytes for Test 2 (V20 vs V21 A/B)")
     ap.add_argument("--ppmd-mem", type=int, default=512, help="PPMd O25 RAM (MB)")
     ap.add_argument("--table-bits", type=int, default=22, help="B12 hash table bits (22=~320MB, 24=~1.25GB)")
     ap.add_argument("--skip-test1", action="store_true")
@@ -252,8 +273,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         t_c = time.perf_counter()
-        so = compile_layer4_cpp(work, REPO_ROOT)
-        assert so is not None, "g++/clang++ required to compile layer4_engine.cpp!"
+        so = compile_layer4_cpp_pure(work, REPO_ROOT)
         print(f"[Compile] Built {so.name} (with B12v5 128L + 16-ICM + Indel-Match!) in {time.perf_counter()-t_c:.2f}s", flush=True)
         lib = _bind_lib(so)
 

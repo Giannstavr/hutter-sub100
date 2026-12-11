@@ -22,6 +22,7 @@
 #include <immintrin.h>
 #endif
 
+// Cleanly compiled inside layer4_engine.cpp's anonymous namespace (zero -Wsubobject-linkage warnings!)
 namespace b12v5 {
 
 // ---------------------------------------------------------------------------

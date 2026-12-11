@@ -624,8 +624,8 @@ def main() -> None:
                 honest_bodies_warm = warm_final_bpb * true_mb_per_bpb
                 honest_bodies_cold = float(stack_summary.get("stage5_final_bpb", warm_final_bpb)) * true_mb_per_bpb
                 b14_mb = float(stack_summary.get("stage5_b14_wt_bytes", 0)) / 1e6
-                honest_total_warm = honest_bodies_warm + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
-                honest_total_cold = honest_bodies_cold + 15.614152 + wt_mb_best + vocab_mb + b14_mb + 0.25
+                honest_total_warm = honest_bodies_warm + 15.614152 + 2.0 * wt_mb_best + vocab_mb + 2.0 * b14_mb + 0.50
+                honest_total_cold = honest_bodies_cold + 15.614152 + 2.0 * wt_mb_best + vocab_mb + 2.0 * b14_mb + 0.50
 
                 stack_summary.update({
                     "warmup_bytes": int(warm_n),
@@ -664,13 +664,13 @@ def main() -> None:
                 )
                 print("-" * 100, flush=True)
                 print(
-                    f"  [WORST-CASE COLD PPMd]  bodies={honest_bodies_cold:.2f} MB + sides=15.61 + 1x_wt={wt_mb_best:.2f} "
-                    f"+ misc=0.27 = {honest_total_cold:.2f} MB",
+                    f"  [WORST-CASE COLD PPMd]  bodies={honest_bodies_cold:.2f} MB + sides=15.61 + 2x_wt={2*wt_mb_best:.2f} "
+                    f"+ 2x_misc=0.54 = {honest_total_cold:.2f} MB",
                     flush=True,
                 )
                 print(
-                    f"  [HONEST WARMED 1 GB]    bodies={honest_bodies_warm:.2f} MB + sides=15.61 + 1x_wt={wt_mb_best:.2f} "
-                    f"+ misc=0.27 = **{honest_total_warm:.2f} MB** (target <= 92.455 MB!)",
+                    f"  [HONEST WARMED 1 GB]    bodies={honest_bodies_warm:.2f} MB + sides=15.61 + 2x_wt={2*wt_mb_best:.2f} "
+                    f"+ 2x_misc=0.54 = **{honest_total_warm:.2f} MB** (target <= 92.455 MB!)",
                     flush=True,
                 )
                 print("=" * 100, flush=True)
