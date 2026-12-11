@@ -174,6 +174,8 @@ try:
         lens: _np.ndarray,
         n1: int,
         n2: int,
+        p2_start: int,
+        p3_start: int,
     ) -> _np.ndarray:
         n = len(encoded)
         # Pass 1: exact output size (super fast L1 scan, zero over-allocation!)
@@ -187,15 +189,15 @@ try:
             elif b == 0xFF:
                 out_len += 1
                 i += 2
-            elif b < 0xD0:
+            elif b < p2_start:
                 out_len += int(lens[b - 0x80])
                 i += 1
-            elif b < 0xF0:
-                wid = n1 + (b - 0xD0) * 254 + (int(encoded[i + 1]) - 1)
+            elif b < p3_start:
+                wid = n1 + (b - p2_start) * 254 + (int(encoded[i + 1]) - 1)
                 out_len += int(lens[wid])
                 i += 2
             else:
-                wid = n1 + n2 + (b - 0xF0) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
+                wid = n1 + n2 + (b - p3_start) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
                 out_len += int(lens[wid])
                 i += 3
 
@@ -213,7 +215,7 @@ try:
                 out[o] = encoded[i + 1]
                 o += 1
                 i += 2
-            elif b < 0xD0:
+            elif b < p2_start:
                 wid = b - 0x80
                 st = int(offs[wid])
                 ln = int(lens[wid])
@@ -221,8 +223,8 @@ try:
                     out[o + k] = dict_bytes[st + k]
                 o += ln
                 i += 1
-            elif b < 0xF0:
-                wid = n1 + (b - 0xD0) * 254 + (int(encoded[i + 1]) - 1)
+            elif b < p3_start:
+                wid = n1 + (b - p2_start) * 254 + (int(encoded[i + 1]) - 1)
                 st = int(offs[wid])
                 ln = int(lens[wid])
                 for k in range(ln):
@@ -230,7 +232,7 @@ try:
                 o += ln
                 i += 2
             else:
-                wid = n1 + n2 + (b - 0xF0) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
+                wid = n1 + n2 + (b - p3_start) * 64516 + (int(encoded[i + 1]) - 1) * 254 + (int(encoded[i + 2]) - 1)
                 st = int(offs[wid])
                 ln = int(lens[wid])
                 for k in range(ln):
@@ -247,29 +249,49 @@ except ImportError:
 def encode_mdl_dict_v14(
     data: bytes,
     space_absorbed: bool = False,
-    max_2byte: int = _MAX_2BYTE,
+    max_2byte: int | None = None,
     max_3byte: int = 40_000,
     min_3byte_gain: int = 4,
+    compact_split: bool = False,
 ) -> tuple[bytes, bytes]:
     """Encode case-folded bytes with a 1x archive-embedded alpha-sorted 1B/2B/3B MDL dictionary.
 
+    Layout:
+      - compact_split=False (V14..V21.2): 80 1B (0x80..0xCF) + 8,128 2B (0xD0..0xEF) + 3B (0xF0..0xFE)
+      - compact_split=True  (V21.3):      64 1B (0x80..0xBF) + 15,748 2B (0xC0..0xFD) + 64,516 3B (0xFE)
+        (signaled via bit 1 of header `flags`, 100% self-describing & backwards compatible!)
+
     Returns (encoded_bytes, dict_blob). 100% bit-exact reversible.
     """
-    max_2byte = min(max_2byte, _MAX_2BYTE)
-    max_3byte = min(max_3byte, _MAX_3BYTE)
+    if compact_split:
+        n1_cap = 64
+        p2_start = 0xC0
+        n_p2 = 62
+        p3_start = 0xFE
+        n_p3 = 1
+    else:
+        n1_cap = _N_1BYTE
+        p2_start = _P2_START
+        n_p2 = _N_P2
+        p3_start = _P3_START
+        n_p3 = _N_P3
+    cap_2byte = n_p2 * 254
+    cap_3byte = n_p3 * 254 * 254
+    max_2byte = cap_2byte if max_2byte is None else min(max_2byte, cap_2byte)
+    max_3byte = min(max_3byte, cap_3byte)
     regex = _SP_WORD_RE if space_absorbed else _WORD_RE
 
     counts = collections.Counter(regex.findall(data))
 
-    # Tier 1: Top 80 words by exact 1-byte net savings: c * (len - 1)
+    # Tier 1: Top n1_cap words by exact 1-byte net savings: c * (len - 1)
     ranked_1 = sorted(
         ((w, c * (len(w) - 1)) for w, c in counts.items() if len(w) >= 2 and c >= 20),
         key=lambda x: -x[1],
-    )[:_N_1BYTE]
+    )[:n1_cap]
     dict_1 = [w for w, _ in ranked_1]
     used = set(dict_1)
 
-    # Tier 2: Top 8,128 words by 2-byte net savings (amortized ~3.2 B dict cost in LZMA)
+    # Tier 2: Top max_2byte words by 2-byte net savings (amortized ~3.2 B dict cost in LZMA)
     ranked_2 = sorted(
         ((w, c * (len(w) - 2) - 4) for w, c in counts.items() if w not in used and len(w) >= 3 and c >= 3),
         key=lambda x: -x[1],
@@ -290,7 +312,7 @@ def encode_mdl_dict_v14(
     dict_3.sort()
 
     all_words = dict_1 + dict_2 + dict_3
-    flags = 1 if space_absorbed else 0
+    flags = (1 if space_absorbed else 0) | (2 if compact_split else 0)
     joined_dict = b"\n".join(all_words)
     dict_blob = struct.pack("<BIII", flags, len(dict_1), len(dict_2), len(dict_3)) + joined_dict
 
@@ -311,12 +333,12 @@ def encode_mdl_dict_v14(
                 code_lens[wid] = 1
             elif wid < len(dict_1) + len(dict_2):
                 i2 = wid - len(dict_1)
-                code_bytes[wid, 0] = _P2_START + (i2 // 254)
+                code_bytes[wid, 0] = p2_start + (i2 // 254)
                 code_bytes[wid, 1] = 1 + (i2 % 254)
                 code_lens[wid] = 2
             else:
                 i3 = wid - len(dict_1) - len(dict_2)
-                code_bytes[wid, 0] = _P3_START + (i3 // (254 * 254))
+                code_bytes[wid, 0] = p3_start + (i3 // (254 * 254))
                 rem = i3 % (254 * 254)
                 code_bytes[wid, 1] = 1 + (rem // 254)
                 code_bytes[wid, 2] = 1 + (rem % 254)
@@ -343,11 +365,11 @@ def encode_mdl_dict_v14(
     for idx, w in enumerate(dict_1):
         tok_to_code[w] = bytes([0x80 + idx])
     for idx, w in enumerate(dict_2):
-        p = _P2_START + (idx // 254)
+        p = p2_start + (idx // 254)
         s = 1 + (idx % 254)
         tok_to_code[w] = bytes([p, s])
     for idx, w in enumerate(dict_3):
-        p = _P3_START + (idx // (254 * 254))
+        p = p3_start + (idx // (254 * 254))
         rem = idx % (254 * 254)
         s1 = 1 + (rem // 254)
         s2 = 1 + (rem % 254)
@@ -377,8 +399,11 @@ def encode_mdl_dict_v14(
 
 
 def decode_mdl_dict_v14(encoded: bytes, dict_blob: bytes) -> bytes:
-    """Exact bit-for-bit inverse of encode_mdl_dict_v14."""
-    _flags, n1, n2, n3 = struct.unpack("<BIII", dict_blob[:13])
+    """Exact bit-for-bit inverse of encode_mdl_dict_v14 (auto-detects compact_split via flags & 2)."""
+    flags, n1, n2, n3 = struct.unpack("<BIII", dict_blob[:13])
+    compact_split = bool(flags & 2)
+    p2_start = 0xC0 if compact_split else _P2_START
+    p3_start = 0xFE if compact_split else _P3_START
     n_w = n1 + n2 + n3
     raw_words = dict_blob[13:]
 
@@ -399,6 +424,8 @@ def decode_mdl_dict_v14(encoded: bytes, dict_blob: bytes) -> bytes:
             lens,
             n1,
             n2,
+            p2_start,
+            p3_start,
         ).tobytes()
 
     words = raw_words.split(b"\n") if n_w > 0 else []
@@ -419,17 +446,17 @@ def decode_mdl_dict_v14(encoded: bytes, dict_blob: bytes) -> bytes:
         if b == 0xFF:
             out.append(encoded[idx_pos + 1])
             pos = idx_pos + 2
-        elif b < _P2_START:
+        elif b < p2_start:
             out.extend(dict_1[b - 0x80])
             pos = idx_pos + 1
-        elif b < _P3_START:
+        elif b < p3_start:
             s = encoded[idx_pos + 1]
-            out.extend(dict_2[(b - _P2_START) * 254 + (s - 1)])
+            out.extend(dict_2[(b - p2_start) * 254 + (s - 1)])
             pos = idx_pos + 2
         else:
             s1 = encoded[idx_pos + 1]
             s2 = encoded[idx_pos + 2]
-            out.extend(dict_3[(b - _P3_START) * (254 * 254) + (s1 - 1) * 254 + (s2 - 1)])
+            out.extend(dict_3[(b - p3_start) * (254 * 254) + (s1 - 1) * 254 + (s2 - 1)])
             pos = idx_pos + 3
     if pos < n:
         out.extend(encoded[pos:])

@@ -3330,8 +3330,23 @@ void run_layer4_b12v5_stream_ppmd_ex(
             double pct = 100.0 * (double)(idx + 1) / (double)n;
             double bpb = eng->sse2_bits / (double)(idx + 1);
             double kbps = ((double)(idx + 1) / 1024.0) / std::max(sec, 1e-6);
-            std::fprintf(stderr, "  [B12v5-128L] %5.1f%% (%lld/%lld B) | sse3=%.4f bpb | %.1f KB/s | %.1fs\n",
-                         pct, (long long)(idx + 1), (long long)n, bpb, kbps, sec);
+            if (idx + 1 == n) {
+                double d_n = (double)(idx + 1);
+                float wb = 0.0f, wa = 0.0f, ws = 0.0f;
+                for (int kk = 0; kk < 8; ++kk) {
+                    wb += eng->w_end[kk][0]; wa += eng->w_end[kk][1]; ws += eng->w_end[kk][2];
+                }
+                std::fprintf(
+                    stderr,
+                    "  [B12v5.4-160L] 100.0%% (%lld/%lld B) | L0=%.4f L1=%.4f APM=%.4f SH=%.4f FIN=%.4f bpb | w=(%.2f,%.2f,%.2f) | %.1f KB/s | %.1fs\n",
+                    (long long)(idx + 1), (long long)n,
+                    eng->l0_bits / d_n, eng->l1_bits / d_n, eng->sse1_bits / d_n, eng->sh_bits / d_n, bpb,
+                    wb * 0.125f, wa * 0.125f, ws * 0.125f, kbps, sec
+                );
+            } else {
+                std::fprintf(stderr, "  [B12v5.4-160L] %5.1f%% (%lld/%lld B) | fin=%.4f bpb | %.1f KB/s | %.1fs\n",
+                             pct, (long long)(idx + 1), (long long)n, bpb, kbps, sec);
+            }
             std::fflush(stderr);
             next_prog += prog_step;
         }

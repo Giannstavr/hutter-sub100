@@ -975,3 +975,60 @@ def decode_side_streams_v2(
                 out["comments"] = encode_v19_mtf_lines(c_page_dd, sep=b"\x00", k=16, min_len=4)
 
     return out
+
+
+# ---------------------------------------------------------------------------
+# Unified Metadata Block Packer (V21.3: collapses ~40 tiny sides -> 1 stream!)
+# ---------------------------------------------------------------------------
+_META_MAGIC = b"MBK1"
+
+
+def pack_meta_block(
+    streams: Dict[str, bytes],
+    exclude_keys: Tuple[str, ...] = ("bodies", "mdl_dict"),
+) -> bytes:
+    """Pack non-empty metadata side streams into ONE contiguous deterministic block.
+
+    Alphabetical sorting naturally groups related tables (`b1_census_*`, `b1_coord_*`,
+    `b1_dem_*`, `content_perm_*`, `knot_*`, `sq_*`) so a single B12v5/LZMA pass shares
+    context across them AND eliminates ~40 separate archive/LZMA stream headers!
+    """
+    excl = set(exclude_keys)
+    keys = sorted(k for k, v in streams.items() if k not in excl and v)
+    out = bytearray(_META_MAGIC)
+    out.extend(struct.pack("<H", len(keys)))
+    for k in keys:
+        kb = k.encode("utf-8")
+        v = streams[k]
+        out.append(len(kb))
+        out.extend(kb)
+        out.extend(struct.pack("<I", len(v)))
+    for k in keys:
+        out.extend(streams[k])
+    return bytes(out)
+
+
+def unpack_meta_block(blob: bytes) -> Dict[str, bytes]:
+    """Exact bit-for-bit inverse of `pack_meta_block`."""
+    if not blob:
+        return {}
+    if blob[:4] != _META_MAGIC:
+        raise ValueError(f"Invalid meta_block magic: {blob[:4]!r}")
+    (n,) = struct.unpack_from("<H", blob, 4)
+    pos = 6
+    meta: List[Tuple[str, int]] = []
+    for _ in range(n):
+        kl = blob[pos]
+        pos += 1
+        k = blob[pos : pos + kl].decode("utf-8")
+        pos += kl
+        (vl,) = struct.unpack_from("<I", blob, pos)
+        pos += 4
+        meta.append((k, vl))
+    out: Dict[str, bytes] = {}
+    for k, vl in meta:
+        out[k] = blob[pos : pos + vl]
+        pos += vl
+    if pos != len(blob):
+        raise ValueError(f"meta_block trailing bytes: pos={pos} != len={len(blob)}")
+    return out

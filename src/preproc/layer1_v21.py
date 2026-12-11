@@ -245,8 +245,8 @@ def _unescape_meta_field(s: str) -> str:
 
 @dataclass
 class Layer1V21Config:
-    # Structural bot extractors (keep compact non-linguistic Census + Taxo + Succ!)
-    enable_v20a_taxo_succ: bool = True
+    # Structural bot extractors (keep US Census Rambot; keep Taxobox & Succession inline with articles!)
+    enable_v20a_taxo_succ: bool = False
     enable_b1_bots: bool = True
     # Inline controls (all True = V21 unified LM-native stream!)
     inline_nums: bool = True
@@ -261,8 +261,8 @@ class Layer1V21Config:
     boilerplate_min_len: int = 32
     boilerplate_min_count: int = 8
     boilerplate_max_lines: int = 2048
-    # Dictionary ablation mode: "40k" | "8k" | "none"
-    dict_mode: str = "8k"
+    # Dictionary mode: "40k" (80 1B + 8k 2B + 40k 3B) | "64_16k_64k" (64 1B + 15.7k 2B + 64k 3B) | "8k" | "none"
+    dict_mode: str = "40k"
     space_absorbed: bool = True
     max_3byte: int = 40_000
     min_3byte_gain: int = 10
@@ -487,10 +487,21 @@ def encode_layer1_v21(
         )
         streams["b1_boilerplate"] = bl_table
 
-    # Dictionary ablation mode
+    # Dictionary mode
     if cfg.dict_mode == "none":
         streams["bodies"] = bodies_p3
         streams["mdl_dict"] = b""
+    elif cfg.dict_mode == "64_16k_64k":
+        enc_bodies, dict_blob = encode_mdl_dict_v14(
+            bodies_p3,
+            space_absorbed=cfg.space_absorbed,
+            max_2byte=15_748,
+            max_3byte=min(cfg.max_3byte, 64_516),
+            min_3byte_gain=cfg.min_3byte_gain,
+            compact_split=True,
+        )
+        streams["bodies"] = enc_bodies
+        streams["mdl_dict"] = encode_v18_mdl_dict(dict_blob) if cfg.enable_frontcode_dict else dict_blob
     else:
         m3 = 0 if cfg.dict_mode == "8k" else cfg.max_3byte
         enc_bodies, dict_blob = encode_mdl_dict_v14(
@@ -498,6 +509,7 @@ def encode_layer1_v21(
             space_absorbed=cfg.space_absorbed,
             max_3byte=m3,
             min_3byte_gain=cfg.min_3byte_gain,
+            compact_split=False,
         )
         streams["bodies"] = enc_bodies
         streams["mdl_dict"] = encode_v18_mdl_dict(dict_blob) if cfg.enable_frontcode_dict else dict_blob
