@@ -73,9 +73,9 @@ def _bind_lib(so_path: Path) -> ctypes.CDLL:
     f64_p = ctypes.POINTER(ctypes.c_double)
     i64_p = ctypes.POINTER(ctypes.c_int64)
 
-    batch_args = [
+    v4_args = [
         u8_p, ctypes.c_int64,
-        u16_p, u8_p, u16_p,
+        u16_p, u16_p,  # B12v4 stream_ppmd_ex takes (lm_probs_u16, fw_probs_u16) — NO ppmd_logp_u8!
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_float, ctypes.c_int,
         f64_p,
@@ -83,10 +83,20 @@ def _bind_lib(so_path: Path) -> ctypes.CDLL:
         f32_p, u8_p, u8_p,
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, i64_p,
     ]
-    lib.run_layer4_b12_b13_stream_ppmd_ex.argtypes = batch_args
+    v5_args = [
+        u8_p, ctypes.c_int64,
+        u16_p, u8_p, u16_p,  # B12v5 takes (lm_probs_u16, ppmd_logp_u8, fw_probs_u16)
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_int,
+        f64_p,
+        ctypes.c_int64, ctypes.c_int64,
+        f32_p, u8_p, u8_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, i64_p,
+    ]
+    lib.run_layer4_b12_b13_stream_ppmd_ex.argtypes = v4_args
     lib.run_layer4_b12_b13_stream_ppmd_ex.restype = None
 
-    lib.run_layer4_b12v5_stream_ppmd_ex.argtypes = batch_args
+    lib.run_layer4_b12v5_stream_ppmd_ex.argtypes = v5_args
     lib.run_layer4_b12v5_stream_ppmd_ex.restype = None
 
     dec_args = [
@@ -132,23 +142,39 @@ def run_b12_nolm(
     ac_written = ctypes.c_int64(0)
     ac_c = str(out_ac_path).encode("utf-8") if out_ac_path else None
 
-    fn = lib.run_layer4_b12v5_stream_ppmd_ex if version == "v5" else lib.run_layer4_b12_b13_stream_ppmd_ex
     t0 = time.perf_counter()
-    fn(
-        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        ctypes.c_int64(len(arr)),
-        None, None, None,
-        ctypes.c_int(ppmd_order),
-        ctypes.c_int(ppmd_mem_mb),
-        ctypes.c_int(0),
-        ctypes.c_float(tau),
-        ctypes.c_int(table_bits),
-        out_res.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        ctypes.c_int64(0), ctypes.c_int64(0),
-        None, None, None,
-        ac_c, None, None,
-        ctypes.byref(ac_written),
-    )
+    if version == "v5":
+        lib.run_layer4_b12v5_stream_ppmd_ex(
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int64(len(arr)),
+            None, None, None,
+            ctypes.c_int(ppmd_order),
+            ctypes.c_int(ppmd_mem_mb),
+            ctypes.c_int(0),
+            ctypes.c_float(tau),
+            ctypes.c_int(table_bits),
+            out_res.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(0), ctypes.c_int64(0),
+            None, None, None,
+            ac_c, None, None,
+            ctypes.byref(ac_written),
+        )
+    else:
+        lib.run_layer4_b12_b13_stream_ppmd_ex(
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int64(len(arr)),
+            None, None,
+            ctypes.c_int(ppmd_order),
+            ctypes.c_int(ppmd_mem_mb),
+            ctypes.c_int(0),
+            ctypes.c_float(tau),
+            ctypes.c_int(table_bits),
+            out_res.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(0), ctypes.c_int64(0),
+            None, None, None,
+            ac_c, None, None,
+            ctypes.byref(ac_written),
+        )
     dt = time.perf_counter() - t0
     ac_b = int(ac_written.value) if out_ac_path else int(round(out_res[4] * len(arr) / 8.0))
     return ac_b, float(out_res[4]), dt
