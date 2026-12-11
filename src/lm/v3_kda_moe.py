@@ -1264,6 +1264,7 @@ def save_v3_checkpoint_npz(
     cfg: V3KDAMoEConfig,
     meta: dict[str, Any],
     also_pack_h100w: bool = False,
+    precomputed_wt_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically save downloadable V3 `.npz` checkpoint (+ optional `.h100w` via `weight_coder_v3`)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1272,9 +1273,10 @@ def save_v3_checkpoint_npz(
     payload["__config_json__"] = np.array(json.dumps(asdict(cfg)), dtype=object)
     payload["__meta_json__"] = np.array(json.dumps(meta), dtype=object)
 
-    wt_stats: dict[str, Any] = {}
-    if also_pack_h100w:
+    wt_stats: dict[str, Any] = dict(precomputed_wt_stats) if precomputed_wt_stats is not None else {}
+    if also_pack_h100w and precomputed_wt_stats is None:
         wt_stats = export_v3_weights_and_pack(params_host, out_packed_path=path.with_suffix(".h100w"))
+    if wt_stats:
         payload["__wt_stats_json__"] = np.array(json.dumps(wt_stats), dtype=object)
 
     tmp = path.with_suffix(".tmp.npz")

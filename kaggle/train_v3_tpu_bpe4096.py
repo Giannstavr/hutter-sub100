@@ -489,6 +489,7 @@ def run_v3_stage(
     step_offset = int(resume_meta.get("step", 0)) if resume_meta else 0
     lr_cap = min(base_lr, float(resume_meta.get("lr", base_lr))) if resume_meta else base_lr
     best_metric = float(resume_meta.get("tracked_metric", float("inf"))) if resume_meta else float("inf")
+    meaningful_anchor = best_metric
     is_resumed = resume_meta is not None and step_offset > 0
 
     meta = ds["meta"]
@@ -691,8 +692,10 @@ def run_v3_stage(
                 rc_bpp = 0.0
                 sh_bpp = 0.0
                 zero_frac = 0.0
+                wt_st: dict[str, Any] | None = None
                 if qat_active:
-                    wt_st = export_v3_weights_and_pack(p_host, out_packed_path=None)
+                    # Encode `.h100w` ONCE per Stage 2 eval (reused for both last & best checkpoints -> 3x faster!)
+                    wt_st = export_v3_weights_and_pack(p_host, out_packed_path=last_path.with_suffix(".h100w"))
                     wt_1x_mb = wt_st["total_1x_bytes"] / 1e6
                     wt_2x_mb = 2.0 * wt_1x_mb
                     rc_bpp = wt_st["rc_coded_bpp"]
@@ -709,13 +712,14 @@ def run_v3_stage(
 
                 # 1) Save new `best.npz` on ANY strict improvement (even 0.00001!)
                 is_best = tracked_metric < best_metric
-                # 2) Only reset patience / LR-halving counter when drop exceeds `min_delta`!
-                is_meaningful = tracked_metric < (best_metric - min_delta)
+                # 2) Only reset patience / LR-halving when cumulative drop from `meaningful_anchor` exceeds `min_delta`!
+                is_meaningful = tracked_metric < (meaningful_anchor - min_delta)
                 if is_best:
                     best_metric = tracked_metric
                     best_step = cur_step
                 lr_note = ""
                 if is_meaningful:
+                    meaningful_anchor = tracked_metric
                     no_improve = 0
                     lr_bad = 0
                 else:
@@ -759,9 +763,13 @@ def run_v3_stage(
                 }
                 history.append(rec)
 
-                save_v3_checkpoint_npz(last_path, p_host, cfg, rec, also_pack_h100w=qat_active)
+                save_v3_checkpoint_npz(last_path, p_host, cfg, rec, also_pack_h100w=False, precomputed_wt_stats=wt_st)
                 if is_best:
-                    wt_best = save_v3_checkpoint_npz(best_path, p_host, cfg, rec, also_pack_h100w=qat_active)
+                    if qat_active and last_path.with_suffix(".h100w").is_file():
+                        tmp_w = best_path.with_suffix(".tmp.h100w")
+                        tmp_w.write_bytes(last_path.with_suffix(".h100w").read_bytes())
+                        tmp_w.replace(best_path.with_suffix(".h100w"))
+                    wt_best = save_v3_checkpoint_npz(best_path, p_host, cfg, rec, also_pack_h100w=False, precomputed_wt_stats=wt_st)
                     best_info = {**rec, "wt_stats": wt_best}
 
                 if qat_active:
