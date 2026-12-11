@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -338,11 +339,14 @@ static inline uint8_t* lookup_assoc8_nc15(uint8_t* __restrict b128, uint8_t tag)
 
 // ---------------------------------------------------------------------------
 // Selective 160-Lane Column RMS Preconditioning (lanes 6..159)
+// Active-only mode updates v[i] ONLY when x[i] != 0 so sparse zero-masked
+// models are NEVER amplified by 1/sqrt(p_active) into SGD instability!
 // ---------------------------------------------------------------------------
 struct ColPrecond160 {
     alignas(32) float v[160];
     alignas(32) float r[160];
     uint64_t n = 0;
+    bool safe_active_only = true;
 
     ColPrecond160() {
         for (int i = 0; i < 160; ++i) { v[i] = 1.0f; r[i] = 1.0f; }
@@ -351,29 +355,39 @@ struct ColPrecond160 {
     inline void apply(const float* __restrict x, float* __restrict xt) {
         constexpr float omb = 1.0f / 4096.0f;
         constexpr float beta = 1.0f - omb;
+        if (safe_active_only) {
+            for (int i = 0; i < 160; ++i) {
+                float xi = x[i];
+                if (xi != 0.0f) v[i] = beta * v[i] + omb * (xi * xi);
+                xt[i] = xi * r[i];
+            }
+        } else {
 #if defined(__AVX2__)
-        __m256 vb = _mm256_set1_ps(beta);
-        __m256 vo = _mm256_set1_ps(omb);
-        for (int i = 0; i < 160; i += 8) {
-            __m256 vx = _mm256_loadu_ps(x + i);
-            __m256 vv = _mm256_loadu_ps(v + i);
-            vv = _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, _mm256_mul_ps(vx, vx)));
-            _mm256_storeu_ps(v + i, vv);
-            _mm256_storeu_ps(xt + i, _mm256_mul_ps(vx, _mm256_loadu_ps(r + i)));
-        }
+            __m256 vb = _mm256_set1_ps(beta);
+            __m256 vo = _mm256_set1_ps(omb);
+            for (int i = 0; i < 160; i += 8) {
+                __m256 vx = _mm256_loadu_ps(x + i);
+                __m256 vv = _mm256_loadu_ps(v + i);
+                vv = _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, _mm256_mul_ps(vx, vx)));
+                _mm256_storeu_ps(v + i, vv);
+                _mm256_storeu_ps(xt + i, _mm256_mul_ps(vx, _mm256_loadu_ps(r + i)));
+            }
 #else
-        for (int i = 0; i < 160; ++i) {
-            v[i] = beta * v[i] + omb * (x[i] * x[i]);
-            xt[i] = x[i] * r[i];
-        }
+            for (int i = 0; i < 160; ++i) {
+                v[i] = beta * v[i] + omb * (x[i] * x[i]);
+                xt[i] = x[i] * r[i];
+            }
 #endif
+        }
         if ((n & 63u) == 0u) {
             float sum = 0.0f;
             for (int i = 6; i < 160; ++i) sum += v[i];
             float ref = std::sqrt(sum * (1.0f / 154.0f) + 1e-8f);
+            float lo_c = safe_active_only ? 0.50f : 0.35f;
+            float hi_c = safe_active_only ? 1.50f : 3.00f;
             for (int i = 0; i < 6; ++i) r[i] = 1.0f;
             for (int i = 6; i < 160; ++i) {
-                r[i] = clampf(ref / std::sqrt(v[i] + 1e-8f), 0.35f, 3.0f);
+                r[i] = clampf(ref / std::sqrt(v[i] + 1e-8f), lo_c, hi_c);
             }
         }
         ++n;
@@ -1093,7 +1107,18 @@ struct B12V5Engine {
     static constexpr uint32_t M_LASTB = (1u << 18) - 1u;
 
     const MathLUT* lut = nullptr;
+    const StateAutomaton* sa_old = nullptr;
     const StateAutomatonV5* sa5 = nullptr;
+
+    // Diagnostic ablation flags (controlled via env var B12V5_AB; default = all 63 enabled!)
+    bool ab_sta1 = true;        // bit 0 (1): STA1 vs old StateAutomaton
+    bool ab_zeromask = true;    // bit 1 (2): s==0 -> 0.0f & skip sm[0]
+    bool ab_statmap = true;     // bit 2 (4): StationaryMapV5 O1/O2/O1c/O0z
+    bool ab_ind_extra = true;   // bit 3 (8): 8x Indirect4 + 8x prior_l + 10 new contexts
+    bool ab_5bank_l1 = true;    // bit 4 (16): 5-bank L1 + SSE6 (vs single W1_add + 5 SSE)
+    bool ab_safe_pc = true;     // bit 5 (32): active-only ColPrecond [0.5, 1.5]
+    std::vector<uint8_t> t_o1_fb;  // fallback dense O1 when ab_statmap=false
+    StateMapBankNibV5<1> sm_o1_fb;
 
     bool is_decode = false;
     bool has_lm_mode = false;
@@ -1181,13 +1206,28 @@ struct B12V5Engine {
         bool alloc_history = true
     ) {
         static const MathLUT s_lut;
+        static const StateAutomaton s_sa_old;
         static const StateAutomatonV5 s_sa5 = []() {
             StateAutomatonV5 a;
             a.init(s_lut);
             return a;
         }();
         lut = &s_lut;
+        sa_old = &s_sa_old;
         sa5 = &s_sa5;
+
+        int ab_mask = 63;  // Default: ALL upgrades ON + safe active-only ColPrecond!
+        if (const char* ev = std::getenv("B12V5_AB")) {
+            ab_mask = std::atoi(ev);
+        }
+        ab_sta1      = (ab_mask & 1) != 0;
+        ab_zeromask  = (ab_mask & 2) != 0;
+        ab_statmap   = (ab_mask & 4) != 0;
+        ab_ind_extra = (ab_mask & 8) != 0;
+        ab_5bank_l1  = (ab_mask & 16) != 0;
+        ab_safe_pc   = (ab_mask & 32) != 0;
+        precond.safe_active_only = ab_safe_pc;
+
         is_decode = decode_mode;
         expected_n = exp_n;
         has_lm_mode = lm_mode;
@@ -1214,6 +1254,19 @@ struct B12V5Engine {
 #endif
 
         sm.init(*sa5, *lut);
+        if (!ab_sta1) {
+            for (int m = 0; m < N_NC; ++m) {
+                for (int nb = 0; nb < 2; ++nb) {
+                    for (int s = (ab_zeromask ? 1 : 0); s < 256; ++s) {
+                        sm.tab[m][nb][s].p = sa_old->init_p[s];
+                        sm.tab[m][nb][s].l = lut->stretch(sa_old->init_p[s]);
+                        sm.cnt[m][nb][s] = 4;
+                    }
+                }
+            }
+        }
+        sm_o1_fb.init(*sa5, *lut);
+        t_o1_fb.assign(256u * 256u, 0);
         stat_o1.init(256u * 256u);
         stat_o2.init(65536u * 256u);
         stat_o1_cls.init(2048u * 256u);
@@ -1712,10 +1765,11 @@ struct B12V5Engine {
             const size_t i_o2  = o2_base  | (size_t)node;
             const size_t i_o1c = o1c_base | (size_t)node;
             const size_t i_o0z = o0z_base | (size_t)node;
-            const float p_so1  = stat_o1.predict_p(i_o1);
-            const float p_so2  = stat_o2.predict_p(i_o2);
-            const float p_so1c = stat_o1_cls.predict_p(i_o1c);
-            const float p_so0z = stat_o0_zone.predict_p(i_o0z);
+            const uint8_t s_o1_fb = t_o1_fb[i_o1];
+            const float p_so1  = ab_statmap ? stat_o1.predict_p(i_o1) : 0.5f;
+            const float p_so2  = ab_statmap ? stat_o2.predict_p(i_o2) : 0.5f;
+            const float p_so1c = ab_statmap ? stat_o1_cls.predict_p(i_o1c) : 0.5f;
+            const float p_so0z = ab_statmap ? stat_o0_zone.predict_p(i_o0z) : 0.5f;
 
             float p_lm = 0.5f;
             if (step_has_lm) {
@@ -1769,7 +1823,7 @@ struct B12V5Engine {
             x[12] = sm.predict_logit(1, nb, s_nc[1]);
             x[13] = sm.predict_logit(2, nb, s_nc[2]);
             x[14] = sm.predict_logit(3, nb, s_nc[3]);
-            x[21] = lut->stretch(p_so1);  // Exact zero-quantization StationaryMap O1!
+            x[21] = ab_statmap ? lut->stretch(p_so1) : sm_o1_fb.predict_logit(0, nb, s_o1_fb);
             x[22] = sm.predict_logit(9,  nb, s_nc[9]);
             x[23] = sm.predict_logit(10, nb, s_nc[10]);
             x[24] = sm.predict_logit(11, nb, s_nc[11]);
@@ -1835,25 +1889,31 @@ struct B12V5Engine {
                     x[127] = x[1];
                 }
                 // Lanes 128..133: Exact Zero-Quantization StationaryMaps (logit + linear prob)!
-                x[128] = lut->stretch(p_so2);
-                x[129] = 4.0f * (p_so2 - 0.5f);
-                x[130] = 4.0f * (p_so1 - 0.5f);
-                x[131] = lut->stretch(p_so1c);
-                x[132] = 4.0f * (p_so1c - 0.5f);
-                x[133] = lut->stretch(p_so0z);
-                // Lanes 134..141: 8 True Indirect4 Byte-History Models!
-                for (int c = 0; c < N_IND; ++c) x[134 + c] = ind_logits[c];
-                // Lanes 142..149: 8 Zero-Lag Analytical Count-Ratio Priors (fxcmv1 dual output!)
-                x[142] = sa5->prior_l[s_nc[10]];  // O3
-                x[143] = sa5->prior_l[s_nc[11]];  // O4
-                x[144] = sa5->prior_l[s_nc[19]];  // O5
-                x[145] = sa5->prior_l[s_nc[18]];  // O6
-                x[146] = sa5->prior_l[s_nc[0]];   // W0
-                x[147] = sa5->prior_l[s_nc[2]];   // W1
-                x[148] = sa5->prior_l[s_nc[1]];   // W0W1
-                x[149] = sa5->prior_l[s_nc[3]];   // W1W2
-                // Lanes 150..159: 10 New Orthogonal Wikipedia/V21 Contexts!
-                for (int j = 99; j < N_NC; ++j) x[51 + j] = sm.predict_logit(j, nb, s_nc[j]);
+                if (ab_statmap) {
+                    x[128] = lut->stretch(p_so2);
+                    x[129] = 4.0f * (p_so2 - 0.5f);
+                    x[130] = 4.0f * (p_so1 - 0.5f);
+                    x[131] = lut->stretch(p_so1c);
+                    x[132] = 4.0f * (p_so1c - 0.5f);
+                    x[133] = lut->stretch(p_so0z);
+                } else {
+                    for (int q = 128; q <= 133; ++q) x[q] = 0.0f;
+                }
+                // Lanes 134..159: Indirect4 + Analytical Count Priors + 10 New Contexts!
+                if (ab_ind_extra) {
+                    for (int c = 0; c < N_IND; ++c) x[134 + c] = ind_logits[c];
+                    x[142] = sa5->prior_l[s_nc[10]];
+                    x[143] = sa5->prior_l[s_nc[11]];
+                    x[144] = sa5->prior_l[s_nc[19]];
+                    x[145] = sa5->prior_l[s_nc[18]];
+                    x[146] = sa5->prior_l[s_nc[0]];
+                    x[147] = sa5->prior_l[s_nc[2]];
+                    x[148] = sa5->prior_l[s_nc[1]];
+                    x[149] = sa5->prior_l[s_nc[3]];
+                    for (int j = 99; j < N_NC; ++j) x[51 + j] = sm.predict_logit(j, nb, s_nc[j]);
+                } else {
+                    for (int q = 134; q < 160; ++q) x[q] = 0.0f;
+                }
 
                 precond.apply(x, xt);
 
@@ -1909,11 +1969,11 @@ struct B12V5Engine {
                 z1_in[26] = x[10];
                 z1_in[27] = 1.0f;
                 z1_in[28] = x[127];  // Local PPMd O5
-                z1_in[29] = x[128];  // Exact StationaryMap O2
-                z1_in[30] = x[21];   // Exact StationaryMap O1
+                z1_in[29] = ab_statmap ? x[128] : lmax;
+                z1_in[30] = ab_statmap ? x[21]  : ((float)k * (1.0f / 7.0f));
                 z1_in[31] = prev_err;
 
-                // 6-Bank Multi-Context L1 Mixer (Global AdaGrad + 5 Orthogonal Contextual Banks!)
+                // 6-Bank Multi-Context L1 Mixer (or single W1_ctx[0] when ab_5bank_l1=false!)
                 l1_r[0] = (lm_cbin << 5) | (v15_zone << 3) | ((mb_now > 0 ? 1 : 0) << 2) | (k >> 1);  // 128
                 l1_r[1] = ((int)prev1 << 1) | nb;                                                     // 512
                 l1_r[2] = ((ntop4 & 15) << 4) | (pp_cbin << 2) | (k >> 1);                            // 256
@@ -1922,9 +1982,14 @@ struct B12V5Engine {
 
                 z1_base = dot32(W1_base, z1_in);
                 float z_l1 = z1_base;
-                for (int c = 0; c < N_L1_CTX; ++c) {
-                    z1_res[c] = dot32(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in);
-                    z_l1 += 0.28f * z1_res[c];
+                if (ab_5bank_l1) {
+                    for (int c = 0; c < N_L1_CTX; ++c) {
+                        z1_res[c] = dot32(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in);
+                        z_l1 += 0.25f * z1_res[c];
+                    }
+                } else {
+                    z1_res[0] = dot32(&W1_ctx[0][(size_t)l1_r[0] * 32], z1_in);
+                    z_l1 += z1_res[0];
                 }
 
                 const float s4[4] = {step_has_lm ? x[0] : x[127], x[1], x[10], best_l0_z};
@@ -1950,9 +2015,12 @@ struct B12V5Engine {
                 float z_sse5 = sse5.predict_and_prep(s5_ctx, z_sse4, b0_5, fr5, *lut, 0.24f);
 
                 s6_ctx = ((int)(prev1 & 63) << 6) | ((int)(prev2 & 15) << 2) | (k >> 1);
-                float z_sse6 = sse6.predict_and_prep(s6_ctx, z_sse5, b0_6, fr6, *lut, 0.24f);
+                float z_sse_end = z_sse5;
+                if (ab_5bank_l1) {
+                    z_sse_end = sse6.predict_and_prep(s6_ctx, z_sse5, b0_6, fr6, *lut, 0.24f);
+                }
 
-                float z_blend = clampf(0.62f * z_sse6 + 0.38f * z_bay, -15.5f, 15.5f);
+                float z_blend = clampf(0.60f * z_sse_end + 0.40f * z_bay, -15.5f, 15.5f);
                 p_final = lut->squash(z_blend);
 
                 if (out_trace_feats) {
@@ -1989,9 +2057,13 @@ struct B12V5Engine {
                 if (std::fabs(e_bay) > 0.004f) {
                     const float lr1_ada = 0.024f * decay;
                     update_w1_base_adagrad32(W1_base, G1_base, z1_in, e_bay, lr1_ada);
-                    for (int c = 0; c < N_L1_CTX; ++c) {
-                        float e_c = 0.45f * (lut->squash(z1_base + z1_res[c]) - (float)bit) + 0.55f * e_bay;
-                        axpy32_clamp(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in, -lr1 * 0.60f * e_c, 1.5f);
+                    if (ab_5bank_l1) {
+                        for (int c = 0; c < N_L1_CTX; ++c) {
+                            float e_c = 0.45f * (lut->squash(z1_base + z1_res[c]) - (float)bit) + 0.55f * e_bay;
+                            axpy32_clamp(&W1_ctx[c][(size_t)l1_r[c] * 32], z1_in, -lr1 * 0.40f * e_c, 1.5f);
+                        }
+                    } else {
+                        axpy32_clamp(&W1_ctx[0][(size_t)l1_r[0] * 32], z1_in, -lr1 * 0.65f * e_bay, 1.5f);
                     }
                 }
                 for (int m = 0; m < M0; ++m) {
@@ -2011,7 +2083,7 @@ struct B12V5Engine {
                 sse3.update(s3_ctx, b0_3, fr3, bit);
                 sse4.update(s4_ctx, b0_4, fr4, bit);
                 sse5.update(s5_ctx, b0_5, fr5, bit);
-                sse6.update(s6_ctx, b0_6, fr6, bit);
+                if (ab_5bank_l1) sse6.update(s6_ctx, b0_6, fr6, bit);
             }
 
             float pt_lm = bit ? p_lm : (1.0f - p_lm);
@@ -2033,14 +2105,32 @@ struct B12V5Engine {
             for (int c = 0; c < N_ICM; ++c) icm[c].update_bit(k, bit, *lut);
             for (int c = 0; c < N_IND; ++c) ind[c].update_bit(nb, sub_node, bit, *sa5, *lut);
 
-            stat_o1.update(i_o1, bit);
-            stat_o2.update(i_o2, bit);
-            stat_o1_cls.update(i_o1c, bit);
-            stat_o0_zone.update(i_o0z, bit);
+            if (ab_statmap) {
+                stat_o1.update(i_o1, bit);
+                stat_o2.update(i_o2, bit);
+                stat_o1_cls.update(i_o1c, bit);
+                stat_o0_zone.update(i_o0z, bit);
+            } else {
+                if (!ab_zeromask || s_o1_fb != 0) {
+                    uint16_t c = sm_o1_fb.cnt[0][nb][s_o1_fb];
+                    sm_o1_fb.cnt[0][nb][s_o1_fb] = (uint16_t)(c + (c < 512));
+                    auto& e = sm_o1_fb.tab[0][nb][s_o1_fb];
+                    e.p = clampf(e.p + ((float)bit - e.p) * sm_o1_fb.rate_lut[c], 1e-4f, 1.0f - 1e-4f);
+                    e.l = lut->stretch(e.p);
+                }
+                t_o1_fb[i_o1] = ab_sta1 ? sa5->next[s_o1_fb][bit] : sa_old->next[s_o1_fb][bit];
+            }
 
             for (int j = 0; j < N_NC; ++j) {
-                if (s_nc[j] != 0) sm.update(j, nb, s_nc[j], bit, *lut);
-                blk_ptr[j][sn0] = sa5->next[s_nc[j]][bit];
+                uint8_t sj = s_nc[j];
+                if (!ab_zeromask || sj != 0) {
+                    uint16_t c = sm.cnt[j][nb][sj];
+                    sm.cnt[j][nb][sj] = (uint16_t)(c + (c < 512));
+                    auto& e = sm.tab[j][nb][sj];
+                    e.p = clampf(e.p + ((float)bit - e.p) * sm.rate_lut[c], 1e-4f, 1.0f - 1e-4f);
+                    e.l = lut->stretch(e.p);
+                }
+                blk_ptr[j][sn0] = ab_sta1 ? sa5->next[sj][bit] : sa_old->next[sj][bit];
             }
 
             node = (node << 1) | bit;

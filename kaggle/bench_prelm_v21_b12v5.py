@@ -360,6 +360,7 @@ def main() -> None:
     ap.add_argument("--table-bits", type=int, default=22, help="B12 hash table bits (22=~320MB, 24=~1.25GB)")
     ap.add_argument("--skip-test1", action="store_true")
     ap.add_argument("--skip-test2", action="store_true")
+    ap.add_argument("--ablate-b12v5", action="store_true", help="Run 40s isolated ablation of each B12v5.3 feature on 500KB")
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -385,6 +386,50 @@ def main() -> None:
         else:
             s0 = load_xml_slice(args.xml_path, 65536, Path("/tmp/h100_xml_cache"))
         verify_b12v5_bitexact(lib, s0, work)
+
+        # Optional fast 6-way isolated ablation of B12v5.3 features on 500 KB!
+        if args.ablate_b12v5 and bod_path is not None:
+            with open(bod_path, "rb") as f:
+                f.seek(min(args.bodies_offset, max(0, bod_path.stat().st_size - 500_000)))
+                sl5 = f.read(500_000)
+            print("\n" + "=" * 102, flush=True)
+            print("B12v5.3 ISOLATED FEATURE ABLATION ON 500,000 B V20 bodies.bin (stage waterfall: L0 | L1 | SSE1 | FIN | skip%)", flush=True)
+            print("=" * 102, flush=True)
+            ab_arms = [
+                ("0_base_v52like (mask=0)",  0),
+                ("1_+safe_pc     (mask=32)", 32),
+                ("2_+sta1        (mask=33)", 33),
+                ("3_+zeromask    (mask=35)", 35),
+                ("4_+statmap     (mask=39)", 39),
+                ("5_+ind_extra   (mask=47)", 47),
+                ("6_+5bank_l1    (mask=63)", 63),
+                ("7_old_pc_all   (mask=31)", 31),
+            ]
+            for label, mask in ab_arms:
+                os.environ["B12V5_AB"] = str(mask)
+                arr = np.ascontiguousarray(np.frombuffer(sl5, dtype=np.uint8))
+                out_res = np.zeros(9, dtype=np.float64)
+                ac_w = ctypes.c_int64(0)
+                ac_p = work / f"ab_{mask}.b12"
+                t0 = time.perf_counter()
+                lib.run_layer4_b12v5_stream_ppmd_ex(
+                    arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_int64(len(arr)),
+                    None, None, None, ctypes.c_int(25), ctypes.c_int(256), ctypes.c_int(0),
+                    ctypes.c_float(7.0), ctypes.c_int(args.table_bits),
+                    out_res.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int64(0), ctypes.c_int64(0), None, None, None,
+                    str(ac_p).encode("utf-8"), None, None, ctypes.byref(ac_w),
+                )
+                dt = time.perf_counter() - t0
+                ac_bpb = int(ac_w.value) * 8.0 / len(sl5)
+                print(
+                    f"  {label:26s} | ac={int(ac_w.value):7,d}B ({ac_bpb:.4f}) | "
+                    f"L0={out_res[1]:.4f} L1={out_res[2]:.4f} S1={out_res[3]:.4f} FIN={out_res[4]:.4f} | "
+                    f"skip={100*out_res[6]:4.1f}% | {len(sl5)/1024/dt:4.1f} KB/s",
+                    flush=True,
+                )
+            os.environ["B12V5_AB"] = "63"
+            return
 
         # TEST 1: Component 5 Isolated (`B12v4` vs `B12v5` on identical frozen `V20` `bodies.bin`!)
         if not args.skip_test1 and bod_path is not None:
