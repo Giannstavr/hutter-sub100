@@ -562,19 +562,29 @@ def _apply_rope(x: Any, cos: Any, sin: Any) -> Any:
 _ATTN_LOGGED = False
 
 
-def _causal_gqa_attn(q: Any, k: Any, v: Any, pallas_bs: int = 0) -> Any:
+def _causal_gqa_attn(q: Any, k: Any, v: Any, pallas_bs: int = -1) -> Any:
     """Causal GQA Attention (`q, k, v` in `[B, T, H, hd]`).
 
-    Note: On TPU v5e-1 at `T=1024`, XLA `dot_product_attention` runs at `4.42 ms/L` vs default
-    `BlockSizes(128)` Pallas FlashAttention at `7.87 ms/L`. Pass `pallas_bs=256/512` (or set
-    `V3_PALLAS_ATTN_BS=512`) to invoke tuned-block Mosaic TPU Pallas FlashAttention!
+    On TPU v5e-1 at `T=1024, d=128`, tuned `BlockSizes(512)` Mosaic TPU Pallas FlashAttention
+    runs at `2.58 ms/L` (1.71x faster than XLA `dot_product_attention` at `4.41 ms/L`!) and is
+    enabled automatically when `T >= 512 and T % 512 == 0 and hd % 128 == 0`.
     """
     global _ATTN_LOGGED
     backend = jax.default_backend()
     B, T, Hq, hd = q.shape
     Hkv = k.shape[2]
 
-    bs_req = pallas_bs or int(os.environ.get("V3_PALLAS_ATTN_BS", "0"))
+    if pallas_bs < 0:
+        env_bs = os.environ.get("V3_PALLAS_ATTN_BS", "")
+        if env_bs:
+            bs_req = int(env_bs)
+        elif backend == "tpu" and (T >= 512) and (T % 512 == 0) and (hd % 128 == 0):
+            bs_req = 512
+        else:
+            bs_req = 0
+    else:
+        bs_req = pallas_bs
+
     if backend == "tpu" and bs_req > 0 and (T % bs_req == 0) and (hd % 128 == 0):
         try:
             from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, flash_attention as tpu_flash_attn
@@ -786,15 +796,15 @@ def _v3_layer_kda(
         _quant_w(lp["g_down"], qat_active, _ls("g_down")),
     ], axis=0).astype(jnp.bfloat16)
     abg_pre = jnp.matmul(xn, w_abg.T, preferred_element_type=jnp.float32)
-    # Transpose [B, T, H] -> [B*H, T] (0% lane-3 pad = 44x smaller!) before softplus/sigmoid!
-    a_bht = (abg_pre[..., :H] + lp["a_bias"][None, None, :]).transpose(0, 2, 1)
-    b_bht = (abg_pre[..., H : 2 * H] + lp["b_bias"][None, None, :]).transpose(0, 2, 1)
+    # Transpose [B, T, H] -> [B*H, T] (0% sublane-3 & lane-3 pad = 44x smaller!) before softplus/sigmoid!
+    a_mt = (abg_pre[..., :H] + lp["a_bias"][None, None, :]).transpose(0, 2, 1).reshape(B * H, T)
+    b_mt = (abg_pre[..., H : 2 * H] + lp["b_bias"][None, None, :]).transpose(0, 2, 1).reshape(B * H, T)
     g_hid = abg_pre[..., 2 * H :].astype(jnp.bfloat16)
-    g_log_bht = -jax.nn.softplus(a_bht)
-    beta_bht = jax.nn.sigmoid(b_bht)
+    g_log_mt = -jax.nn.softplus(a_mt)
+    beta_mt = jax.nn.sigmoid(b_mt)
 
     o_bhtd, S_out = kda_chunkwise_parallel(
-        q_bhtd, k_bhtd, v_bhtd, g_log_bht, beta_bht, S_in, chunk_size=cfg.kda_chunk_size, bhtd=True
+        q_bhtd, k_bhtd, v_bhtd, g_log_mt, beta_mt, S_in, chunk_size=cfg.kda_chunk_size, bhtd=True
     )
     # Per-head RMSNorm directly in zero-pad `[B, H, T, 128]` -> straight to `[B, T, D]`!
     o_norm = _rmsnorm(o_bhtd, lp["norm_o"]).transpose(0, 2, 1, 3).reshape(B, T, D)

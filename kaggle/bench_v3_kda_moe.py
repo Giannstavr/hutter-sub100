@@ -321,32 +321,33 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
         ms = ((time.perf_counter() - t0) / n_it) * 1000.0
         print(f"  {name:<38s} | {ms:6.2f} ms (x{mult} = {ms*mult:6.2f} ms/step)", flush=True)
 
-    # 1) KDA Core: H=3xd128 (zero-pad [B,H,T,128] Packed-DMA V2 Pallas!) vs H=6xd64!
-    for lbl_k, Hk, Dk, cs in (
-        ("KDA_Core_C128 H3xd128 (1L fwd+bwd)", 3, 128, 128),
-        ("KDA_Core_C128 H6xd64  (1L fwd+bwd)", 6, 64, 128),
-    ):
-        q = jax.random.normal(jax.random.PRNGKey(1), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
-        k = jax.random.normal(jax.random.PRNGKey(2), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
-        v = jax.random.normal(jax.random.PRNGKey(3), (B, Hk, T, Dk), dtype=jnp.bfloat16) * 0.1
-        g = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B, Hk, T), dtype=jnp.float32) - 2.5)
-        beta = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B, Hk, T), dtype=jnp.float32) - 1.5)
-        S0 = jnp.zeros((B, Hk, Dk, Dk), dtype=jnp.float32)
-        _time_fn(
-            lbl_k,
-            jax.grad(lambda qq, kk, vv, gg, bb: jnp.sum(kda_chunkwise_parallel(qq, kk, vv, gg, bb, S0, chunk_size=cs, bhtd=True)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
-            q, k, v, g, beta,
-            mult=6,
-        )
+    # 1) KDA Core V3: sweep Multi-Head ILP bm=1, 2, 4 on H=3xd128!
+    from src.lm.pallas_kda_tpu import kda_pallas_vmem
+    q3 = jax.random.normal(jax.random.PRNGKey(1), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
+    k3 = jax.random.normal(jax.random.PRNGKey(2), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
+    v3 = jax.random.normal(jax.random.PRNGKey(3), (B, 3, T, 128), dtype=jnp.bfloat16) * 0.1
+    g3 = -jax.nn.softplus(jax.random.normal(jax.random.PRNGKey(4), (B * 3, T), dtype=jnp.float32) - 2.5)
+    b3 = jax.nn.sigmoid(jax.random.normal(jax.random.PRNGKey(5), (B * 3, T), dtype=jnp.float32) - 1.5)
+    S3 = jnp.zeros((B, 3, 128, 128), dtype=jnp.float32)
+    for bm_k in (1, 2, 4):
+        try:
+            _time_fn(
+                f"KDA_Core_V3_bm{bm_k} H3xd128 (1L fwd+bwd)",
+                jax.grad(lambda qq, kk, vv, gg, bb, _bm=bm_k: jnp.sum(kda_pallas_vmem(qq, kk, vv, gg, bb, S3, bhtd=True, bm=_bm)[0].astype(jnp.float32)), argnums=(0, 1, 2, 3, 4)),
+                q3, k3, v3, g3, b3,
+                mult=6,
+            )
+        except Exception as exc:
+            print(f"  KDA_Core_V3_bm{bm_k:<23d} | FAIL ({type(exc).__name__}: {exc})", flush=True)
 
-    # 2) Softmax GQA Attn: XLA dot_product_attention vs tuned Pallas FlashAttention BlockSizes(256/512)!
+    # 2) Softmax GQA Attn: Pallas B512 (default!) vs B1024 vs XLA!
     qb = jax.random.normal(jax.random.PRNGKey(1), (B, T, 3, 128), dtype=jnp.bfloat16) * 0.1
     kb = jax.random.normal(jax.random.PRNGKey(2), (B, T, 1, 128), dtype=jnp.bfloat16) * 0.1
     vb = jax.random.normal(jax.random.PRNGKey(3), (B, T, 1, 128), dtype=jnp.bfloat16) * 0.1
     for lbl_s, pbs in (
         ("Softmax_XLA_H3/1_d128 (1L fwd+bwd)", 0),
-        ("Softmax_Pallas_B256   (1L fwd+bwd)", 256),
         ("Softmax_Pallas_B512   (1L fwd+bwd)", 512),
+        ("Softmax_Pallas_B1024  (1L fwd+bwd)", 1024),
     ):
         try:
             _time_fn(
@@ -358,7 +359,7 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
         except Exception as exc:
             print(f"  {lbl_s:<38s} | FAIL ({type(exc).__name__}: {exc})", flush=True)
 
-    # 3) Aligned Fused MoE-ReLU2 (1792 = 14*128!) + Full H3xd128 KDA Layer + Unchunked CE!
+    # 3) Aligned Fused MoE-ReLU2 (1792 = 14*128!) + Non-Core KDA Layer Breakdown + Full KDA Layer!
     x_m = jax.random.normal(jax.random.PRNGKey(6), (B, T, d_m), dtype=jnp.bfloat16)
     sh_u = jax.random.normal(jax.random.PRNGKey(7), (ff_s, d_m), dtype=jnp.float32) * 0.02
     sh_d = jax.random.normal(jax.random.PRNGKey(8), (d_m, ff_s), dtype=jnp.float32) * 0.02
@@ -375,12 +376,34 @@ def run_component_microprofiler(global_batch: int = 32, ctx_len: int = 1024) -> 
 
     cfg_p = V3KDAMoEConfig(n_heads=3, n_kv_heads=1, n_experts=E, kda_chunk_size=128, moe_mode="dense", use_remat=False)
     p_s1 = init_v3_params(cfg_p, seed=2)
+    lp0 = p_s1["layers"][0]
     S_1l = jnp.zeros((B, 3, 128, 128), dtype=jnp.float32)
     cp = jnp.zeros((B, 3, 3 * d_m), dtype=jnp.bfloat16)
+    qkv_t = jax.random.normal(jax.random.PRNGKey(12), (B, T, 3 * d_m), dtype=jnp.bfloat16) * 0.1
+
+    _time_fn(
+        "  |_ KDA_Conv1d_1152 (1L fwd+bwd)",
+        jax.grad(lambda qq, wc: jnp.sum(_causal_conv1d_stateful(qq, wc, cp)[0].astype(jnp.float32)), argnums=(0, 1)),
+        qkv_t, lp0["conv_qkv"],
+        mult=6,
+    )
+    _time_fn(
+        "  |_ KDA_QKV_ABG_O_Projs (1L fwd+bwd)",
+        jax.grad(
+            lambda xx, wq, wa, wb, wgd, wgu, wo: (
+                jnp.sum(jnp.matmul(xx, wq.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32))
+                + jnp.sum(jnp.matmul(jnp.matmul(xx, jnp.concatenate([wa, wb, wgd], 0).astype(jnp.bfloat16).T, preferred_element_type=jnp.float32)[..., 6:].astype(jnp.bfloat16), wgu.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32))
+                + jnp.sum(jnp.matmul(xx, wo.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32))
+            ),
+            argnums=(0, 1, 2, 3, 4, 5, 6),
+        ),
+        x_m, lp0["qkv_proj"], lp0["a_proj"], lp0["b_proj"], lp0["g_down"], lp0["g_up"], lp0["out_proj"],
+        mult=6,
+    )
     _time_fn(
         "FULL_KDA_Layer_H3d128 (1L fwd+bwd)",
         jax.grad(lambda xx, lp: jnp.sum(_v3_layer_kda(xx, S_1l, cp, lp, None, cfg_p, False)[0].astype(jnp.float32)), argnums=(0, 1)),
-        x_m, p_s1["layers"][0],
+        x_m, lp0,
         mult=6,
     )
 
