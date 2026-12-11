@@ -249,6 +249,39 @@ def load_xml_slice(xml_path: str | None, max_bytes: int, cache_dir: Path) -> byt
     return data
 
 
+def pack_meta_block(streams: dict[str, bytes]) -> bytes:
+    """Pack multiple small side streams into ONE contiguous deterministic block (100% bit-exact)."""
+    keys = sorted(k for k, v in streams.items() if v)
+    out = bytearray()
+    out.extend(len(keys).to_bytes(2, "little"))
+    for k in keys:
+        kb = k.encode("utf-8")
+        v = streams[k]
+        out.append(len(kb))
+        out.extend(kb)
+        out.extend(len(v).to_bytes(4, "little"))
+    for k in keys:
+        out.extend(streams[k])
+    return bytes(out)
+
+
+def unpack_meta_block(blob: bytes) -> dict[str, bytes]:
+    """Exact inverse of pack_meta_block."""
+    n = int.from_bytes(blob[0:2], "little")
+    pos = 2
+    meta: list[tuple[str, int]] = []
+    for _ in range(n):
+        kl = blob[pos]; pos += 1
+        k = blob[pos : pos + kl].decode("utf-8"); pos += kl
+        vl = int.from_bytes(blob[pos : pos + 4], "little"); pos += 4
+        meta.append((k, vl))
+    out: dict[str, bytes] = {}
+    for k, vl in meta:
+        out[k] = blob[pos : pos + vl]; pos += vl
+    assert pos == len(blob)
+    return out
+
+
 def compress_sides_real(
     lib: ctypes.CDLL,
     raw_sides: dict[str, bytes],
@@ -256,16 +289,46 @@ def compress_sides_real(
     work: Path,
     b12_min_bytes: int = 20_000,
     table_bits: int = 20,
+    unified_meta_block: bool = False,
 ) -> tuple[int, int, dict[str, int]]:
-    """Apply Side-Stream Squeeze v2 (100% bit-exact verified!) + real B12/LZMA best-of coding per stream."""
+    """Apply Side-Stream Squeeze v2 (100% bit-exact verified!) + real B12/LZMA best-of coding."""
     sq_streams = encode_side_streams_v2(raw_sides, bucket_iw_targets=False)
     rec_sides = decode_side_streams_v2(sq_streams, bucket_iw_targets=False)
     for k, v in raw_sides.items():
         assert rec_sides.get(k) == v, f"Squeeze v2 roundtrip FAILED on side '{k}'!"
 
+    if unified_meta_block:
+        per_stream: dict[str, int] = {}
+        tot_bytes = 0
+        n_active = 0
+        if sq_streams.get("mdl_dict"):
+            dv = sq_streams["mdl_dict"]
+            d_best = len(lzma.compress(dv, preset=6))
+            if len(dv) >= b12_min_bytes:
+                ac_p = work / "side_mdl_dict.b12"
+                ac_sz, _, _ = run_b12_nolm(lib, dv, b12_ver, ac_p, 25, 128, min(table_bits, 20), 7.0)
+                d_best = min(d_best, ac_sz)
+                ac_p.unlink(missing_ok=True)
+            per_stream["mdl_dict"] = d_best
+            tot_bytes += d_best + 8
+            n_active += 1
+        nd = {k: v for k, v in sq_streams.items() if k != "mdl_dict" and v}
+        if nd:
+            mb = pack_meta_block(nd)
+            assert unpack_meta_block(mb) == nd, "meta_block roundtrip FAILED!"
+            m_best = len(lzma.compress(mb, preset=6))
+            ac_p = work / "side_meta_block.b12"
+            ac_sz, _, _ = run_b12_nolm(lib, mb, b12_ver, ac_p, 25, 128, min(table_bits, 20), 7.0)
+            m_best = min(m_best, ac_sz)
+            ac_p.unlink(missing_ok=True)
+            per_stream["meta_block"] = m_best
+            tot_bytes += m_best + 8
+            n_active += 1
+        return tot_bytes, n_active, per_stream
+
     tot_bytes = 0
     n_active = 0
-    per_stream: dict[str, int] = {}
+    per_stream = {}
     for k, v in sorted(sq_streams.items()):
         if not v:
             continue
@@ -350,30 +413,39 @@ def main() -> None:
             print(f"TEST 2: COMPONENT 1 (V20 vs V21) + COMPONENT 5 (B12v4 vs B12v5) ON {len(raw_xml):,} B REAL WIKIPEDIA XML", flush=True)
             print("=" * 108, flush=True)
 
-            arms: list[tuple[str, str, Any, Any]] = [
-                ("0_V20_frozen + B12v4", "v4", encode_layer1_v20, decode_layer1_v20),
-                ("1_V20_frozen + B12v5", "v5", encode_layer1_v20, decode_layer1_v20),
-                ("2_V21_8k     + B12v5", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="8k")),
-                                                lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="8k"))),
-                ("3_V21_40k    + B12v5", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k")),
-                                                lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k"))),
-                ("4_V21_8k_num + B12v5", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="8k", inline_nums=False)),
-                                                lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="8k", inline_nums=False))),
-                ("5_V21_none   + B12v5", "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="none")),
-                                                lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="none"))),
+            arms: list[tuple[str, str, Any, Any, bool, bool]] = [
+                ("0_V20_frozen + B12v4",   "v4", encode_layer1_v20, decode_layer1_v20, False, False),
+                ("1_V20_frozen + B12v5",   "v5", encode_layer1_v20, decode_layer1_v20, False, False),
+                ("2_V21_8k     + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="8k")),
+                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="8k")), False, False),
+                ("3_V21_40k    + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k")),
+                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k")), False, False),
+                ("4_V21_40k_nt + B12v5",   "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
+                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), False, False),
+                ("5_V21_40k_ntM + B12v5",  "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
+                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), True,  False),
+                ("6_V21_40k_ntE + B12v5",  "v5", lambda r: encode_layer1_v21(r, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)),
+                                                 lambda s: decode_layer1_v21(s, Layer1V21Config(dict_mode="40k", enable_v20a_taxo_succ=False)), True,  True),
             ]
 
             base_tot = None
             base_scale = None
             cached_v20: dict[str, bytes] | None = None
+            cached_v21_nt: dict[str, bytes] | None = None
+            cached_v21_nt_ac: tuple[int, float, float] | None = None
             results = []
-            for name, ver, enc_fn, dec_fn in arms:
+            for name, ver, enc_fn, dec_fn, use_meta1, embed_dict in arms:
                 t_p = time.perf_counter()
                 if name.startswith("0_V20") or name.startswith("1_V20"):
                     if cached_v20 is None:
                         cached_v20 = enc_fn(raw_xml)
                         assert dec_fn(cached_v20) == raw_xml, f"BIT-EXACT FAIL on {name}!"
                     streams = cached_v20
+                elif name.startswith(("4_V21_40k_nt", "5_V21_40k_nt", "6_V21_40k_nt")):
+                    if cached_v21_nt is None:
+                        cached_v21_nt = enc_fn(raw_xml)
+                        assert dec_fn(cached_v21_nt) == raw_xml, f"BIT-EXACT FAIL on {name}!"
+                    streams = cached_v21_nt
                 else:
                     streams = enc_fn(raw_xml)
                     assert dec_fn(streams) == raw_xml, f"BIT-EXACT FAIL on {name}!"
@@ -381,13 +453,26 @@ def main() -> None:
 
                 bod = streams["bodies"]
                 raw_sides = {k: v for k, v in streams.items() if k != "bodies"}
-                ac_bod, bpb_bod, dt_b = run_b12_nolm(
-                    lib, bod, ver, work / f"arm_{name[:5]}.b12",
-                    ppmd_order=25, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
-                    tau=(7.0 if ver == "v5" else 7.5),
+                embedded_dict_len = 0
+                if embed_dict and raw_sides.get("mdl_dict"):
+                    # Prepend front-coded mdl_dict as Article 0 (4B length prefix + dict + \x00 + bodies) — 100% bit-exact!
+                    d_blob = raw_sides.pop("mdl_dict")
+                    embedded_dict_len = len(lzma.compress(d_blob, preset=6))  # for scale reference only
+                    bod = len(d_blob).to_bytes(4, "little") + d_blob + b"\x00" + bod
+                if name.startswith("5_V21_40k_ntM") and cached_v21_nt_ac is not None:
+                    ac_bod, bpb_bod, dt_b = cached_v21_nt_ac
+                else:
+                    ac_bod, bpb_bod, dt_b = run_b12_nolm(
+                        lib, bod, ver, work / f"arm_{name[:5]}.b12",
+                        ppmd_order=25, ppmd_mem_mb=args.ppmd_mem, table_bits=args.table_bits,
+                        tau=(7.0 if ver == "v5" else 7.5),
+                    )
+                    if name.startswith("4_V21_40k_nt"):
+                        cached_v21_nt_ac = (ac_bod, bpb_bod, dt_b)
+                side_b, n_s, top_s = compress_sides_real(
+                    lib, raw_sides, ver, work, table_bits=min(args.table_bits, 20), unified_meta_block=use_meta1
                 )
-                side_b, n_s, top_s = compress_sides_real(lib, raw_sides, ver, work, table_bits=min(args.table_bits, 20))
-                dict_b = top_s.get("mdl_dict", 0)
+                dict_b = top_s.get("mdl_dict", embedded_dict_len)
                 tot_b = ac_bod + side_b
                 scale_b = tot_b - dict_b  # True 1 GB scaling bytes (excludes fixed 15-26 KB mdl_dict!)
                 if base_tot is None:
