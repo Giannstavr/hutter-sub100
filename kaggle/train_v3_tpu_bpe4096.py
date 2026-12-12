@@ -463,6 +463,7 @@ def run_v3_stage(
     min_delta_mb: float = 0.05,
     use_muon: bool = True,
     muon_lr_ratio: float = 16.0,
+    q_lr_scale: float = 0.5,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     devs = jax.devices()
     mesh = Mesh(np.array(devs), ("data",))
@@ -505,13 +506,16 @@ def run_v3_stage(
 
     muon_flag = bool(use_muon and not qat_active)
     router_bias_lr = 0.002 if not qat_active else 0.0005
+    opt_eps = 1e-6 if qat_active else 1e-8
+    opt_grad_clip = 0.5 if qat_active else 1.0
+    resume_warmup = min(warmup_steps, max(scan_steps, 200)) if is_resumed else warmup_steps
 
     cap_str = (
         f"WSD-COSINE {max_epochs} ep"
         if (cosine_cooldown and max_epochs > 0.0)
         else (f"max_ep={max_epochs}" if max_epochs > 0.0 else "UNLIMITED (early-stop driven)")
     )
-    opt_tag = f"MUON(x{muon_lr_ratio:.0f})+AdamW" if muon_flag else "AdamW"
+    opt_tag = f"MUON(x{muon_lr_ratio:.0f})+AdamW" if muon_flag else f"AdamW(eps={opt_eps:.0e},clip={opt_grad_clip},q_lr=x{q_lr_scale:g})"
     print(f"\n{'='*108}", flush=True)
     print(
         f"[{stage_name}] 100% V21.3 STATEFUL-KDA MDL | opt={opt_tag} | qat={qat_active} | rd_2x={rd_lambda_2x:.3e} | "
@@ -520,7 +524,7 @@ def run_v3_stage(
         flush=True,
     )
     if is_resumed:
-        print(f"  [RESUMED] From ep={ep_offset:.2f} (step={step_offset:,d}) | lr={lr_cap:.2e} | best_metric={best_metric:.4f}", flush=True)
+        print(f"  [RESUMED] From ep={ep_offset:.2f} (step={step_offset:,d}) | lr={lr_cap:.2e} (warmup={resume_warmup} st) | best_metric={best_metric:.4f}", flush=True)
     print(f"{'='*108}", flush=True)
 
     opt_state = init_v3_opt_state(params_init)
@@ -537,22 +541,35 @@ def run_v3_stage(
             (_, (ce, _sh, ss_new, loads)), grads = jax.value_and_grad(compute_v3_loss, has_aux=True)(
                 pp, xb, yb, wb, ss_in, cfg, qat_active, rd_v
             )
-            pp_new, oo_new, _ = v3_optimizer_step(
+            ce_ok = jnp.isfinite(ce)
+            ss_ok = jnp.all(jnp.isfinite(ss_new["S"])) & jnp.all(jnp.isfinite(ss_new["conv"]))
+            pp_new, oo_new, g_norm = v3_optimizer_step(
                 pp, oo, grads, loads, lr_v,
                 use_muon=muon_flag,
                 muon_lr_ratio=muon_lr_ratio,
                 weight_decay=weight_decay,
                 router_bias_lr=router_bias_lr,
+                eps=opt_eps,
+                grad_clip=opt_grad_clip,
+                q_lr_scale=q_lr_scale,
+                extra_ok=(ce_ok & ss_ok),
             )
-            return (pp_new, oo_new, ss_new), (ce, loads)
+            step_ok = jnp.isfinite(g_norm)
+            ss_safe = jax.tree_util.tree_map(lambda a: jnp.where(step_ok & ss_ok, a, jnp.zeros_like(a)), ss_new)
+            ce_safe = jnp.where(step_ok, ce, jnp.array(0.0, dtype=jnp.float32))
+            skipped = (~step_ok).astype(jnp.int32)
+            return (pp_new, oo_new, ss_safe), (ce_safe, loads, skipped)
 
-        (p_out, o_out, st_out), (ces, loads_seq) = lax.scan(_body, (p_c, o_c, st_c), (xs, ys, ws, rsts))
-        return p_out, o_out, st_out, jnp.mean(ces), jnp.mean(loads_seq, axis=0)
+        (p_out, o_out, st_out), (ces, loads_seq, skips) = lax.scan(_body, (p_c, o_c, st_c), (xs, ys, ws, rsts))
+        n_skips = jnp.sum(skips)
+        n_good = jnp.maximum(jnp.array(scan_steps, dtype=jnp.float32) - n_skips.astype(jnp.float32), 1.0)
+        ce_mean = jnp.where(n_skips < scan_steps, jnp.sum(ces) / n_good, jnp.array(jnp.nan, dtype=jnp.float32))
+        return p_out, o_out, st_out, ce_mean, jnp.mean(loads_seq, axis=0), n_skips
 
     jit_train_step = jax.jit(
         _scan_step,
         in_shardings=(rep_sh, rep_sh, state_sh, scan_data_sh, scan_data_sh, scan_data_sh, rep_sh, rep_sh, rep_sh),
-        out_shardings=(rep_sh, rep_sh, state_sh, rep_sh, rep_sh),
+        out_shardings=(rep_sh, rep_sh, state_sh, rep_sh, rep_sh, rep_sh),
         donate_argnums=(0, 1, 2),
     )
 
@@ -584,6 +601,8 @@ def run_v3_stage(
     t_interval = t_stage0
     interval_bpts: list[float] = []
     interval_loads: list[np.ndarray] = []
+    interval_skips = 0
+    interval_scans = 0
     pbar: Any = None
 
     def _open_epoch_pbar(next_scan_idx: int) -> Any:
@@ -613,11 +632,10 @@ def run_v3_stage(
             local_step = scan_idx * scan_steps
             cur_step = step_offset + local_step
 
-            if (not is_resumed) and (local_step <= warmup_steps):
-                lr_now = lr_cap * (local_step / max(warmup_steps, 1))
+            if local_step <= resume_warmup:
+                lr_now = lr_cap * (local_step / max(resume_warmup, 1))
             elif cosine_cooldown and max_epochs > 0.0:
-                w_off = 0 if is_resumed else warmup_steps
-                prog = min(1.0, max(0.0, (local_step - w_off) / max(1, total_local_steps - w_off)))
+                prog = min(1.0, max(0.0, (local_step - resume_warmup) / max(1, total_local_steps - resume_warmup)))
                 lr_now = min_lr + (lr_cap - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
             else:
                 lr_now = lr_cap
@@ -632,18 +650,23 @@ def run_v3_stage(
             rd_rep = jax.device_put(jnp.array(rd_now, dtype=jnp.float32), rep_sh)
 
             t_s0 = time.perf_counter()
-            p_rep, o_rep, s_rep, ce_mean, ld_mean = jit_train_step(p_rep, o_rep, s_rep, xs, ys, ws, rsts, lr_rep, rd_rep)
+            p_rep, o_rep, s_rep, ce_mean, ld_mean, n_skips = jit_train_step(p_rep, o_rep, s_rep, xs, ys, ws, rsts, lr_rep, rd_rep)
             bpt_now = float(ce_mean) / math.log(2.0)
             ld_np = np.asarray(ld_mean)
+            sk_now = int(n_skips)
             dt_scan = max(time.perf_counter() - t_s0, 1e-6)
-            interval_bpts.append(bpt_now)
+            interval_skips += sk_now
+            interval_scans += 1
+            if math.isfinite(bpt_now):
+                interval_bpts.append(bpt_now)
             interval_loads.append(ld_np)
 
             if scan_idx == 1:
                 hyb0, mb0 = _bpt_to_hybrid_bpb_and_mb(bpt_now)
+                sk_tag0 = f" | skips={sk_now}" if sk_now > 0 else ""
                 print(
                     f"  [XLA Compiled + First {scan_steps} steps] loss={bpt_now:.4f} bpt (hyb={hyb0:.4f} bpb, ~{mb0:.1f} MB) | "
-                    f"ld={float(ld_np.min()):.2f}..{float(ld_np.max()):.2f} | compile+step={time.perf_counter()-t_stage0:.1f}s",
+                    f"ld={float(ld_np.min()):.2f}..{float(ld_np.max()):.2f}{sk_tag0} | compile+step={time.perf_counter()-t_stage0:.1f}s",
                     flush=True,
                 )
                 t_interval = time.perf_counter()
@@ -656,30 +679,32 @@ def run_v3_stage(
                 tf_live = (tok_s_live * flops_per_tok) / 1e12
                 hyb_live, mb_live = _bpt_to_hybrid_bpb_and_mb(bpt_now)
                 pbar.update(scan_steps)
-                pbar.set_postfix(
+                pf_kw = dict(
                     bpt=f"{bpt_now:.3f}",
                     bpb=f"{hyb_live:.3f}",
                     mb=f"{mb_live:.1f}",
                     lr=f"{lr_now:.1e}",
                     tf=f"{tf_live:.1f}",
                     ld=f"{float(ld_np.min()):.2f}-{float(ld_np.max()):.2f}",
-                    refresh=False,
                 )
+                if interval_skips > 0:
+                    pf_kw["sk"] = str(interval_skips)
+                pbar.set_postfix(**pf_kw, refresh=False)
 
             if (scan_idx % eval_interval_scans == 0) or (scan_idx == max_scans):
                 if pbar is not None:
                     pbar.close()
                     pbar = None
                 dt_int = max(time.perf_counter() - t_interval, 1e-6)
-                steps_in_int = len(interval_bpts) * scan_steps
+                steps_in_int = max(1, interval_scans) * scan_steps
                 toks_s = (steps_in_int * toks_per_step) / dt_int
                 mb_s = (toks_s * b_per_tok) / 1e6
                 tf_int = (toks_s * flops_per_tok) / 1e12
                 mfu = 100.0 * tf_int / max(peak_tflops, 1e-6) if jax.default_backend() in ("tpu", "gpu") else 0.0
 
-                ep_bpt = float(np.mean(interval_bpts))
+                ep_bpt = float(np.mean(interval_bpts)) if interval_bpts else float("nan")
                 tail_n = max(1, len(interval_bpts) // 5)
-                tail_bpt = float(np.mean(interval_bpts[-tail_n:]))
+                tail_bpt = float(np.mean(interval_bpts[-tail_n:])) if interval_bpts else float("nan")
                 ep_hyb_bpb, ep_bodies_mb = _bpt_to_hybrid_bpb_and_mb(ep_bpt)
                 tail_hyb_bpb, tail_bodies_mb = _bpt_to_hybrid_bpb_and_mb(tail_bpt)
                 ep_now = ep_offset + (local_step / max(steps_per_epoch, 1))
@@ -687,13 +712,14 @@ def run_v3_stage(
                 ld_min, ld_max = float(avg_ld.min()), float(avg_ld.max())
 
                 p_host = jax.device_get(p_rep)
+                params_finite = all(bool(np.all(np.isfinite(x))) for x in jax.tree_util.tree_leaves(p_host))
                 wt_1x_mb = 0.0
                 wt_2x_mb = 0.0
                 rc_bpp = 0.0
                 sh_bpp = 0.0
                 zero_frac = 0.0
                 wt_st: dict[str, Any] | None = None
-                if qat_active:
+                if qat_active and params_finite and math.isfinite(ep_bpt):
                     # Encode `.h100w` ONCE per Stage 2 eval (reused for both last & best checkpoints -> 3x faster!)
                     wt_st = export_v3_weights_and_pack(p_host, out_packed_path=last_path.with_suffix(".h100w"))
                     wt_1x_mb = wt_st["total_1x_bytes"] / 1e6
@@ -705,15 +731,19 @@ def run_v3_stage(
                     tracked_metric = ep_bodies_mb + wt_2x_mb + vocab_2x_mb + sides_mb
                     proj_1gb_2x_mb = tail_bodies_mb + wt_2x_mb + vocab_2x_mb + sides_mb
                     min_delta = min_delta_mb
+                elif qat_active:
+                    tracked_metric = float("nan")
+                    proj_1gb_2x_mb = float("nan")
+                    min_delta = min_delta_mb
                 else:
-                    tracked_metric = ep_hyb_bpb
+                    tracked_metric = ep_hyb_bpb if params_finite else float("nan")
                     proj_1gb_2x_mb = tail_bodies_mb + sides_mb  # Pre-weight bodies + sides
                     min_delta = (min_delta_mb * 8e6) / max(full_bodies_n, 1.0)
 
                 # 1) Save new `best.npz` on ANY strict improvement (even 0.00001!)
-                is_best = tracked_metric < best_metric
+                is_best = math.isfinite(tracked_metric) and (tracked_metric < best_metric)
                 # 2) Only reset patience / LR-halving when cumulative drop from `meaningful_anchor` exceeds `min_delta`!
-                is_meaningful = tracked_metric < (meaningful_anchor - min_delta)
+                is_meaningful = math.isfinite(tracked_metric) and (tracked_metric < (meaningful_anchor - min_delta))
                 if is_best:
                     best_metric = tracked_metric
                     best_step = cur_step
@@ -753,6 +783,7 @@ def run_v3_stage(
                     "proj_1gb_2x_pre_ttt_mb": float(proj_1gb_2x_mb),
                     "expert_load_min": float(ld_min),
                     "expert_load_max": float(ld_max),
+                    "nan_skips": int(interval_skips),
                     "toks_per_sec": float(toks_s),
                     "bodies_mb_s": float(mb_s),
                     "tflops": float(tf_int),
@@ -763,7 +794,8 @@ def run_v3_stage(
                 }
                 history.append(rec)
 
-                save_v3_checkpoint_npz(last_path, p_host, cfg, rec, also_pack_h100w=False, precomputed_wt_stats=wt_st)
+                if params_finite and math.isfinite(ep_bpt):
+                    save_v3_checkpoint_npz(last_path, p_host, cfg, rec, also_pack_h100w=False, precomputed_wt_stats=wt_st)
                 if is_best:
                     if qat_active and last_path.with_suffix(".h100w").is_file():
                         tmp_w = best_path.with_suffix(".tmp.h100w")
@@ -780,6 +812,7 @@ def run_v3_stage(
                 else:
                     sz_tag = f" | bodies={tail_bodies_mb:.2f}MB (ep={ep_bodies_mb:.2f}MB) + sides={sides_mb:.2f} -> {proj_1gb_2x_mb:.2f}MB(+2xWt)"
 
+                sk_tag = f" | skips={interval_skips}" if interval_skips > 0 else ""
                 if is_meaningful:
                     star = " *BEST*"
                 elif is_best:
@@ -789,12 +822,14 @@ def run_v3_stage(
 
                 print(
                     f"  ep={ep_now:5.2f} st={cur_step:6d} | bpt={ep_bpt:.4f} (tail={tail_bpt:.4f}) | "
-                    f"hyb={tail_hyb_bpb:.4f} bpb{sz_tag} | ld={ld_min:.2f}..{ld_max:.2f} | {tf_int:5.1f} TF ({mb_s:4.2f} MB/s){star}",
+                    f"hyb={tail_hyb_bpb:.4f} bpb{sz_tag} | ld={ld_min:.2f}..{ld_max:.2f}{sk_tag} | {tf_int:5.1f} TF ({mb_s:4.2f} MB/s){star}",
                     flush=True,
                 )
 
                 interval_bpts.clear()
                 interval_loads.clear()
+                interval_skips = 0
+                interval_scans = 0
                 t_interval = time.perf_counter()
 
                 if no_improve >= patience:
@@ -854,7 +889,8 @@ def main() -> None:
     ap.add_argument("--stage2-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (early-stopping driven!)")
     ap.add_argument("--stage2-cooldown-epochs", type=float, default=0.0)
     ap.add_argument("--stage2-eval-every", type=float, default=0.5)
-    ap.add_argument("--stage2-lr", type=float, default=2.0e-4)
+    ap.add_argument("--stage2-lr", type=float, default=1.0e-4)
+    ap.add_argument("--stage2-q-lr-scale", type=float, default=0.5, help="LSQ scale LR multiplier under AdamW (prevents scale overshoot!)")
     ap.add_argument("--rd-mult", type=float, default=1.0, help="Exact 2x Hutter Shannon multiplier (1.0 = exact 2x Hutter optimum!)")
     ap.add_argument("--only-stage2", action="store_true")
     ap.add_argument("--stage1-ckpt", type=str, default="")
@@ -1057,6 +1093,7 @@ def main() -> None:
         cosine_cooldown=(args.stage2_cooldown_epochs > 0.0),
         min_delta_mb=args.min_delta_mb,
         use_muon=False,
+        q_lr_scale=args.stage2_q_lr_scale,
     )
     summary["stage2"] = s2_res
 

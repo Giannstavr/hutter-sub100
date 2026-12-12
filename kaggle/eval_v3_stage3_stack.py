@@ -60,7 +60,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "kaggle"))
 
 from run_phase2_ab_gpu import BytePrefixTrie  # noqa: E402
-from src.lm.v3_kda_moe import V3KDAMoEConfig, _QUANT_LAYER_KEYS  # noqa: E402
+from src.lm.v3_kda_moe import V3KDAMoEConfig, _LSQ_LOG_S_MAX, _LSQ_LOG_S_MIN, _QUANT_LAYER_KEYS  # noqa: E402
 from src.lm.weight_coder_v3 import unpack_v3_weights  # noqa: E402
 
 _BYTE_TO_U = [chr(256 + i) for i in range(256)]
@@ -437,11 +437,11 @@ class V3HybridKDAMoEPyTorch(nn.Module):
                 if quantize_from_npz and is_q:
                     if has_lsq and f"q_log_scales.{k}" in data.files:
                         ls = np.asarray(data[f"q_log_scales.{k}"], dtype=np.float32)
-                        sc = np.exp(np.clip(ls, -12.0, 2.0)).astype(np.float32)
+                        sc = np.exp(np.clip(ls, _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX)).astype(np.float32)
                     else:
                         std = np.std(arr, axis=-1)
                         amax = np.max(np.abs(arr), axis=-1)
-                        sc = np.maximum(np.maximum(std / 4.0, amax / 127.0), 1e-5).astype(np.float32)
+                        sc = np.maximum(np.maximum(std / 4.0, amax / 127.0), math.exp(_LSQ_LOG_S_MIN)).astype(np.float32)
                     sc_h = sc.astype(np.float16).astype(np.float32)
                     arr = np.clip(np.rint(arr / sc[..., None]), -127, 127).astype(np.float32) * sc_h[..., None]
                 flat_f32[k] = arr

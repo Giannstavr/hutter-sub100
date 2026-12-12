@@ -255,11 +255,16 @@ _QUANT_LAYER_KEYS = (
     "qkv_proj", "conv_qkv", "out_proj", "g_down", "g_up", "a_proj", "b_proj",
     "sh_up", "sh_down", "exp_up", "exp_down", "router_w",
 )
+# Safe per-row LSQ log-scale bounds (shared across forward STE, Shannon loss, optimizer & .h100w export!):
+#   - min=-9.0 (s_min=1.23e-4): 2x safely above FP16 normal min (6.1e-5) & prevents 1/s=1.6e5 grad blowup!
+#   - max= 0.0 (s_max=1.000):   full +-127 dynamic range + total zeroing of |w|<0.5, no +-7.39 ReLU² spikes!
+_LSQ_LOG_S_MIN = -9.0
+_LSQ_LOG_S_MAX = 0.0
 
 
 def _q_lsq_int8_ste(w: Any, log_s: Any) -> Any:
     """Per-output-row LSQ-INT8 (-127..127) STE supporting both 2D `[O, I]` and 3D MoE `[E, O, I]`!"""
-    s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[..., None]
+    s = jnp.exp(jnp.clip(log_s, _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX))[..., None]
     q_scaled = w / s
     q_clip = jnp.clip(q_scaled, -127.0, 127.0)
     q_round = jnp.round(q_clip)
@@ -279,8 +284,8 @@ def init_v3_lsq_log_scales(params: dict[str, Any], init_std_div: float = 4.0) ->
         wf = w.astype(jnp.float32)
         std = jnp.std(wf, axis=-1)
         amax = jnp.max(jnp.abs(wf), axis=-1)
-        s0 = jnp.maximum(jnp.maximum(std / init_std_div, amax / 127.0), 1e-5)
-        return jnp.log(s0).astype(jnp.float32)
+        s0 = jnp.maximum(jnp.maximum(std / init_std_div, amax / 127.0), math.exp(_LSQ_LOG_S_MIN))
+        return jnp.clip(jnp.log(s0), _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX).astype(jnp.float32)
 
     q_ls: dict[str, Any] = {
         "emb": _row_ls(params["emb"]),
@@ -304,7 +309,7 @@ def _exact_tensor_shannon_bits(w: Any, log_s: Any) -> Any:
     Exact empirical code lengths on `|q| in {0, 1, 2}` (~95-99% of weights) + exact maximum-entropy geometric
     code length on `|q| >= 3` (matching `weight_coder_v3.py`'s zero+sign+unary coder to ~0.01%!).
     """
-    s = jnp.exp(jnp.clip(log_s, -12.0, 2.0))[..., None]
+    s = jnp.exp(jnp.clip(log_s, _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX))[..., None]
     u = jnp.clip(w.astype(jnp.float32) / s, -126.9999, 126.9999)
     au = jnp.abs(u)
     aq = jnp.round(lax.stop_gradient(au))
@@ -1093,23 +1098,38 @@ def v3_optimizer_step(
     b2: float = 0.98,
     eps: float = 1e-8,
     grad_clip: float = 1.0,
+    q_lr_scale: float = 0.5,
+    extra_ok: Any = True,
 ) -> tuple[dict[str, Any], dict[str, Any], Any]:
-    """Hybrid Muon (hidden 2D + per-expert 3D MoE matrices!) + AdamW + DeepSeek-V3 bias balance."""
+    """Hybrid Muon (hidden 2D + per-expert 3D MoE matrices!) + AdamW + DeepSeek-V3 bias balance.
+
+    Includes strict NaN/Inf gradient guard: if ANY gradient leaf or `extra_ok` is non-finite, skips
+    the parameter & optimizer-state update cleanly (`g_norm = +inf` signals skip to callers!) so
+    no single outlier batch can ever poison weights or AdamW moments!
+    """
     g_leaves = jax.tree_util.tree_leaves(grads)
-    g_norm = jnp.sqrt(sum(jnp.sum(g * g) for g in g_leaves) + 1e-12)
-    clip_coef = jnp.minimum(1.0, grad_clip / g_norm)
-    grads = jax.tree_util.tree_map(lambda g: g * clip_coef, grads)
+    all_g_finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(g)) for g in g_leaves]))
+    # Guard against FP32 overflow in `g*g` AND `inf * 0.0 = NaN` by zeroing non-finite leaves before norm!
+    g_sq_sum = sum(
+        jnp.sum(jnp.square(jnp.where(all_g_finite, jnp.clip(g, -1e6, 1e6), 0.0))) for g in g_leaves
+    )
+    g_norm_raw = jnp.sqrt(g_sq_sum + 1e-12)
+    step_ok = all_g_finite & jnp.isfinite(g_norm_raw) & jnp.asarray(extra_ok, dtype=jnp.bool_)
+    clip_coef = jnp.where(step_ok, jnp.minimum(1.0, grad_clip / g_norm_raw), 0.0)
+    grads = jax.tree_util.tree_map(lambda g: jnp.where(step_ok, g * clip_coef, jnp.zeros_like(g)), grads)
 
-    step = opt_state["step"] + 1
-    bc1 = 1.0 - (b1 ** step.astype(jnp.float32))
-    bc2 = 1.0 - (b2 ** step.astype(jnp.float32))
+    step = jnp.where(step_ok, opt_state["step"] + 1, opt_state["step"])
+    step_f = jnp.maximum(step.astype(jnp.float32), 1.0)
+    bc1 = 1.0 - (b1 ** step_f)
+    bc2 = 1.0 - (b2 ** step_f)
     muon_lr = lr * muon_lr_ratio
+    q_lr = lr * q_lr_scale
 
-    def _adamw_leaf(p: Any, m: Any, v: Any, g: Any, apply_wd: bool) -> tuple[Any, Any, Any]:
+    def _adamw_leaf(p: Any, m: Any, v: Any, g: Any, apply_wd: bool, leaf_lr: Any = lr) -> tuple[Any, Any, Any]:
         m_n = b1 * m + (1.0 - b1) * g
         v_n = b2 * v + (1.0 - b2) * (g * g)
         wd = weight_decay if apply_wd else 0.0
-        p_n = p - lr * ((m_n / bc1) / (jnp.sqrt(v_n / bc2) + eps) + wd * p)
+        p_n = p - leaf_lr * ((m_n / bc1) / (jnp.sqrt(jnp.maximum(v_n / bc2, 0.0)) + eps) + wd * p)
         return p_n, m_n, v_n
 
     def _muon_2d(p: Any, m: Any, v: Any, g: Any) -> tuple[Any, Any, Any]:
@@ -1160,16 +1180,21 @@ def v3_optimizer_step(
             for qk, qv in p_val.items():
                 pn, mn, vn = _adamw_leaf(
                     qv, opt_state["m"]["q_log_scales"][qk], opt_state["v"]["q_log_scales"][qk],
-                    grads["q_log_scales"][qk], False
+                    grads["q_log_scales"][qk], False, leaf_lr=q_lr,
                 )
-                qp_n[qk], qm_n[qk], qv_n[qk] = jnp.clip(pn, -12.0, 2.0), mn, vn
+                qp_n[qk], qm_n[qk], qv_n[qk] = jnp.clip(pn, _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX), mn, vn
             p_new["q_log_scales"], m_new["q_log_scales"], v_new["q_log_scales"] = qp_n, qm_n, qv_n
         else:
             apply_wd = (p_val.ndim >= 2) and (k not in ("attnres_w",))
             pn, mn, vn = _adamw_leaf(p_val, opt_state["m"][k], opt_state["v"][k], grads[k], apply_wd)
             p_new[k], m_new[k], v_new[k] = pn, mn, vn
 
-    return p_new, {"m": m_new, "v": v_new, "step": step}, g_norm
+    # Final atomic guard: if `~step_ok`, preserve exact previous params & moments (zero NaN poisoning!)
+    p_safe = jax.tree_util.tree_map(lambda pn, po: jnp.where(step_ok, pn, po), p_new, params)
+    m_safe = jax.tree_util.tree_map(lambda mn, mo: jnp.where(step_ok, mn, mo), m_new, opt_state["m"])
+    v_safe = jax.tree_util.tree_map(lambda vn, vo: jnp.where(step_ok, vn, vo), v_new, opt_state["v"])
+    g_norm_out = jnp.where(step_ok, g_norm_raw, jnp.array(jnp.inf, dtype=jnp.float32))
+    return p_safe, {"m": m_safe, "v": v_safe, "step": step}, g_norm_out
 
 
 # ============================================================================
@@ -1228,17 +1253,21 @@ def export_v3_weights_and_pack(
         if k.startswith("q_log_scales.") or k in ("mtp_proj", "mtp_norm"):
             continue
         arr = flat[k]
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite values detected in parameter `{k}` during `.h100w` export!")
         is_q = (k in ("emb", "lm_head")) or (
             k.startswith("layer_") and k.split(".", 1)[1] in _QUANT_LAYER_KEYS
         )
         if is_q:
             if has_lsq and f"q_log_scales.{k}" in flat:
                 log_s = flat[f"q_log_scales.{k}"]
-                sc = np.exp(np.clip(log_s, -12.0, 2.0)).astype(np.float32)
+                if not np.all(np.isfinite(log_s)):
+                    raise ValueError(f"Non-finite values detected in `q_log_scales.{k}` during `.h100w` export!")
+                sc = np.exp(np.clip(log_s, _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX)).astype(np.float32)
             else:
                 std = np.std(arr, axis=-1)
                 amax = np.max(np.abs(arr), axis=-1)
-                sc = np.maximum(np.maximum(std / 4.0, amax / 127.0), 1e-5).astype(np.float32)
+                sc = np.maximum(np.maximum(std / 4.0, amax / 127.0), math.exp(_LSQ_LOG_S_MIN)).astype(np.float32)
             q_i8 = np.clip(np.rint(arr / sc[..., None]), -127, 127).astype(np.int8)
             q_tensors[k] = q_i8
             q_scales[k] = sc.astype(np.float16)
