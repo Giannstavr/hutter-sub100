@@ -278,23 +278,31 @@ def _quant_w(w: Any, qat_active: bool, log_s: Any | None) -> Any:
     return _q_lsq_int8_ste(w, log_s)
 
 
+_SENSITIVE_CTRL_KEYS = frozenset({"conv_qkv", "a_proj", "b_proj", "router_w"})
+
+
 def init_v3_lsq_log_scales(params: dict[str, Any], init_std_div: float = 4.0) -> dict[str, Any]:
-    """Attach per-output-row `q_log_scales` for ALL 2D/3D weights + `conv_qkv` (zero FP16 bloat!)."""
-    def _row_ls(w: Any) -> Any:
+    """Attach per-output-row `q_log_scales` for ALL 2D/3D weights + `conv_qkv` (zero FP16 bloat!).
+
+    Protects the 4 tiny control projections (`conv_qkv, a_proj, b_proj, router_w` = ~0.3% of params!)
+    at `>= 4.0` even when using aggressive low-bit `init_std_div` (e.g. `1.0-1.5`) on the 99.7% bulk weights!
+    """
+    def _row_ls(w: Any, div: float) -> Any:
         wf = w.astype(jnp.float32)
         std = jnp.std(wf, axis=-1)
         amax = jnp.max(jnp.abs(wf), axis=-1)
-        s0 = jnp.maximum(jnp.maximum(std / init_std_div, amax / 127.0), math.exp(_LSQ_LOG_S_MIN))
+        s0 = jnp.maximum(jnp.maximum(std / div, amax / 127.0), math.exp(_LSQ_LOG_S_MIN))
         return jnp.clip(jnp.log(s0), _LSQ_LOG_S_MIN, _LSQ_LOG_S_MAX).astype(jnp.float32)
 
+    ctrl_div = max(float(init_std_div), 4.0)
     q_ls: dict[str, Any] = {
-        "emb": _row_ls(params["emb"]),
-        "lm_head": _row_ls(params["lm_head"]),
+        "emb": _row_ls(params["emb"], init_std_div),
+        "lm_head": _row_ls(params["lm_head"], init_std_div),
     }
     for li, lp in enumerate(params["layers"]):
         for k in _QUANT_LAYER_KEYS:
             if k in lp:
-                q_ls[f"layer_{li}.{k}"] = _row_ls(lp[k])
+                q_ls[f"layer_{li}.{k}"] = _row_ls(lp[k], ctrl_div if k in _SENSITIVE_CTRL_KEYS else init_std_div)
 
     out = drop_mtp_params(params)
     out["q_log_scales"] = q_ls

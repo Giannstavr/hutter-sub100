@@ -1565,7 +1565,7 @@ struct B12V5Engine {
         last_byte_after.assign(M_LASTB + 1, 0);
         last_byte_after2.assign(M_LASTB + 1, 0);
 
-        int mbits = std::min(table_bits, 23);
+        int mbits = std::min(table_bits, 24);
         mat[0].init(mbits, 4, *lut);
         mat[1].init(mbits, 6, *lut);
         mat[2].init(mbits, 8, *lut);
@@ -2231,7 +2231,7 @@ struct B12V5Engine {
                 z1_in[27] = 1.0f;
                 z1_in[28] = x[127];  // Local PPMd O5
                 z1_in[29] = x[128];  // StationaryMap O2
-                z1_in[30] = x[21];   // StationaryMap O1
+                z1_in[30] = step_has_fw ? x[4] : x[21];  // Direct Lane-4 neural skip (B15/B11) into L1!
                 z1_in[31] = prev_err;
 
                 // 6-Bank Strictly-Convex Multi-Context L1 Mixer!

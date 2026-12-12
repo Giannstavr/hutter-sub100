@@ -1041,15 +1041,17 @@ def run_b12v5_cold_with_b14(
     fw_u16: np.ndarray | None,
     work_dir: Path,
     device: torch.device,
-    table_bits: int = 22,
+    table_bits: int = 23,
+    ppmd_mem_mb: int = 1024,
     train_bytes: int = 0,
 ) -> dict[str, Any]:
-    """Run C++ B12v5.4 with 32-dim `bit_feats` export, then train/eval zero-leakage Brick B14 BITLSTM-48 INT8!
+    """Run C++ B12v6 with 32-dim `bit_feats` export, then eval BOTH Static INT8 B14 AND 0-Byte Online B14!
 
-    If `train_bytes > 0`, trains B14 strictly on `[0 : train_bytes)` and evaluates zero-leakage on 100%
-    of `[train_bytes : n)` (zero half-slice difficulty skew!). Otherwise uses a 50/50 split of `n`.
+    If `train_bytes > 0`, trains Static B14 strictly on `[0 : train_bytes)` and evaluates BOTH Static B14
+    and 0-Byte Online B14 zero-leakage on 100% of `[train_bytes : n)`!
     """
     from src.codec.layer4_b12_b14 import RichContinuousBitLSTM, _quantize_bitlstm_int8
+    from src.lm.b15_online_byte_lstm import run_b14_online_bitlstm
 
     n = len(raw_np)
     n_bits = n * 8
@@ -1076,7 +1078,7 @@ def run_b12v5_cold_with_b14(
         None,
         fw_c.ctypes.data_as(u16_p) if fw_c is not None else None,
         ctypes.c_int(25),
-        ctypes.c_int(512),
+        ctypes.c_int(ppmd_mem_mb),
         ctypes.c_int(0),
         ctypes.c_float(7.0),
         ctypes.c_int(table_bits),
@@ -1156,16 +1158,38 @@ def run_b12v5_cold_with_b14(
         ctypes.c_float(float(qw["b_out"])),
     )
     b14_va_bpb = float((tot_bits_b14 / len(X_va)) * 8.0)
-    delta_b14 = b14_va_bpb - base_va_bpb
+    delta_b14_static = b14_va_bpb - base_va_bpb
+    dt_b14_static = time.perf_counter() - t_b14
+
+    # Stage 5B: 0-Byte Online-Adaptive BITLSTM-48 (strictly causal chunk-by-chunk across ALL bits, 0.00 KB!)
+    b14_onl = run_b14_online_bitlstm(
+        bit_feats=bit_feats,
+        bit_targets=bit_targets,
+        bit_skipped=bit_skipped,
+        device=device,
+        score_start_bit=split_bit,
+        hidden_dim=48,
+        resid_col=resid_col,
+        chunk_bits=512,
+        lr=2.0e-3,
+    )
+    use_online_b14 = b14_onl.delta_bpb <= delta_b14_static
+    best_delta_b14 = b14_onl.delta_bpb if use_online_b14 else delta_b14_static
     return {
         "cold_b12v5_bpb": cold_bpb,
         "cold_ac_bytes": ac_b,
         "b12v5_elapsed_s": dt_b12,
         "b14_base_va_bpb": base_va_bpb,
         "b14_va_bpb": b14_va_bpb,
-        "b14_delta_bpb": delta_b14,
-        "b14_wt_bytes": int(lz_b14),
-        "b14_elapsed_s": time.perf_counter() - t_b14,
+        "b14_delta_bpb": best_delta_b14,
+        "b14_static_delta_bpb": delta_b14_static,
+        "b14_online_va_bpb": b14_onl.online_eval_bpb,
+        "b14_online_delta_bpb": b14_onl.delta_bpb,
+        "b14_online_used": bool(use_online_b14),
+        "b14_online_elapsed_s": b14_onl.elapsed_sec,
+        "b14_wt_bytes": 0 if use_online_b14 else int(lz_b14),
+        "b14_static_wt_bytes": int(lz_b14),
+        "b14_elapsed_s": dt_b14_static,
     }
 
 
@@ -1214,9 +1238,15 @@ def _quick_self_test() -> None:
             export_fw_u16=True,
             cpp_so=None,
         )
+        from src.lm.b15_online_byte_lstm import run_b15_online_byte_lstm
+        b15 = run_b15_online_byte_lstm(
+            l3.lm_probs_u16, raw_eval.astype(np.uint8), device=dev,
+            score_start_byte=128, hidden_dim=32, chunk_bytes=32,
+        )
         print(
             f"  [PASS Self-Test] .h100w={h100w_b:,d} B | Static={s1['standalone_bpb']:.4f} | "
-            f"HeadTTT={s2['standalone_bpb']:.4f} | B10={l3.b10_retomaton_bpb:.4f} | B11={l3.b11_fw_bpb:.4f}",
+            f"HeadTTT={s2['standalone_bpb']:.4f} | B10={l3.b10_retomaton_bpb:.4f} | "
+            f"B11={l3.b11_fw_bpb:.4f} | B15={b15.b15_eval_bpb:.4f}",
             flush=True,
         )
     print("QUICK V3 STAGE-3 EVALUATOR SELF-TEST PASSED!", flush=True)
@@ -1233,9 +1263,13 @@ def main() -> None:
     ap.add_argument("--eval-bytes", type=int, default=524_288, help="Eval slice length in bytes (default 512 KB)")
     ap.add_argument("--kda-warmup-bytes", type=int, default=32_768, help="Extra preceding bytes to pre-warm KDA before live warmup (default 32 KB)")
     ap.add_argument("--warmup-bytes", type=int, default=1_048_576, help="100%% LIVE-LM + B10/B11 + B12v5.4 + PPMd O25 warmup bytes (default 1.0 MB, ZERO lm=None poisoning!)")
-    ap.add_argument("--table-bits", type=int, default=22, help="B12v5.4 hash table size (22 = production ~1.6 GB RAM!)")
+    ap.add_argument("--table-bits", type=int, default=23, help="B12v6 hash table size (23=~2 GB RAM, 24=~4 GB RAM, 25=~6.5 GB RAM!)")
+    ap.add_argument("--ppmd-mem-mb", type=int, default=1024, help="Live PPMd O25 memory in MB (default 1024 MB; up to 2048 MB under 10 GiB!)")
     ap.add_argument("--dict-split", type=int, default=1, help="B12V5_DICT_SPLIT (1 = V21.3 compact_split 0xC0..0xFD, 0 = V20)")
     ap.add_argument("--ttt-lr", type=float, default=5e-5, help="Head-only causal TTT RMSProp learning rate")
+    ap.add_argument("--b15-hidden", type=int, default=192, help="0-Byte Online Residual Byte-LSTM hidden size (0 to disable)")
+    ap.add_argument("--b15-chunk", type=int, default=64, help="B15 causal TBPTT chunk size in bytes")
+    ap.add_argument("--b15-lr", type=float, default=1.5e-3, help="B15 online AdamW learning rate")
     ap.add_argument("--verify-jax-parity", action="store_true", help="Assert exact JAX vs PyTorch parity before running")
     ap.add_argument("--out-json", type=str, default="", help="Optional output JSON summary path")
     ap.add_argument("--quick", action="store_true", help="Fast local CPU self-test")
@@ -1404,7 +1438,7 @@ def main() -> None:
         work = Path(td)
         so = _compile_b12v5_so(work)
 
-        # STAGE 3: Brick B10 (RetoMaton SEMCACHE 8K Exact + 4x11b LSH) + Brick B11 (Fast-Weight Head Lane 4)
+        # STAGE 3: Upgraded Brick B10 (16K Exact Ring + 4x13-bit x 64 LSH = 524K slots/table!) + Brick B11 FW
         # Runs continuously across `[warm_n + n_ev]` so BOTH B10 & B11 are properly warmed on preceding `warm_n` bytes!
         t_l3 = time.perf_counter()
         l3 = run_layer3_b10_b11(
@@ -1415,6 +1449,12 @@ def main() -> None:
             enable_b10=True,
             enable_b11=True,
             use_lsh=True,
+            lsh_tables=4,
+            lsh_bits=13,
+            lsh_slots=64,
+            local_ring_size=16384,
+            n_gen=6,
+            max_follow=32,
             chunk_size=64,
             export_fw_u16=True,
             cpp_so=so,
@@ -1425,7 +1465,7 @@ def main() -> None:
         best_lm.pop("byte_logits_fp16", None)
         best_lm.pop("byte_h_fp16", None)
         print(
-            f"  [Stage 3: B10 RetoMaton + B11 FW]  full={l3.combined_bpb:.4f} | eval_tail={l3_eval_bpb:.4f} bpb "
+            f"  [Stage 3: B10(16K+13b) + B11 FW]   full={l3.combined_bpb:.4f} | eval_tail={l3_eval_bpb:.4f} bpb "
             f"(follower_hit={100*l3.follower_hit_rate:.1f}%, {time.perf_counter()-t_l3:.1f}s)",
             flush=True,
         )
@@ -1437,23 +1477,56 @@ def main() -> None:
             "stage3_follower_hit": float(l3.follower_hit_rate),
         })
 
+        # STAGE 3.5: Brick B15 — 0-Byte Online Residual Byte-LSTM (`0.00 MB` static weights!)
+        b15_res = None
+        if args.b15_hidden > 0:
+            from src.lm.b15_online_byte_lstm import run_b15_online_byte_lstm
+            b15_res = run_b15_online_byte_lstm(
+                base_probs_u16=l3.lm_probs_u16,
+                targets_u8=raw_live,
+                device=device,
+                score_start_byte=warm_n,
+                hidden_dim=args.b15_hidden,
+                chunk_bytes=args.b15_chunk,
+                lr=args.b15_lr,
+            )
+            b15_delta = b15_res.b15_eval_bpb - b15_res.base_eval_bpb
+            print(
+                f"  [Stage 3.5: B15 Online LSTM (0 B)] eval_tail={b15_res.base_eval_bpb:.4f} -> {b15_res.b15_eval_bpb:.4f} bpb "
+                f"({b15_delta:+.4f} bpb | alpha={b15_res.alpha_final:.3f} | H={args.b15_hidden} in {b15_res.elapsed_sec:.1f}s)",
+                flush=True,
+            )
+            summary.update({
+                "stage35_b15_eval_bpb": b15_res.b15_eval_bpb,
+                "stage35_b15_delta_bpb": b15_delta,
+                "stage35_b15_alpha": b15_res.alpha_final,
+                "stage35_b15_elapsed_s": b15_res.elapsed_sec,
+            })
+
         if so is None:
-            print("  [Note] No g++/clang++ found — skipping C++ Stage 4 (B12v5.4) & Stage 5 (B14).", flush=True)
+            print("  [Note] No g++/clang++ found — skipping C++ Stage 4 (B12v6) & Stage 5 (B14).", flush=True)
         else:
             lib = _bind_b12v5(so)
 
-            # STAGE 4A + 5: C++ B12v5.4 (simplex w_end!) on `[warm_n - b14_tr : warm_n + n_ev]` + Zero-Leakage B14!
-            # Trains B14 strictly on preceding `b14_tr` bytes (up to 512 KB) and evaluates on 100% of `eval` slice!
+            # Pick best neural Lane 0 + Lane 4 pairing for Stage 4A/5:
+            # When B15 is enabled, Lane 0 = B15 (0-byte online byte-LSTM) and Lane 4 = V3+B10 (exact anchor!)
+            top_lm_u16 = b15_res.probs_u16 if (b15_res is not None and b15_res.b15_eval_bpb < l3_eval_bpb) else l3.lm_probs_u16
+            top_fw_u16 = l3.lm_probs_u16 if (b15_res is not None and b15_res.b15_eval_bpb < l3_eval_bpb) else (
+                b15_res.probs_u16 if b15_res is not None else l3.fw_probs_u16
+            )
+
+            # STAGE 4A + 5: C++ B12v6 (simplex w_end + Lane-4 L1 skip!) on `[warm_n - b14_tr : warm_n + n_ev]` + Static & Online B14!
             b14_tr = min(warm_n, n_ev)
             b14_lo = warm_n - b14_tr
             c45 = run_b12v5_cold_with_b14(
                 lib,
                 raw_live[b14_lo:],
-                l3.lm_probs_u16[b14_lo:],
-                (l3.fw_probs_u16[b14_lo:] if l3.fw_probs_u16 is not None else None),
+                top_lm_u16[b14_lo:],
+                (top_fw_u16[b14_lo:] if top_fw_u16 is not None else None),
                 work,
                 device,
                 table_bits=args.table_bits,
+                ppmd_mem_mb=args.ppmd_mem_mb,
                 train_bytes=b14_tr,
             )
             delta_b14 = float(c45["b14_delta_bpb"])
@@ -1461,27 +1534,28 @@ def main() -> None:
             eval_s4_unwarm_bpb = float(c45["b14_base_va_bpb"])
             cold_final_bpb = eval_s4_unwarm_bpb + delta_b14
             print(
-                f"  [Stage 4A: 1x-Warm B12v5.4+B10+11] eval_tail={eval_s4_unwarm_bpb:.4f} bpb "
+                f"  [Stage 4A: 1x-Warm B12v6 (tb={args.table_bits})]  eval_tail={eval_s4_unwarm_bpb:.4f} bpb "
                 f"(full_ac={c45['cold_ac_bytes']:,d} B over {(b14_tr+n_ev)/1e6:.2f} MB in {c45['b12v5_elapsed_s']:.1f}s)",
                 flush=True,
             )
+            b14_pick = "ONLINE (0 B)" if c45["b14_online_used"] else f"STATIC ({c45['b14_static_wt_bytes']/1000:.1f} KB)"
             print(
-                f"  [Stage 5: + B14 BITLSTM-48 INT8]   ZERO-LEAKAGE eval delta = {delta_b14:+.4f} bpb "
-                f"({c45['b14_base_va_bpb']:.4f} -> {c45['b14_va_bpb']:.4f} | 1x={b14_1x_mb*1000:.1f} KB, {c45['b14_elapsed_s']:.1f}s)",
+                f"  [Stage 5: + B14 Static vs Online]  Static={c45['b14_static_delta_bpb']:+.4f} ({c45['b14_static_wt_bytes']/1000:.1f} KB) | "
+                f"Online-0B={c45['b14_online_delta_bpb']:+.4f} ({c45['b14_online_elapsed_s']:.1f}s) -> KEPT {b14_pick}",
                 flush=True,
             )
 
-            # STAGE 4B: HONEST 100% LIVE-LM WARMED C++ B12v5.4 + PPMd O25 (ZERO `lm=None` mixer poisoning!)
+            # STAGE 4B: HONEST 100% LIVE-LM WARMED C++ B12v6 + PPMd O25 (ZERO `lm=None` mixer poisoning!)
             warm_bytes_b = raw_warm.tobytes()
             eval_bytes_b = raw_eval.tobytes()
 
             w_pre = run_b12v5_warmed_session(
                 lib, warm_bytes_b, eval_bytes_b, None, None, work / "warm_pre.b12",
-                has_lm_mode=False, table_bits=args.table_bits, label="Pre-LM",
+                has_lm_mode=False, ppmd_mem_mb=args.ppmd_mem_mb, table_bits=args.table_bits, label="Pre-LM",
             )
             w_lm = run_b12v5_warmed_session(
                 lib, warm_bytes_b, eval_bytes_b, best_lm["byte_u16"][warm_n:], None, work / "warm_lm.b12",
-                has_lm_mode=True, ppmd_skip_tau=0.90, table_bits=args.table_bits, label="V3-LM@0.90",
+                has_lm_mode=True, ppmd_skip_tau=0.90, ppmd_mem_mb=args.ppmd_mem_mb, table_bits=args.table_bits, label="V3-LM@0.90",
                 warm_lm_u16=best_lm["byte_u16"][:warm_n],
             )
             w_full = run_b12v5_warmed_session(
@@ -1489,12 +1563,24 @@ def main() -> None:
                 l3.lm_probs_u16[warm_n:],
                 (l3.fw_probs_u16[warm_n:] if l3.fw_probs_u16 is not None else None),
                 work / "warm_full.b12",
-                has_lm_mode=True, ppmd_skip_tau=0.90, table_bits=args.table_bits, label="V3+B10+B11@0.90",
+                has_lm_mode=True, ppmd_skip_tau=0.90, ppmd_mem_mb=args.ppmd_mem_mb, table_bits=args.table_bits, label="V3+B10+B11@0.90",
                 warm_lm_u16=l3.lm_probs_u16[:warm_n],
                 warm_fw_u16=(l3.fw_probs_u16[:warm_n] if l3.fw_probs_u16 is not None else None),
             )
+            w_b15 = None
+            if b15_res is not None:
+                w_b15 = run_b12v5_warmed_session(
+                    lib, warm_bytes_b, eval_bytes_b,
+                    top_lm_u16[warm_n:],
+                    (top_fw_u16[warm_n:] if top_fw_u16 is not None else None),
+                    work / "warm_b15.b12",
+                    has_lm_mode=True, ppmd_skip_tau=0.90, ppmd_mem_mb=args.ppmd_mem_mb, table_bits=args.table_bits, label="V3+B10+B15@0.90",
+                    warm_lm_u16=top_lm_u16[:warm_n],
+                    warm_fw_u16=(top_fw_u16[:warm_n] if top_fw_u16 is not None else None),
+                )
 
-            best_warm_s4_bpb = min(w_lm["bpb"], w_full["bpb"])
+            cands_s4 = [w_lm["bpb"], w_full["bpb"]] + ([w_b15["bpb"]] if w_b15 is not None else [])
+            best_warm_s4_bpb = min(cands_s4)
             warm_final_bpb = best_warm_s4_bpb + delta_b14
             honest_bodies_warm = warm_final_bpb * true_mb_per_bpb
             honest_bodies_cold = cold_final_bpb * true_mb_per_bpb
@@ -1507,10 +1593,13 @@ def main() -> None:
             summary.update({
                 **c45,
                 "warmup_bytes": warm_n,
+                "table_bits": args.table_bits,
+                "ppmd_mem_mb": args.ppmd_mem_mb,
                 "warm_prelm_b12v5_bpb": w_pre["bpb"],
                 "warm_lm_b12v5_bpb": w_lm["bpb"],
                 "warm_lm_gated_pct": w_lm["gated_pct"],
                 "warm_full_b12v5_bpb": w_full["bpb"],
+                "warm_b15_b12v6_bpb": (w_b15["bpb"] if w_b15 is not None else None),
                 "warm_final_bpb": warm_final_bpb,
                 "honest_bodies_warm_mb": honest_bodies_warm,
                 "honest_bodies_cold_mb": honest_bodies_cold,
@@ -1521,7 +1610,7 @@ def main() -> None:
 
             print("\n" + "=" * 104, flush=True)
             print(
-                f"HONEST GROUND-TRUTH 1 GB HUTTER PRIZE REPORT (`V3 KDA+MoE` + `V21.3` + `B12v5.4` + `B14`, {warm_n/1e6:.2f} MB Live-LM Warmup)",
+                f"HONEST GROUND-TRUTH 1 GB HUTTER REPORT (`V3` + `V21.3` + `B15` + `B12v6(tb={args.table_bits},ppmd={args.ppmd_mem_mb}M)` + `B14`, {warm_n/1e6:.2f} MB Live Warm)",
                 flush=True,
             )
             print("=" * 104, flush=True)
@@ -1530,15 +1619,25 @@ def main() -> None:
                 f"(ratio={slice_ratio:.4f} -> TRUE factor = {true_mb_per_bpb:.2f} MB/bpb)",
                 flush=True,
             )
-            print(f"  Warmed Pre-LM B12v5.4:    {w_pre['bpb']:.4f} bpb  ({w_pre['elapsed_s']:.1f}s)", flush=True)
+            print(f"  Warmed Pre-LM B12v6:      {w_pre['bpb']:.4f} bpb  ({w_pre['elapsed_s']:.1f}s)", flush=True)
             print(
                 f"  Warmed + V3 .h100w @0.90: {w_lm['bpb']:.4f} bpb  (gated={w_lm['gated_pct']:.1f}%, {w_lm['elapsed_s']:.1f}s)",
                 flush=True,
             )
             print(
-                f"  Warmed + B10+B11 @0.90:   {w_full['bpb']:.4f} bpb  | + B14({delta_b14:+.4f}) -> FINAL = {warm_final_bpb:.4f} bpb",
+                f"  Warmed + B10+B11 @0.90:   {w_full['bpb']:.4f} bpb  ({w_full['elapsed_s']:.1f}s)",
                 flush=True,
             )
+            if w_b15 is not None:
+                print(
+                    f"  Warmed + B10+B15 @0.90:   {w_b15['bpb']:.4f} bpb  ({w_b15['elapsed_s']:.1f}s)  | + B14({delta_b14:+.4f}) -> FINAL = {warm_final_bpb:.4f} bpb",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  Best Warmed + B14:        {best_warm_s4_bpb:.4f} + B14({delta_b14:+.4f}) -> FINAL = {warm_final_bpb:.4f} bpb",
+                    flush=True,
+                )
             print("-" * 104, flush=True)
             print(
                 f"  [UN-GATED {b14_tr/1e6:.2f}MB WARM]    bodies={honest_bodies_cold:.2f} + sides={sides_mb:.2f} + 2xWt={wt_2x_mb:.2f} "

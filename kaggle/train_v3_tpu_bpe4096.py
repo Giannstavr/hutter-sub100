@@ -888,9 +888,10 @@ def main() -> None:
     # Stage 2 (Universal LSQ-INT8 + EXACT 2x Differentiable Shannon Entropy RD-QAT!)
     ap.add_argument("--stage2-max-epochs", type=float, default=0.0, help="0 = UNLIMITED (early-stopping driven!)")
     ap.add_argument("--stage2-cooldown-epochs", type=float, default=0.0)
-    ap.add_argument("--stage2-eval-every", type=float, default=0.5)
+    ap.add_argument("--stage2-eval-every", type=float, default=1.0, help="1.0 ep avoids half-epoch TSP difficulty sawtooth!")
     ap.add_argument("--stage2-lr", type=float, default=1.0e-4)
     ap.add_argument("--stage2-q-lr-scale", type=float, default=0.5, help="LSQ scale LR multiplier under AdamW (prevents scale overshoot!)")
+    ap.add_argument("--init-std-div", type=float, default=4.0, help="Initial LSQ scale s0=std/div (4.0=~3.8b/p, 1.5=~2.2b/p, 1.0=~1.6b/p!)")
     ap.add_argument("--rd-mult", type=float, default=1.0, help="Exact 2x Hutter Shannon multiplier (1.0 = exact 2x Hutter optimum!)")
     ap.add_argument("--only-stage2", action="store_true")
     ap.add_argument("--stage1-ckpt", type=str, default="")
@@ -1023,7 +1024,8 @@ def main() -> None:
         cfg = V3KDAMoEConfig(**{**asdict(cfg_loaded), "use_remat": bool(args.remat and not args.no_remat), "moe_mode": args.moe_mode})
         print(f"[Stage 1 SKIPPED] Loaded best BF16 checkpoint from {s1_path} (hyb_bpb={s1_meta.get('train_tail_hyb_bpb')})", flush=True)
         summary["stage1"] = {"loaded_from": str(s1_path), "meta": s1_meta}
-        s2_init = init_v3_lsq_log_scales(best_s1_params)
+        s2_init = init_v3_lsq_log_scales(best_s1_params, init_std_div=args.init_std_div)
+        print(f"[Stage 2 Init] Attached LSQ scales with init_std_div={args.init_std_div:g} (control keys protected >=4.0)!", flush=True)
     else:
         resume_meta: dict[str, Any] | None = None
         if args.stage1_ckpt and Path(args.stage1_ckpt).exists():
@@ -1066,7 +1068,8 @@ def main() -> None:
             muon_lr_ratio=args.muon_lr_ratio,
         )
         summary["stage1"] = s1_res
-        s2_init = init_v3_lsq_log_scales(best_s1_params)
+        s2_init = init_v3_lsq_log_scales(best_s1_params, init_std_div=args.init_std_div)
+        print(f"[Stage 2 Init] Attached LSQ scales with init_std_div={args.init_std_div:g} (control keys protected >=4.0)!", flush=True)
 
     # Stage 2: Universal LSQ-INT8 + EXACT 2x Differentiable Shannon Entropy RD-QAT!
     s2_epochs = args.stage2_cooldown_epochs if args.stage2_cooldown_epochs > 0.0 else args.stage2_max_epochs
