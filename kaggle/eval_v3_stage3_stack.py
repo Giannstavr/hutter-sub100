@@ -586,6 +586,106 @@ def verify_v3_jax_pytorch_parity(ckpt_path: Path, h100w_path: Path | None = None
 
 
 # ============================================================================
+# Zero-RAM Streaming Prefix Trie Converter (100% Identical to BytePrefixTrie!)
+# ============================================================================
+class StreamingBytePrefixTrie:
+    """Bit-for-bit identical streaming version of `BytePrefixTrie.token_probs_to_byte_probs`.
+
+    Streams `[chunk, V]` probabilities directly into `[max_bytes, 256]` uint16 (eliminates the
+    multi-GB `[n_tok, 4096]` FP32 buffer so 1.5-2.5 MB live-LM warmup runs comfortably in <2 GB RAM!).
+    """
+
+    def __init__(self, trie: BytePrefixTrie, max_bytes: int, hidden_dim: int = 0, score_start_byte: int = 0) -> None:
+        self.trie = trie
+        self.max_bytes = int(max_bytes)
+        self.score_start_byte = int(score_start_byte)
+        self.out_u16 = np.empty((self.max_bytes, 256), dtype=np.uint16)
+        self.out_h = np.empty((self.max_bytes, hidden_dim), dtype=np.float16) if hidden_dim > 0 else None
+        self.counts = np.ones(256, dtype=np.float64)
+        self.tot_cnt = 256.0
+        self.tot_bits = 0.0
+        self.scored_bytes = 0
+        self.b_pos = 0
+        self.u_prev = 0
+        self.pt_prev: np.ndarray | None = None
+        self.eps_floor = 1e-6
+
+    def feed_chunk(self, tok_ids: np.ndarray, tok_probs_f32: np.ndarray, tok_hiddens_f16: np.ndarray | None = None) -> None:
+        t = self.trie
+        id_to_bytes = t.id_to_bytes
+        first_byte = t.first_byte
+        child_bytes = t.child_bytes
+        child_nodes = t.child_nodes
+        sub_toks_np = t.sub_toks_np
+        term_tok = t.term_tok
+        children = t.children
+        eps_floor = self.eps_floor
+        scale_eps = 1.0 - 256.0 * eps_floor
+
+        for ti in range(len(tok_ids)):
+            if self.b_pos >= self.max_bytes:
+                break
+            tid = int(tok_ids[ti])
+            bs = id_to_bytes[tid]
+            pt = tok_probs_f32[ti]
+            ht = tok_hiddens_f16[ti] if (self.out_h is not None and tok_hiddens_f16 is not None) else None
+
+            u = 0
+            for j, true_b in enumerate(bs):
+                if self.b_pos >= self.max_bytes:
+                    break
+                if j == 0:
+                    p_root = np.bincount(first_byte, weights=pt, minlength=256).astype(np.float64)
+                    if self.pt_prev is not None and self.u_prev > 0 and len(child_nodes[self.u_prev]) > 0:
+                        p_a = np.zeros(256, dtype=np.float64)
+                        mass_ch = 0.0
+                        for cb, cn in zip(child_bytes[self.u_prev], child_nodes[self.u_prev]):
+                            m = float(self.pt_prev[sub_toks_np[cn]].sum())
+                            p_a[cb] = m
+                            mass_ch += m
+                        t_end_prev = term_tok[self.u_prev]
+                        p_end_prev = float(self.pt_prev[t_end_prev]) if t_end_prev >= 0 else 0.0
+                        tot_m = mass_ch + p_end_prev
+                        p_b = ((p_a + p_end_prev * p_root) / tot_m) if tot_m > 1e-12 else p_root
+                    else:
+                        p_b = p_root
+                else:
+                    p_b = np.zeros(256, dtype=np.float64)
+                    mass_ch = 0.0
+                    for cb, cn in zip(child_bytes[u], child_nodes[u]):
+                        m = float(pt[sub_toks_np[cn]].sum())
+                        p_b[cb] = m
+                        mass_ch += m
+                    t_end = term_tok[u]
+                    p_end = float(pt[t_end]) if t_end >= 0 else 0.0
+                    tot_m = mass_ch + p_end
+                    if p_end > 0.0:
+                        p_b += p_end * (self.counts / self.tot_cnt)
+                    p_b = (p_b / tot_m) if tot_m > 1e-12 else (self.counts / self.tot_cnt)
+
+                p_b = scale_eps * p_b + eps_floor
+                p_b /= p_b.sum()
+                if self.b_pos >= self.score_start_byte:
+                    self.tot_bits += -math.log2(max(float(p_b[true_b]), 1e-12))
+                    self.scored_bytes += 1
+                self.out_u16[self.b_pos] = np.clip(np.rint(p_b * 65535.0), 1.0, 65535.0).astype(np.uint16)
+                if self.out_h is not None and ht is not None:
+                    self.out_h[self.b_pos] = ht
+
+                self.counts[true_b] += 1.0
+                self.tot_cnt += 1.0
+                u = children[u][true_b]
+                self.b_pos += 1
+
+            self.u_prev = u
+            self.pt_prev = pt.copy()
+
+    def finalize(self) -> tuple[np.ndarray, np.ndarray | None, float]:
+        bpb = self.tot_bits / max(self.scored_bytes, 1)
+        return self.out_u16[: self.b_pos], (self.out_h[: self.b_pos] if self.out_h is not None else None), float(bpb)
+
+
+# ============================================================================
 # Stage 1: Exact Stateful-KDA + 50%-Overlap Sliding Softmax Static Inference
 # ============================================================================
 @torch.no_grad()
@@ -598,37 +698,23 @@ def run_v3_static_inference(
     ctx_len: int,
     trie: BytePrefixTrie,
     device: torch.device,
+    score_start_byte: int = 0,
 ) -> dict[str, Any]:
     """Run exact 1-stream-equivalent V3 inference: warm KDA state, then 50%-overlap Softmax + continuous KDA!"""
     model.eval()
     t0 = time.perf_counter()
     states = model.init_kda_states(1, device=device, dtype=torch.float32)
 
-    # 1) Warm up the 6 KDA layers' associative memory S_t + conv_qkv on preceding tokens!
-    n_warm = len(warm_tok_ids)
-    if n_warm > 0:
-        p = 0
-        while p < n_warm:
-            e = min(p + ctx_len, n_warm)
-            xb = torch.from_numpy(warm_tok_ids[p:e].astype(np.int64)).unsqueeze(0).to(device)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                _, _, states, _ = model(xb, kda_states=states, save_mid_at=0)
-            p = e
-
-    # 2) Score eval tokens with 50%-overlap Softmax windows AND exact continuous non-duplicated KDA state!
     cum_b = np.cumsum(eval_tok_lens)
     n_tok = min(int(np.searchsorted(cum_b, eval_bytes, side="left")) + 1, len(eval_tok_ids))
-    tok_probs = np.full((n_tok, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32)
     tok_h_raw = np.zeros((n_tok, model.d_model), dtype=np.float16)
-    tok_h_norm = np.zeros((n_tok, model.d_model), dtype=np.float16)
 
-    # Prepend up to `stride` tail tokens from warmup so even eval token 0 has full 512-tok Softmax context!
+    # Prepend up to `stride` tail tokens from warmup so even token 0 has full 512-tok Softmax context!
+    n_warm = len(warm_tok_ids)
     stride = ctx_len // 2
     prefix = warm_tok_ids[-stride:] if n_warm >= stride else np.empty((0,), dtype=np.int32)
-    # If we use prefix, rewind KDA states to right before `prefix` by re-running warmup up to `n_warm - len(prefix)`
-    if len(prefix) > 0:
-        states = model.init_kda_states(1, device=device, dtype=torch.float32)
-        n_pre = n_warm - len(prefix)
+    n_pre = (n_warm - len(prefix)) if len(prefix) > 0 else n_warm
+    if n_pre > 0:
         p = 0
         while p < n_pre:
             e = min(p + ctx_len, n_pre)
@@ -636,11 +722,22 @@ def run_v3_static_inference(
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 _, _, states, _ = model(xb, kda_states=states, save_mid_at=0)
             p = e
+
+    if len(prefix) > 0:
         stream_ids = np.concatenate([prefix, eval_tok_ids[:n_tok]])
         eval_start = len(prefix)
     else:
         stream_ids = eval_tok_ids[:n_tok]
         eval_start = 0
+
+    stream_trie = StreamingBytePrefixTrie(trie, eval_bytes, hidden_dim=model.d_model, score_start_byte=score_start_byte)
+    next_trie_tok = 0
+    if eval_start == 0 and n_tok > 0:
+        # Token 0 has no prefix -> uniform prior
+        u_p = np.full((1, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32)
+        u_h = np.zeros((1, model.d_model), dtype=np.float16)
+        stream_trie.feed_chunk(eval_tok_ids[0:1], u_p, u_h)
+        next_trie_tok = 1
 
     tot_s = len(stream_ids)
     pos = 0
@@ -655,12 +752,11 @@ def run_v3_static_inference(
             logits, h_raw, next_states, mid_states = model(xb, kda_states=cur_states, save_mid_at=want_mid)
         hn = _rmsnorm_pt(h_raw.float(), model.norm_f.float())
 
-        # Determine which local positions [sc .. win_len) map into eval_tok_ids[1 .. n_tok-1]
+        # Determine which local positions [sc .. win_len) map into eval_tok_ids[0 .. n_tok-1]
         sc_win = 0 if pos == 0 else stride
-        # Token predicted by position `j` in window is `stream_ids[pos + j + 1]`
         for_start_stream = pos + sc_win + 1
         for_end_stream = end + 1
-        ev_lo = max(for_start_stream, eval_start + (1 if eval_start == 0 else 0))
+        ev_lo = max(for_start_stream, eval_start + next_trie_tok)
         ev_hi = min(for_end_stream, eval_start + n_tok)
         if ev_hi > ev_lo:
             loc_lo = ev_lo - (pos + 1)
@@ -668,9 +764,10 @@ def run_v3_static_inference(
             dst_lo = ev_lo - eval_start
             dst_hi = ev_hi - eval_start
             probs_sl = F.softmax(logits[0, loc_lo:loc_hi].float(), dim=-1).cpu().numpy()
-            tok_probs[dst_lo:dst_hi] = probs_sl
+            hn_sl = hn[0, loc_lo:loc_hi].cpu().to(torch.float16).numpy()
             tok_h_raw[dst_lo:dst_hi] = h_raw[0, loc_lo:loc_hi].float().cpu().to(torch.float16).numpy()
-            tok_h_norm[dst_lo:dst_hi] = hn[0, loc_lo:loc_hi].cpu().to(torch.float16).numpy()
+            stream_trie.feed_chunk(eval_tok_ids[dst_lo:dst_hi], probs_sl, hn_sl)
+            next_trie_tok = dst_hi
             if pbar is not None:
                 pbar.update(min(dst_hi - 1, n_tok - 1) - pbar.n)
 
@@ -682,9 +779,7 @@ def run_v3_static_inference(
     if pbar is not None:
         pbar.close()
 
-    byte_u16, byte_h_fp16, bpb = trie.token_probs_to_byte_probs(
-        eval_tok_ids[:n_tok], tok_probs, tok_h_norm, max_bytes=eval_bytes
-    )
+    byte_u16, byte_h_fp16, bpb = stream_trie.finalize()
     p_f32 = np.clip(byte_u16.astype(np.float32) / 65535.0, 1e-6, 1.0)
     byte_logits_fp16 = np.log(p_f32).astype(np.float16)
     return {
@@ -712,6 +807,7 @@ def run_v3_head_ttt(
     chunk_toks: int = 64,
     ttt_lr: float = 5e-5,
     ttt_decay: float = 0.995,
+    score_start_byte: int = 0,
 ) -> dict[str, Any]:
     """Strictly causal 0-byte RMSProp Head-Only TTT on cached `h_raw` (adapts `norm_f + lm_head + head_bias`).
 
@@ -728,11 +824,16 @@ def run_v3_head_ttt(
     anchors = [p.detach().clone() for p in params]
     rms_v = [torch.full_like(p, 1e-4) for p in params]
 
-    tok_probs = np.full((n_tok, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32)
-    tok_h_norm = np.zeros((n_tok, model.d_model), dtype=np.float16)
+    stream_trie = StreamingBytePrefixTrie(trie, eval_bytes, hidden_dim=model.d_model, score_start_byte=score_start_byte)
 
-    # Position `pos` predicts `tok_ids[pos]` using `tok_h_raw[pos]` (strictly causal: `tok_h_raw[pos]` came from `tok_ids[:pos]`!)
+    # Position `pos` predicts `tok_ids[pos]` using `tok_h_raw[pos]` (strictly causal!)
     pos = 0 if bool(np.any(tok_h_raw[0] != 0)) else 1
+    if pos == 1 and n_tok > 0:
+        stream_trie.feed_chunk(
+            tok_ids[0:1],
+            np.full((1, model.vocab_size), 1.0 / model.vocab_size, dtype=np.float32),
+            np.zeros((1, model.d_model), dtype=np.float16),
+        )
     while pos < n_tok:
         end = min(pos + chunk_toks, n_tok)
         h_c = torch.from_numpy(tok_h_raw[pos:end]).float().to(device)
@@ -747,8 +848,9 @@ def run_v3_head_ttt(
 
         # 1) Score strictly BEFORE updating weights!
         with torch.no_grad():
-            tok_probs[pos:end] = F.softmax(lg_c, dim=-1).cpu().numpy()
-            tok_h_norm[pos:end] = hn_c.detach().cpu().to(torch.float16).numpy()
+            probs_c = F.softmax(lg_c, dim=-1).cpu().numpy()
+            hn_np = hn_c.detach().cpu().to(torch.float16).numpy()
+            stream_trie.feed_chunk(tok_ids[pos:end], probs_c, hn_np)
 
         # 2) Causal RMSProp step with pull back to `.h100w` anchor
         loss.backward()
@@ -763,9 +865,7 @@ def run_v3_head_ttt(
                 p.data.sub_(ttt_lr * g / (v.sqrt() + 1e-4))
         pos = end
 
-    byte_u16, byte_h_fp16, bpb = trie.token_probs_to_byte_probs(
-        tok_ids, tok_probs, tok_h_norm, max_bytes=eval_bytes
-    )
+    byte_u16, byte_h_fp16, bpb = stream_trie.finalize()
     p_f32 = np.clip(byte_u16.astype(np.float32) / 65535.0, 1e-6, 1.0)
     byte_logits_fp16 = np.log(p_f32).astype(np.float16)
     return {
@@ -858,8 +958,10 @@ def run_b12v5_warmed_session(
     table_bits: int = 22,
     tau: float = 7.0,
     label: str = "b12v5",
+    warm_lm_u16: np.ndarray | None = None,
+    warm_fw_u16: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Run real C++ B12v5.4 + PPMd O25 warmed on `warm_bytes`, scoring `eval_bytes` with optional LM + FW."""
+    """Run real C++ B12v5.4 + PPMd O25 warmed WITH LIVE LM on `warm_bytes`, scoring `eval_bytes`!"""
     u16_p = ctypes.POINTER(ctypes.c_uint16)
     warm_n = len(warm_bytes)
     eval_n = len(eval_bytes)
@@ -874,10 +976,16 @@ def run_b12v5_warmed_session(
         ctypes.c_int(table_bits),
     )
     assert h, "b12v5_session_create_enc failed!"
+    w_lm_c = np.ascontiguousarray(warm_lm_u16, dtype=np.uint16) if warm_lm_u16 is not None else None
+    w_fw_c = np.ascontiguousarray(warm_fw_u16, dtype=np.uint16) if warm_fw_u16 is not None else None
     lm_c = np.ascontiguousarray(lm_u16, dtype=np.uint16) if lm_u16 is not None else None
     fw_c = np.ascontiguousarray(fw_u16, dtype=np.uint16) if fw_u16 is not None else None
+    w_lm_base = w_lm_c.ctypes.data if w_lm_c is not None else 0
+    w_fw_base = w_fw_c.ctypes.data if w_fw_c is not None else 0
     lm_base = lm_c.ctypes.data if lm_c is not None else 0
     fw_base = fw_c.ctypes.data if fw_c is not None else 0
+    w_lm_start = warm_n - len(w_lm_c) if w_lm_c is not None else warm_n
+    w_fw_start = warm_n - len(w_fw_c) if w_fw_c is not None else warm_n
     st0 = np.zeros(6, dtype=np.float64)
     st1 = np.zeros(6, dtype=np.float64)
     top1_c = ctypes.c_int(0)
@@ -887,7 +995,15 @@ def run_b12v5_warmed_session(
     pbar = tqdm(total=warm_n + eval_n, desc=f"  [B12v5.4 {label}]", unit="B", unit_scale=True, dynamic_ncols=True, mininterval=0.5, leave=False, file=sys.stdout) if tqdm is not None else None
     try:
         for i in range(warm_n):
-            lib.b12v5_session_encode_byte_ex(h, warm_bytes[i], None, None)
+            lm_ptr = None
+            fw_ptr = None
+            if w_lm_c is not None and i >= w_lm_start:
+                lib.b12v5_session_peek_ppmd(h, ctypes.byref(top1_c), ctypes.byref(pmax_c))
+                if not (ppmd_skip_tau > 0.0 and pmax_c.value >= ppmd_skip_tau):
+                    lm_ptr = ctypes.cast(w_lm_base + (i - w_lm_start) * 512, u16_p)
+            if w_fw_c is not None and i >= w_fw_start:
+                fw_ptr = ctypes.cast(w_fw_base + (i - w_fw_start) * 512, u16_p)
+            lib.b12v5_session_encode_byte_ex(h, warm_bytes[i], lm_ptr, fw_ptr)
             if pbar is not None and (i & 16383) == 16383:
                 pbar.update(16384)
         lib.b12v5_session_get_stats(h, st0.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
@@ -926,8 +1042,13 @@ def run_b12v5_cold_with_b14(
     work_dir: Path,
     device: torch.device,
     table_bits: int = 22,
+    train_bytes: int = 0,
 ) -> dict[str, Any]:
-    """Run C++ B12v5.4 with 32-dim `bit_feats` export, then train/eval zero-leakage Brick B14 BITLSTM-48 INT8!"""
+    """Run C++ B12v5.4 with 32-dim `bit_feats` export, then train/eval zero-leakage Brick B14 BITLSTM-48 INT8!
+
+    If `train_bytes > 0`, trains B14 strictly on `[0 : train_bytes)` and evaluates zero-leakage on 100%
+    of `[train_bytes : n)` (zero half-slice difficulty skew!). Otherwise uses a 50/50 split of `n`.
+    """
     from src.codec.layer4_b12_b14 import RichContinuousBitLSTM, _quantize_bitlstm_int8
 
     n = len(raw_np)
@@ -974,14 +1095,14 @@ def run_b12v5_cold_with_b14(
     ac_b = int(ac_written.value)
     cold_bpb = (ac_b * 8.0 / n) if ac_b > 0 else float(out_res[4])
 
-    # Stage 5: Brick B14 Continuous BITLSTM-48 INT8 — ZERO-LEAKAGE 50/50 split!
+    # Stage 5: Brick B14 Continuous BITLSTM-48 INT8 — ZERO-LEAKAGE split!
     t_b14 = time.perf_counter()
-    half = (n_bits // 2 // 512) * 512
+    split_bit = (train_bytes * 8) if (0 < train_bytes < n) else ((n_bits // 2 // 512) * 512)
     resid_col = 19  # Exact match to `b12v5_engine.hpp` (`tf[19] = z_blend`)!
-    X_tr, Y_tr, S_tr = bit_feats[:half], bit_targets[:half], bit_skipped[:half]
-    X_va = np.ascontiguousarray(bit_feats[half:], dtype=np.float32)
-    Y_va = np.ascontiguousarray(bit_targets[half:], dtype=np.uint8)
-    S_va = np.ascontiguousarray(bit_skipped[half:], dtype=np.uint8)
+    X_tr, Y_tr, S_tr = bit_feats[:split_bit], bit_targets[:split_bit], bit_skipped[:split_bit]
+    X_va = np.ascontiguousarray(bit_feats[split_bit:], dtype=np.float32)
+    Y_va = np.ascontiguousarray(bit_targets[split_bit:], dtype=np.uint8)
+    S_va = np.ascontiguousarray(bit_skipped[split_bit:], dtype=np.uint8)
 
     base_va_bpb = float(
         F.binary_cross_entropy_with_logits(
@@ -1110,8 +1231,8 @@ def main() -> None:
     ap.add_argument("--data-dir", type=str, default="", help="Path to frozen V21.3 enwik9_v21_prelm_1gb directory")
     ap.add_argument("--offset", type=int, default=100_000_000, help="Byte offset inside 397.86 MB V21.3 bodies.bin")
     ap.add_argument("--eval-bytes", type=int, default=524_288, help="Eval slice length in bytes (default 512 KB)")
-    ap.add_argument("--kda-warmup-bytes", type=int, default=32_768, help="Preceding bytes to warm up KDA S_t + conv (default 32 KB)")
-    ap.add_argument("--warmup-bytes", type=int, default=4_194_304, help="Preceding bytes to warm up B12v5.4 + PPMd O25 (default 4 MB)")
+    ap.add_argument("--kda-warmup-bytes", type=int, default=32_768, help="Extra preceding bytes to pre-warm KDA before live warmup (default 32 KB)")
+    ap.add_argument("--warmup-bytes", type=int, default=1_048_576, help="100%% LIVE-LM + B10/B11 + B12v5.4 + PPMd O25 warmup bytes (default 1.0 MB, ZERO lm=None poisoning!)")
     ap.add_argument("--table-bits", type=int, default=22, help="B12v5.4 hash table size (22 = production ~1.6 GB RAM!)")
     ap.add_argument("--dict-split", type=int, default=1, help="B12V5_DICT_SPLIT (1 = V21.3 compact_split 0xC0..0xFD, 0 = V20)")
     ap.add_argument("--ttt-lr", type=float, default=5e-5, help="Head-only causal TTT RMSProp learning rate")
@@ -1181,11 +1302,16 @@ def main() -> None:
     bod_mm = np.memmap(prelm_dir / "bodies.bin", dtype=np.uint8, mode="r")
     full_bodies_n = len(bod_mm)
     off = min(args.offset, max(0, full_bodies_n - args.eval_bytes - 16_384))
-    kda_warm_n = min(args.kda_warmup_bytes, off)
-    raw_kda_warm = np.array(bod_mm[off - kda_warm_n : off], dtype=np.uint8)
-    raw_ext = np.array(bod_mm[off : min(full_bodies_n, off + args.eval_bytes + 8192)], dtype=np.uint8)
-    raw_eval = raw_ext[: min(args.eval_bytes, len(raw_ext))]
-    n_ev = len(raw_eval)
+    warm_n = min(args.warmup_bytes, off)
+    kda_warm_n = min(args.kda_warmup_bytes, max(0, off - warm_n))
+    n_ev = min(args.eval_bytes, full_bodies_n - off)
+    total_live_n = warm_n + n_ev
+
+    raw_kda_pre = np.array(bod_mm[off - warm_n - kda_warm_n : off - warm_n], dtype=np.uint8)
+    raw_ext = np.array(bod_mm[off - warm_n : min(full_bodies_n, off + n_ev + 8192)], dtype=np.uint8)
+    raw_live = raw_ext[:total_live_n]
+    raw_warm = raw_live[:warm_n]
+    raw_eval = raw_live[warm_n:]
 
     def _bpe_encode_blocks(raw_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if len(raw_arr) == 0:
@@ -1197,8 +1323,8 @@ def main() -> None:
         lens = np.array([len(id2b[i]) for i in ids], dtype=np.int16)
         return ids, lens
 
-    warm_ids, _ = _bpe_encode_blocks(raw_kda_warm)
-    eval_ids, eval_lens = _bpe_encode_blocks(raw_ext)
+    pre_ids, _ = _bpe_encode_blocks(raw_kda_pre)
+    live_ids, live_lens = _bpe_encode_blocks(raw_ext)
 
     # Exact slice difficulty from full 397.86 MB `prelm_byte_bits_u8.bin` (ZERO cold-PPMd inflation!)
     pb_path = prelm_dir / "prelm_byte_bits_u8.bin"
@@ -1217,26 +1343,37 @@ def main() -> None:
 
     print("=" * 104, flush=True)
     print(
-        f"V3 FULL-STACK WATERFALL (`V21.3` {full_bodies_n/1e6:.2f} MB | eval={n_ev:,d} B @ off={off:,d} | "
+        f"V3 FULL-STACK WATERFALL (`V21.3` {full_bodies_n/1e6:.2f} MB | live_warm={warm_n/1e6:.2f} MB + eval={n_ev:,d} B @ off={off:,d} | "
         f"slice_ratio={slice_ratio:.4f} -> TRUE {true_mb_per_bpb:.2f} MB/bpb)",
         flush=True,
     )
     print("=" * 104, flush=True)
 
-    # STAGE 1: Static `.h100w` V3 LM (stateful KDA warmed over `kda_warm_n` bytes!)
-    s1 = run_v3_static_inference(pt_model, warm_ids, eval_ids, eval_lens, n_ev, cfg.ctx_len, trie, device)
+    # STAGE 1: Static `.h100w` V3 LM over FULL continuous `[warm_n + n_ev]`, scored strictly on `[warm_n:]`!
+    s1 = run_v3_static_inference(
+        pt_model, pre_ids, live_ids, live_lens, total_live_n, cfg.ctx_len, trie, device, score_start_byte=warm_n
+    )
     print(
-        f"  [Stage 1: Static .h100w V3 LM]     standalone trie_byte = {s1['standalone_bpb']:.4f} bpb | "
+        f"  [Stage 1: Static .h100w V3 LM]     standalone trie_byte = {s1['standalone_bpb']:.4f} bpb (eval tail) | "
         f"1xWt={wt_1x_mb:.2f} MB (2x={wt_2x_mb:.2f} MB, RC={wt_stats.get('rc_coded_bpp', 0.0):.2f} b/p) | "
         f"vocab={vocab_1x_mb*1000:.1f} KB ({s1['elapsed_s']:.1f}s)",
         flush=True,
     )
 
-    # STAGE 2: Fast Strictly-Causal 0-Byte Head-Only TTT (auto-gated: ONLY kept if strictly better than static!)
-    s2 = run_v3_head_ttt(pt_model, s1["tok_ids"], s1["tok_h_raw"], n_ev, trie, device, chunk_toks=64, ttt_lr=args.ttt_lr)
+    # STAGE 2: Fast Strictly-Causal 0-Byte Head-Only TTT continuously over `[warm_n + n_ev]`, scored strictly on `[warm_n:]`!
+    s2 = run_v3_head_ttt(
+        pt_model, s1["tok_ids"], s1["tok_h_raw"], total_live_n, trie, device,
+        chunk_toks=64, ttt_lr=args.ttt_lr, score_start_byte=warm_n,
+    )
     ttt_delta = s2["standalone_bpb"] - s1["standalone_bpb"]
     use_ttt = s2["standalone_bpb"] < s1["standalone_bpb"]
     best_lm = s2 if use_ttt else s1
+    # Release unused large buffers immediately before C++ B12v5.4!
+    del s1["tok_h_raw"]
+    if use_ttt:
+        s1.pop("byte_u16", None); s1.pop("byte_logits_fp16", None); s1.pop("byte_h_fp16", None)
+    else:
+        s2.pop("byte_u16", None); s2.pop("byte_logits_fp16", None); s2.pop("byte_h_fp16", None)
     print(
         f"  [Stage 2: Head-Only TTT (0 B)]     standalone byte bpb  = {s1['standalone_bpb']:.4f} -> {s2['standalone_bpb']:.4f} "
         f"({ttt_delta:+.4f} bpb, {'KEPT' if use_ttt else 'SKIPPED (static better)'}) in {s2['elapsed_s']:.1f}s",
@@ -1267,12 +1404,13 @@ def main() -> None:
         work = Path(td)
         so = _compile_b12v5_so(work)
 
-        # STAGE 3: Brick B10 (RetoMaton SEMCACHE 8K Exact + 4x11b LSH) + Brick B11 (Fast-Weight Head Lane 4)!
+        # STAGE 3: Brick B10 (RetoMaton SEMCACHE 8K Exact + 4x11b LSH) + Brick B11 (Fast-Weight Head Lane 4)
+        # Runs continuously across `[warm_n + n_ev]` so BOTH B10 & B11 are properly warmed on preceding `warm_n` bytes!
         t_l3 = time.perf_counter()
         l3 = run_layer3_b10_b11(
             logits_cpu_fp16=torch.from_numpy(best_lm["byte_logits_fp16"]),
             hidden_cpu_fp16=torch.from_numpy(best_lm["byte_h_fp16"]),
-            targets_cpu=torch.from_numpy(raw_eval),
+            targets_cpu=torch.from_numpy(raw_live),
             device=device,
             enable_b10=True,
             enable_b11=True,
@@ -1281,9 +1419,13 @@ def main() -> None:
             export_fw_u16=True,
             cpp_so=so,
         )
+        # Compute exact B10+B11 standalone bpb on the eval tail `[warm_n:]`!
+        ev_p = np.take_along_axis(l3.lm_probs_u16[warm_n:], raw_eval[:, None].astype(np.int64), axis=1)[:, 0].astype(np.float64) / 65535.0
+        l3_eval_bpb = float(-np.mean(np.log2(np.clip(ev_p, 1e-6, 1.0))))
+        best_lm.pop("byte_logits_fp16", None)
+        best_lm.pop("byte_h_fp16", None)
         print(
-            f"  [Stage 3: B10 RetoMaton + B11 FW]  base={l3.base_lm_bpb:.4f} -> B10={l3.b10_retomaton_bpb:.4f} | "
-            f"B11_FW={l3.b11_fw_bpb:.4f} | Combined={l3.combined_bpb:.4f} "
+            f"  [Stage 3: B10 RetoMaton + B11 FW]  full={l3.combined_bpb:.4f} | eval_tail={l3_eval_bpb:.4f} bpb "
             f"(follower_hit={100*l3.follower_hit_rate:.1f}%, {time.perf_counter()-t_l3:.1f}s)",
             flush=True,
         )
@@ -1291,6 +1433,7 @@ def main() -> None:
             "stage3_b10_bpb": float(l3.b10_retomaton_bpb),
             "stage3_b11_fw_bpb": float(l3.b11_fw_bpb),
             "stage3_combined_bpb": float(l3.combined_bpb),
+            "stage3_eval_tail_bpb": l3_eval_bpb,
             "stage3_follower_hit": float(l3.follower_hit_rate),
         })
 
@@ -1299,40 +1442,56 @@ def main() -> None:
         else:
             lib = _bind_b12v5(so)
 
-            # STAGE 4A + 5: Cold C++ B12v5.4 + B10 + B11 Lane 4 + Zero-Leakage Brick B14 BITLSTM-48 INT8!
+            # STAGE 4A + 5: C++ B12v5.4 (simplex w_end!) on `[warm_n - b14_tr : warm_n + n_ev]` + Zero-Leakage B14!
+            # Trains B14 strictly on preceding `b14_tr` bytes (up to 512 KB) and evaluates on 100% of `eval` slice!
+            b14_tr = min(warm_n, n_ev)
+            b14_lo = warm_n - b14_tr
             c45 = run_b12v5_cold_with_b14(
-                lib, raw_eval, l3.lm_probs_u16, l3.fw_probs_u16, work, device, table_bits=args.table_bits
+                lib,
+                raw_live[b14_lo:],
+                l3.lm_probs_u16[b14_lo:],
+                (l3.fw_probs_u16[b14_lo:] if l3.fw_probs_u16 is not None else None),
+                work,
+                device,
+                table_bits=args.table_bits,
+                train_bytes=b14_tr,
             )
             delta_b14 = float(c45["b14_delta_bpb"])
             b14_1x_mb = float(c45["b14_wt_bytes"]) / 1e6
-            cold_final_bpb = float(c45["cold_b12v5_bpb"]) + delta_b14
+            eval_s4_unwarm_bpb = float(c45["b14_base_va_bpb"])
+            cold_final_bpb = eval_s4_unwarm_bpb + delta_b14
             print(
-                f"  [Stage 4A: Cold B12v5.4+B10+B11]   {c45['cold_b12v5_bpb']:.4f} bpb_s "
-                f"(real .b12={c45['cold_ac_bytes']:,d} B in {c45['b12v5_elapsed_s']:.1f}s)",
+                f"  [Stage 4A: 1x-Warm B12v5.4+B10+11] eval_tail={eval_s4_unwarm_bpb:.4f} bpb "
+                f"(full_ac={c45['cold_ac_bytes']:,d} B over {(b14_tr+n_ev)/1e6:.2f} MB in {c45['b12v5_elapsed_s']:.1f}s)",
                 flush=True,
             )
             print(
-                f"  [Stage 5: + B14 BITLSTM-48 INT8]   held-out delta = {delta_b14:+.4f} bpb "
+                f"  [Stage 5: + B14 BITLSTM-48 INT8]   ZERO-LEAKAGE eval delta = {delta_b14:+.4f} bpb "
                 f"({c45['b14_base_va_bpb']:.4f} -> {c45['b14_va_bpb']:.4f} | 1x={b14_1x_mb*1000:.1f} KB, {c45['b14_elapsed_s']:.1f}s)",
                 flush=True,
             )
 
-            # STAGE 4B: HONEST WARMED-UP C++ B12v5.4 + PPMd O25 (4 MB preceding V21.3 warmup!)
-            warm_n = min(args.warmup_bytes, off)
-            warm_bytes = np.array(bod_mm[off - warm_n : off], dtype=np.uint8).tobytes()
+            # STAGE 4B: HONEST 100% LIVE-LM WARMED C++ B12v5.4 + PPMd O25 (ZERO `lm=None` mixer poisoning!)
+            warm_bytes_b = raw_warm.tobytes()
             eval_bytes_b = raw_eval.tobytes()
 
             w_pre = run_b12v5_warmed_session(
-                lib, warm_bytes, eval_bytes_b, None, None, work / "warm_pre.b12",
+                lib, warm_bytes_b, eval_bytes_b, None, None, work / "warm_pre.b12",
                 has_lm_mode=False, table_bits=args.table_bits, label="Pre-LM",
             )
             w_lm = run_b12v5_warmed_session(
-                lib, warm_bytes, eval_bytes_b, best_lm["byte_u16"], None, work / "warm_lm.b12",
+                lib, warm_bytes_b, eval_bytes_b, best_lm["byte_u16"][warm_n:], None, work / "warm_lm.b12",
                 has_lm_mode=True, ppmd_skip_tau=0.90, table_bits=args.table_bits, label="V3-LM@0.90",
+                warm_lm_u16=best_lm["byte_u16"][:warm_n],
             )
             w_full = run_b12v5_warmed_session(
-                lib, warm_bytes, eval_bytes_b, l3.lm_probs_u16, l3.fw_probs_u16, work / "warm_full.b12",
+                lib, warm_bytes_b, eval_bytes_b,
+                l3.lm_probs_u16[warm_n:],
+                (l3.fw_probs_u16[warm_n:] if l3.fw_probs_u16 is not None else None),
+                work / "warm_full.b12",
                 has_lm_mode=True, ppmd_skip_tau=0.90, table_bits=args.table_bits, label="V3+B10+B11@0.90",
+                warm_lm_u16=l3.lm_probs_u16[:warm_n],
+                warm_fw_u16=(l3.fw_probs_u16[:warm_n] if l3.fw_probs_u16 is not None else None),
             )
 
             best_warm_s4_bpb = min(w_lm["bpb"], w_full["bpb"])
@@ -1362,7 +1521,7 @@ def main() -> None:
 
             print("\n" + "=" * 104, flush=True)
             print(
-                f"HONEST GROUND-TRUTH 1 GB HUTTER PRIZE REPORT (`V3 KDA+MoE` + `V21.3` + `B12v5.4` + `B14`, {warm_n/1e6:.1f} MB Warmup)",
+                f"HONEST GROUND-TRUTH 1 GB HUTTER PRIZE REPORT (`V3 KDA+MoE` + `V21.3` + `B12v5.4` + `B14`, {warm_n/1e6:.2f} MB Live-LM Warmup)",
                 flush=True,
             )
             print("=" * 104, flush=True)
@@ -1382,13 +1541,13 @@ def main() -> None:
             )
             print("-" * 104, flush=True)
             print(
-                f"  [COLD PPMd WORST-CASE]    bodies={honest_bodies_cold:.2f} + sides={sides_mb:.2f} + 2xWt={wt_2x_mb:.2f} "
+                f"  [UN-GATED {b14_tr/1e6:.2f}MB WARM]    bodies={honest_bodies_cold:.2f} + sides={sides_mb:.2f} + 2xWt={wt_2x_mb:.2f} "
                 f"+ 2xMisc={misc_2x_mb:.2f} = {honest_total_cold:.2f} MB",
                 flush=True,
             )
             verdict = "BEATS 92.455 MB HUTTER TARGET!!" if honest_total_warm <= 92.455 else f"gap to 92.455 MB = {honest_total_warm - 92.455:+.2f} MB"
             print(
-                f"  [HONEST WARMED 1 GB 2x]   bodies={honest_bodies_warm:.2f} + sides={sides_mb:.2f} + 2xWt={wt_2x_mb:.2f} "
+                f"  [LIVE-LM WARMED 1GB 2x]   bodies={honest_bodies_warm:.2f} + sides={sides_mb:.2f} + 2xWt={wt_2x_mb:.2f} "
                 f"+ 2xMisc={misc_2x_mb:.2f} = **{honest_total_warm:.2f} MB**  ({verdict})",
                 flush=True,
             )

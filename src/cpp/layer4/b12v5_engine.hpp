@@ -1619,9 +1619,9 @@ struct B12V5Engine {
         apm4.init(32768, *lut);  // (mb_now[2b] | pp_cbin[2b] | prev_cls1[3b] | node[8b])
         sh_sse.init(&s_sh_lut);
         for (int k = 0; k < 8; ++k) {
-            w_end[k][0] = 0.04f;
-            w_end[k][1] = 0.72f;
-            w_end[k][2] = 0.24f;
+            w_end[k][0] = 0.05f;
+            w_end[k][1] = 0.45f;
+            w_end[k][2] = 0.50f;
         }
 
         wt.reset();
@@ -2339,11 +2339,20 @@ struct B12V5Engine {
                         axpy160_clamp(&W0[(size_t)r_idx * N_LANES], xt, step, 4.0f);
                     }
                 }
-                // Update 3-way convex end-blender + APM33 network + Shelwien 2-stage SSE!
+                // Update strictly-convex simplex end-blender (sum(w)==1.0 prevents logit over-sharpening!)
                 const float e_fin = p_final - (float)bit;
-                const float lr_end = 0.008f * decay;
+                const float lr_end = 0.0012f * decay;
+                float w_sum = 0.0f;
                 for (int q = 0; q < 3; ++q) {
-                    w_end[k][q] = clampf(w_end[k][q] - lr_end * e_fin * z_end[q], 0.0f, 1.5f);
+                    float zq = clampf(z_end[q], -4.0f, 4.0f);
+                    w_end[k][q] = clampf(w_end[k][q] - lr_end * e_fin * zq, 0.0f, 1.0f);
+                    w_sum += w_end[k][q];
+                }
+                if (w_sum > 1e-6f) {
+                    float inv_s = 1.0f / w_sum;
+                    w_end[k][0] *= inv_s; w_end[k][1] *= inv_s; w_end[k][2] *= inv_s;
+                } else {
+                    w_end[k][0] = 0.05f; w_end[k][1] = 0.45f; w_end[k][2] = 0.50f;
                 }
                 apm0.update(a0_ctx, b0_a0, bit, 5);
                 apm1.update(a1_ctx, b0_a1, bit, 7);
