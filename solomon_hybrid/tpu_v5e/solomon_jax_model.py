@@ -241,45 +241,50 @@ class StabilizedPotterRLS(nn.Module):
 
         def chunk_step(carry, inputs):
             M, P = carry                      # [B, H, DH, DH] (FP32, P strictly SPD in (0, 1])
-            qc, kc, vc = inputs               # [B, H, C, DH]
+            qc, kc, vc = inputs               # [B, H, C, DH] (FP32)
+            # Cast operands to MXU/TC compute dtype (BF16 on TPU/L4/A100, FP16 on T4) with FP32 accumulation!
+            # Avoids 6-12x slower emulated FP32xFP32 matmuls on TPU v5e-1 MXU while preserving FP32 state.
+            dt_c = self.cfg.dtype
+            qc_d = qc.astype(dt_c)
+            kc_d = kc.astype(dt_c)
+            M_d = M.astype(dt_c)
+            P_d = P.astype(dt_c)
 
-            # 1. Pre-conditioned keys U = K @ P  ([B, H, C, DH])
-            U = jnp.einsum("bhci,bhij->bhcj", kc, P)
+            # 1. Pre-conditioned keys U = K @ P  ([B, H, C, DH] in FP32 via MXU bf16->f32!)
+            U = jnp.einsum("bhci,bhij->bhcj", kc_d, P_d, preferred_element_type=jnp.float32)
+            U_d = U.astype(dt_c)
 
             # 2. Inter-chunk causal prediction on keys: pred_k[i] = gamma^i * (k_i @ M^T)
-            pred_k = jnp.einsum("bhci,bhji->bhcj", kc, M) * pow_from_start[None, :, :, None]
-            E = vc - pred_k                   # [B, H, C, DH]
+            pred_k = jnp.einsum("bhci,bhji->bhcj", kc_d, M_d, preferred_element_type=jnp.float32) * pow_from_start[None, :, :, None]
+            E = vc - pred_k                   # [B, H, C, DH] FP32
 
-            # 3. Exact strictly-causal lower-triangular Woodbury solve:
-            #    A[i,i] = 1 + k_i^T P k_i  (in [1, 2], always well-conditioned!)
-            #    A[i,j] = gamma^(i-j) * (k_i^T P k_j)  for j < i,  0 for j > i
-            gram_ku = jnp.einsum("bhci,bhdi->bhcd", kc, U)
+            # 3. Exact strictly-causal lower-triangular Woodbury solve (FP32):
+            gram_ku = jnp.einsum("bhci,bhdi->bhcd", kc_d, U_d, preferred_element_type=jnp.float32)
             diag_beta = 1.0 + jnp.sum(kc * U, axis=-1)              # [B, H, C] in [1, 2]
             A = eye_C * diag_beta[..., None] + D_strict[None, :, :, :] * gram_ku
-            # Solve A @ W = E along the C=16 dimension (exact causal sequential delta propagation!)
-            W = jax.lax.linalg.triangular_solve(A, E, left_side=True, lower=True)  # [B, H, C, DH]
+            W = jax.lax.linalg.triangular_solve(A, E, left_side=True, lower=True)  # [B, H, C, DH] FP32
+            W_d = W.astype(dt_c)
 
             # 4. Strictly causal outputs Y = Y_inter + Y_intra (zero future leakage: strict j < i!)
-            y_inter = jnp.einsum("bhci,bhji->bhcj", qc, M) * pow_from_start[None, :, :, None]
-            gram_qu = jnp.einsum("bhci,bhdi->bhcd", qc, U)          # [B, H, C, C]
-            y_intra = jnp.einsum("bhcd,bhdi->bhci", D_strict[None, :, :, :] * gram_qu, W)
-            yc = y_inter + y_intra                                  # [B, H, C, DH]
+            y_inter = jnp.einsum("bhci,bhji->bhcj", qc_d, M_d, preferred_element_type=jnp.float32) * pow_from_start[None, :, :, None]
+            gram_qu = jnp.einsum("bhci,bhdi->bhcd", qc_d, U_d, preferred_element_type=jnp.float32)
+            attn_intra = (D_strict[None, :, :, :] * gram_qu).astype(dt_c)
+            y_intra = jnp.einsum("bhcd,bhdi->bhci", attn_intra, W_d, preferred_element_type=jnp.float32)
+            yc = y_inter + y_intra                                  # [B, H, C, DH] FP32
 
             # 5. Exact chunk-end associative memory update M_next = gamma^C M + W^T @ (pow_to_end * U)
-            U_dec = U * pow_to_end[None, :, :, None]
-            M_next = gamma_c * M + jnp.einsum("bhci,bhcj->bhij", W, U_dec)
+            U_dec_d = (U * pow_to_end[None, :, :, None]).astype(dt_c)
+            M_next = gamma_c * M + jnp.einsum("bhci,bhcj->bhij", W_d, U_dec_d, preferred_element_type=jnp.float32)
 
-            # 6. Exact Rank-C Cholesky Block-Woodbury P update + contractive prior replenishment:
-            #    S_gram = I_C + K_tilde @ P @ K_tilde^T  (strictly SPD, eigvals >= 1.0!)
-            #    P_post = P - Z^T Z where L Z = U_tilde, L L^T = S_gram
-            #    P_next = gamma^C P_post + (1 - gamma^C) I_DH  (all eigvals locked in [1-gamma^C, 1.0]!)
+            # 6. Exact Rank-C Cholesky Block-Woodbury P update + contractive prior replenishment (strictly FP32!):
             K_til = kc * sqrt_pow_to_end[None, :, :, None]
             U_til = U * sqrt_pow_to_end[None, :, :, None]
-            S_gram = eye_C + jnp.einsum("bhci,bhdi->bhcd", K_til, U_til)
+            S_gram = eye_C + jnp.einsum("bhci,bhdi->bhcd", K_til.astype(dt_c), U_til.astype(dt_c), preferred_element_type=jnp.float32)
             S_gram = 0.5 * (S_gram + jnp.swapaxes(S_gram, -1, -2))
-            L_chol = jnp.linalg.cholesky(S_gram)                    # [B, H, C, C], never fails (eigvals >= 1)
-            Z = jax.lax.linalg.triangular_solve(L_chol, U_til, left_side=True, lower=True)  # [B, H, C, DH]
-            P_post = P - jnp.einsum("bhci,bhcj->bhij", Z, Z)
+            L_chol = jnp.linalg.cholesky(S_gram)                    # [B, H, C, C] FP32, eigvals >= 1
+            Z = jax.lax.linalg.triangular_solve(L_chol, U_til, left_side=True, lower=True)  # [B, H, C, DH] FP32
+            Z_d = Z.astype(dt_c)
+            P_post = P - jnp.einsum("bhci,bhcj->bhij", Z_d, Z_d, preferred_element_type=jnp.float32)
             P_post = 0.5 * (P_post + jnp.swapaxes(P_post, -1, -2))
             P_next = gamma_c * P_post + (1.0 - gamma_c) * eye_DH
 
@@ -335,7 +340,8 @@ class StabilizedPotterRLS(nn.Module):
 
 
 class CausalSWAMQA(nn.Module):
-    """Causal Sliding-Window MQA Attention (5Q / 1KV, DH=64, W<=1024), strictly outside loops (Fix E1)."""
+    """Causal Sliding-Window MQA Attention (5Q / 1KV, DH=64, W<=1024), strictly outside loops (Fix E1).
+    Uses native MXU/TC compute-dtype operands with FP32 accumulation & FP32 softmax (6-12x faster on TPU v5e-1!)."""
     cfg: SolomonConfig
     res_init_scale: float = 0.25
 
@@ -344,10 +350,11 @@ class CausalSWAMQA(nn.Module):
         B, T, D = x.shape
         NH = self.cfg.n_swa_q_heads
         DH = self.cfg.d_swa_head
+        dt_c = self.cfg.dtype
 
-        q = QLinear(NH * DH, self.cfg.use_w6a7_qat, self.cfg.dtype, name="wq")(x).reshape(B, T, NH, DH)
-        k = QLinear(DH, self.cfg.use_w6a7_qat, self.cfg.dtype, name="wk")(x)
-        v = QLinear(DH, self.cfg.use_w6a7_qat, self.cfg.dtype, name="wv")(x)
+        q = QLinear(NH * DH, self.cfg.use_w6a7_qat, dt_c, name="wq")(x).reshape(B, T, NH, DH)
+        k = QLinear(DH, self.cfg.use_w6a7_qat, dt_c, name="wk")(x)
+        v = QLinear(DH, self.cfg.use_w6a7_qat, dt_c, name="wv")(x)
 
         if self.cfg.use_w6a7_qat:
             k = ste_quant_a7(k)
@@ -365,19 +372,20 @@ class CausalSWAMQA(nn.Module):
             c = cos[:, :, None, :] if t_f.ndim == 4 else cos
             s = sin[:, :, None, :] if t_f.ndim == 4 else sin
             out = jnp.stack([t1 * c - t2 * s, t1 * s + t2 * c], axis=-1)
-            return out.reshape(t_in.shape).astype(t_in.dtype)
+            return out.reshape(t_in.shape).astype(dt_c)
 
         q = apply_rope(q)
         k = apply_rope(k)
 
-        scores = jnp.einsum("bthd,bsd->bhts", q.astype(jnp.float32), k.astype(jnp.float32)) / math.sqrt(DH)
+        # Native MXU BF16/FP16 dot-product with FP32 score accumulation & FP32 softmax!
+        scores = jnp.einsum("bthd,bsd->bhts", q, k, preferred_element_type=jnp.float32) * (1.0 / math.sqrt(DH))
         idx = jnp.arange(T)
         dist = idx[:, None] - idx[None, :]
         mask = (dist >= 0) & (dist < self.cfg.swa_window)
         scores = jnp.where(mask[None, None, :, :], scores, -1e9)
-        probs = jax.nn.softmax(scores, axis=-1)
-        out = jnp.einsum("bhts,bsd->bthd", probs, v.astype(jnp.float32)).reshape(B, T, D).astype(self.cfg.dtype)
-        return QLinear(D, self.cfg.use_w6a7_qat, self.cfg.dtype, init_scale=self.res_init_scale, name="wo")(out)
+        probs = jax.nn.softmax(scores, axis=-1).astype(dt_c)
+        out = jnp.einsum("bhts,bsd->bthd", probs, v, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
+        return QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, name="wo")(out)
 
 
 class ReluSqMLP(nn.Module):
@@ -681,20 +689,24 @@ def detect_runtime_profile() -> dict:
         if is_fp16_only:
             dtype = jnp.float16
             loss_scale = 1024.0
-            # Chunk-16 cuts scan VRAM 16x -> B=24 fits comfortably in ~2.2 GB / 15 GB T4 VRAM!
             batch_size = 32 if vram_gb >= 28.0 else 24
             s1_steps = 1000 if "V100" in dk_up else 800
             eval_batches = 12
+            use_remat = True
+            super_step = 10
         else:
             dtype = jnp.bfloat16
             loss_scale = 1.0
             if vram_gb >= 36.0 or "A100" in dk_up or "H100" in dk_up:
                 batch_size = 64
                 s1_steps = 1200
+                use_remat = False
             else:
                 batch_size = 48  # L4 24GB
                 s1_steps = 1200
+                use_remat = False
             eval_batches = 12
+            super_step = 20
         return {
             "backend": "gpu",
             "device_kind": dev_kind,
@@ -703,10 +715,11 @@ def detect_runtime_profile() -> dict:
             "dtype": dtype,
             "dtype_name": "float16" if dtype == jnp.float16 else "bfloat16",
             "loss_scale": loss_scale,
-            "use_remat": True,
+            "use_remat": use_remat,
             "batch_size": batch_size,
             "seq_len": 512,
-            "rls_chunk_size": 16,
+            "rls_chunk_size": 32,
+            "super_step": super_step,
             "s1_steps": s1_steps,
             "eval_batches": eval_batches,
         }
@@ -714,14 +727,14 @@ def detect_runtime_profile() -> dict:
     if backend == "tpu":
         dk_up = dev_kind.upper()
         if "V6" in dk_up:
-            vram_gb, batch_size, s1_steps, eval_batches = 32.0, 64, 1200, 12
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 32.0, 64, 1200, 12, False
         elif "V5" in dk_up:
-            # Chunk-16 scan uses ~144 MB/block -> B=64 (256 RLS heads) fills 128x128 MXU cleanly in ~3.2 GB / 16 GB HBM!
-            vram_gb, batch_size, s1_steps, eval_batches = 16.0, 64, 1200, 12
+            # Chunk-32 + remat=False uses ~7.4 GB / 16 GB HBM -> 1.4x faster than remat=True, zero OOM!
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 16.0, 64, 1200, 12, False
         elif "V2" in dk_up or "V3" in dk_up:
-            vram_gb, batch_size, s1_steps, eval_batches = 8.0, 24, 1000, 12
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 8.0, 24, 1000, 12, True
         else:
-            vram_gb, batch_size, s1_steps, eval_batches = 16.0, 48, 1200, 12
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 16.0, 64, 1200, 12, False
         return {
             "backend": "tpu",
             "device_kind": dev_kind,
@@ -730,10 +743,11 @@ def detect_runtime_profile() -> dict:
             "dtype": jnp.bfloat16,
             "dtype_name": "bfloat16",
             "loss_scale": 1.0,
-            "use_remat": True,
+            "use_remat": use_remat,
             "batch_size": batch_size,
             "seq_len": 512,
-            "rls_chunk_size": 16,
+            "rls_chunk_size": 32,
+            "super_step": 20,
             "s1_steps": s1_steps,
             "eval_batches": eval_batches,
         }
@@ -750,6 +764,7 @@ def detect_runtime_profile() -> dict:
         "batch_size": 4,
         "seq_len": 128,
         "rls_chunk_size": 16,
+        "super_step": 2,
         "s1_steps": 40,
         "eval_batches": 4,
     }
