@@ -1,0 +1,20 @@
+# Datasets, extracted features, weights, and compiled C++ binaries
+data/
+*.i16
+*.f32
+*.npz
+*.bin
+*.log
+*_bin
+miniphy_onion
+extract_hpyp
+extract_hpyp_hier
+s0_bench_gcc
+s0_bench_clang
+s1_bayes_ram
+s1_onion_miniphy
+s1_skip_curve
+s1a_hpyp_dense_verify
+s1c_miniphy_v2_tfidf
+solomon_s1_neural_summary.json
+*_output.ipynb
