@@ -4,27 +4,21 @@ Clean-slate Bitter-Lesson compression architecture targeting `~80 MB` on `enwik9
 
 ## Quick Start on Google Colab (Real-Time Live Progress!)
 
-Run directly in a Google Colab cell (auto-detects **Tesla T4 FP16**, **L4 / A100 / H100 BF16**, **TPU v5e-1 / v6e-1 BF16**, or **CPU**; pins Colab's CUDA/TPU `jaxlib`; runs **v5 Stage S2 Full-100M `enwik8` MDL** with **NO val split**, real strictly-causal `r = 4` chunking [`T = 2048 B` context!], 5-way `u8` `BAYES-RAM`, sparsity-invariant active-sigma `W6A7` RD-QAT targeting `<= 2.4 MB/copy`, exact full-`100M` sweep, and 1-pass strictly-causal online `BONG/LoFi`!):
+Run directly in a Google Colab cell (auto-detects **Tesla T4 FP16**, **L4 / A100 / H100 BF16**, **TPU v5e-1 / v6e-1 BF16**, or **CPU**; pins Colab's CUDA/TPU `jaxlib`; runs **`SOLOMON-HYBRID v6`**: pure Bitter-Lesson lossless **BPE-4096** [`r=2.884 B/tok`, `11.5 KB` merge table, `100%` bit-exact], Token-Level **`BAYES-RAM`** [`o1..o8` + Skip-Token + ExactSuffix], deep non-looped **`15.6M`** 8-layer unique core [`5 SWA + 3 GLA-SSD+Engram`, `D=384, D_MLP=1536`], **Sparsity-Invariant Active-Sigma `W6A7` RD-QAT** targeting `~3.0 MB/copy`, exact full-`100M` sweep, and fast article-scale 1-pass Online **`BONG/LoFi`**!):
 
 ```bash
-# Already cloned runtime (reuses cached ./data/ automatically!):
-!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
+# 1. Optional 40s v6 Roofline & HBM OOM-safety check:
+!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py --bench-only
 
-# Fresh runtime:
+# 2. Full 100M enwik8 Breakthrough Run (~14 min on TPU v5e-1, zero val split, 100% MDL!):
+!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py
+
+# Fresh Colab runtime:
 !git clone https://github.com/Giannstavr/hutter-sub100.git
-!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
-```
+!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py
 
-Useful CLI modes:
-```bash
-# 45-second v5 r=4 Roofline & OOM-safety sweep (1-loop, 3-loop, QAT)
-!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --bench-only
-
-# Longer Stage S2 convergence run (6,400 steps = 8.4 epochs over ALL 100M bytes + 2,400 RD-QAT steps!)
-!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --steps 6400 --qat-steps 2400
-
-# Run only 1-loop + QAT + exact 100M sweep + online BONG/LoFi
-!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --only S2_1LOOP,S2_QAT --steps 6400 --qat-steps 2400
+# Deeper 15-epoch push (~25 min on TPU v5e-1):
+!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py --steps 12000 --qat-steps 3200
 ```
 
 ## Research Reports (Swarm Theory & Empirical Kill-Switches)
