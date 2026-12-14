@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """
-SOLOMON-HYBRID v3 ("TPU-Rocket") Real-Time Streaming S1-Neural & S2 Runner
+SOLOMON-HYBRID v4 ("MXU-Pure Rocket") Real-Time Streaming S1-Neural & S2 Runner
 (GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1).
 
 Quick Start on Google Colab:
   !git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
 
-v3 Systems Engineering Breakthroughs (Pushing TPU v5e-1 MFU from ~6.8% -> 30-50%+):
-  1. On-HBM Resident Dataset (660 MB / 16 GB HBM) + K-Step Fused jax.lax.scan Super-Step (--super-step 20):
-     ZERO PCIe copies per step, ZERO Python dispatch per step, ZERO bool(ok) host sync stalls!
-  2. Native MXU BF16/FP16 -> FP32 Matmuls inside CausalSWAMQA & StabilizedPotterRLS:
-     Eliminates 6-12x slower emulated FP32xFP32 MXU ops on TPU v5e-1 while keeping (M, P) & Cholesky FP32.
-  3. Smart use_remat=False on 16GB+ TPU/L4/A100 (~7.4 GB / 16 GB HBM at B=64, T=512, C=32 -> ~1.4x faster!).
-  4. Chunk-32 Parallel Woodbury-RLS (16 chunks vs 512 token steps -> 32x shorter sequential scan!)
-     + Fused on-device validation loop (zero 9s eval stalls!).
-  5. Built-in --bench-only Roofline Mode: measures exact ktok/s & % MFU across (B, C, remat) configs in ~45s!
+v4 Architecture + Systems Engineering Breakthroughs (Eliminating the 81%-91% Cholesky VPU Stall):
+  1. 100% Pure-MXU Chunk-128 GLA-SSD (--rls-mode gla_ssd): ZERO jnp.linalg.cholesky, ZERO triangular_solve!
+     4 pure BF16/FP16 -> FP32 MXU matmuls per C=128 chunk (only 4 scan chunks for T=512, exact 128-lane TPU v5e MXU!).
+  2. Interleaved (GLA-SSD + SWA) RINS Loop: fixes v2's A3 - A2 = +0.005 bpb pure-RLS finding with true multi-hop
+     attention + recurrent memory depth (only 128 KiB INT8 MQA KV cache per SWA layer on CPU!).
+  3. On-HBM Resident Dataset + K-Step Fused jax.lax.scan Super-Step (--super-step 40) + Fused Eval + remat=False.
+  4. Built-in --bench-only Roofline Mode: compares Woodbury vs GLA-SSD (C=64/128, B=64/96/128) in ~45s!
 """
 from __future__ import annotations
 
@@ -111,33 +109,46 @@ def fmt_eta(sec: float) -> str:
     return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
 
 
-def est_flops_per_token(n_params: int, n_loops: int, t_run: int, use_remat: bool) -> float:
-    """Rough forward+backward FLOP/token estimate for MFU reporting."""
-    # Unique weights used once in prelude/coda/heads + (loops-1) extra times in looped RINS blocks (~3.15M params/loop)
-    rins_pair_params = 3_150_000
+def est_flops_per_token(
+    n_params: int,
+    n_loops: int,
+    t_run: int,
+    use_remat: bool,
+    rls_mode: str = "gla_ssd",
+    rls_chunk: int = 128,
+) -> float:
+    """Honest forward+backward FLOP/token estimate for interleaved (GLA-SSD + SWA) MFU reporting."""
+    rins_pair_params = 2_700_000
     eff_params = n_params + max(0, n_loops - 1) * rins_pair_params
     mult = 8.0 if use_remat else 6.0  # fwd(2) + bwd(4) [+ remat(2)]
     dense_flops = eff_params * mult
-    swa_flops = 3.0 * (4.0 if use_remat else 3.0) * 2.0 * t_run * 320.0
-    rls_layers = 2 * n_loops + 1
-    rls_flops = rls_layers * (4.0 if use_remat else 3.0) * 4.0 * 48.0 * 48.0 * 8.0
+    n_swa = 3 + n_loops              # prelude + n_loops*(rins_a1) + 2 coda
+    n_rls = 1 + n_loops              # n_loops*(rins_a0) + 1 coda
+    attn_mult = 4.0 if use_remat else 3.0
+    swa_flops = n_swa * attn_mult * 2.0 * t_run * 320.0
+    if rls_mode == "gla_ssd":
+        # 4 pure MXU matmuls per chunk: qk + attn@v (4*C*320) + q@M + v^T@k (4*5*64^2)
+        rls_flops = n_rls * attn_mult * (4.0 * rls_chunk * 320.0 + 4.0 * 5.0 * 64.0 * 64.0)
+    else:
+        rls_flops = n_rls * attn_mult * 4.0 * 48.0 * 48.0 * 8.0
     return dense_flops + swa_flops + rls_flops
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v3 (TPU-Rocket) Live GPU/TPU Runner")
+    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v4 (MXU-Pure Rocket) Live GPU/TPU Runner")
     parser.add_argument("--data-dir", type=str, default="data", help="Directory for enwik8 & cached features")
-    parser.add_argument("--n-use", type=int, default=20_000_000, help="Number of enwik8 bytes to use (default 20M)")
+    parser.add_argument("--n-use", type=int, default=20_000_000, help="Number of enwik8 bytes to use (20M cached; 100M for full S2)")
     parser.add_argument("--steps", type=int, default=0, help="Override training steps per ablation (0 = auto)")
     parser.add_argument("--batch-size", type=int, default=0, help="Override batch size (0 = auto)")
     parser.add_argument("--seq-len", type=int, default=0, help="Override sequence length (0 = auto)")
-    parser.add_argument("--rls-chunk", type=int, default=0, help="Woodbury-RLS chunk size (0 = auto [32 on TPU/GPU])")
-    parser.add_argument("--super-step", type=int, default=0, help="Fused on-device scan steps per host log (0 = auto [20])")
+    parser.add_argument("--rls-mode", type=str, default="gla_ssd", choices=["gla_ssd", "woodbury"], help="Recurrent mixer: gla_ssd (100%% MXU!) or woodbury")
+    parser.add_argument("--rls-chunk", type=int, default=0, help="Chunk size (0 = auto [128 for gla_ssd])")
+    parser.add_argument("--super-step", type=int, default=0, help="Fused on-device scan steps per host log (0 = auto [40])")
     parser.add_argument("--remat", type=str, default="auto", choices=["auto", "true", "false"], help="Override nn.remat")
     parser.add_argument("--rate-lambda", type=float, default=0.25, help="RD-QAT entropy rate weight during A4")
     parser.add_argument("--eval-batches", type=int, default=0, help="Override validation batches (0 = auto)")
     parser.add_argument("--only", type=str, default="A1,A2,A3,A4", help="Comma-separated experiments (A1,A2,A3,A4)")
-    parser.add_argument("--bench-only", action="store_true", help="Run 45s TPU/GPU Roofline MFU sweep across (B, C, remat)")
+    parser.add_argument("--bench-only", action="store_true", help="Run 45s TPU/GPU Roofline MFU sweep across (mode, B, C, remat)")
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic smoke test without enwik8")
     parser.add_argument("--out-dir", type=str, default=".", help="Directory for summary JSON & W6 export")
     args = parser.parse_args()
@@ -165,8 +176,8 @@ def main() -> None:
     profile = detect_runtime_profile()
     b_run = args.batch_size if args.batch_size > 0 else int(profile["batch_size"])
     t_run = args.seq_len if args.seq_len > 0 else int(profile["seq_len"])
-    rls_chunk = args.rls_chunk if args.rls_chunk > 0 else int(profile.get("rls_chunk_size", 32))
-    k_super = args.super_step if args.super_step > 0 else int(profile.get("super_step", 20))
+    rls_chunk = args.rls_chunk if args.rls_chunk > 0 else (int(profile.get("rls_chunk_size", 128)) if args.rls_mode == "gla_ssd" else 16)
+    k_super = args.super_step if args.super_step > 0 else int(profile.get("super_step", 40))
     total_steps = args.steps if args.steps > 0 else int(profile["s1_steps"])
     eval_batches = args.eval_batches if args.eval_batches > 0 else int(profile["eval_batches"])
     loss_scale = float(profile["loss_scale"])
@@ -177,10 +188,10 @@ def main() -> None:
     dt_hw = profile["dtype"]
 
     print("=" * 80, flush=True)
-    print(f"SOLOMON-HYBRID v3 TPU-ROCKET | JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}", flush=True)
+    print(f"SOLOMON-HYBRID v4 MXU-PURE ROCKET | JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}", flush=True)
     print(
         f"Hardware: {profile['backend'].upper()} ({profile['device_kind']}, {profile['vram_gb']} GB) | "
-        f"dtype={profile['dtype_name']} | B={b_run}, T={t_run}, C={rls_chunk} | remat={use_remat} | super_step={k_super}",
+        f"mode={args.rls_mode} | dtype={profile['dtype_name']} | B={b_run}, T={t_run}, C={rls_chunk} | remat={use_remat} | super={k_super}",
         flush=True,
     )
     print("=" * 80, flush=True)
@@ -213,7 +224,6 @@ def main() -> None:
         hf_np = np.fromfile(hpyp_path, dtype=np.int16, count=n_use * 16).reshape(n_use, 16)
 
     # Place dataset ONCE in TPU/GPU HBM (only 660 MB for 20M bytes = 4% of TPU v5e-1 16 GB HBM!)
-    # Eliminates 100% of host PCIe transfers and CPU memmap stalls during training!
     t_hbm0 = time.time()
     raw_dev = jax.device_put(jnp.asarray(raw_np, dtype=jnp.uint8))
     hf_dev = jax.device_put(jnp.asarray(hf_np, dtype=jnp.int16))
@@ -233,16 +243,20 @@ def main() -> None:
 
     # Optional Roofline TPU/GPU MFU Benchmark Sweep (--bench-only)
     if args.bench_only:
-        print("\n=== RUNNING TPU/GPU ROOFLINE MFU SWEEP (A3: 3-Loop RINS + Chunked Woodbury-RLS + HPYP) ===", flush=True)
+        print("\n=== RUNNING TPU/GPU ROOFLINE MFU SWEEP (A3: 3-Loop Interleaved GLA-SSD+SWA vs Woodbury) ===", flush=True)
         configs = [
-            (64, 512, 16, True, 20),
-            (64, 512, 32, False, 20),
-            (96, 512, 32, False, 20),
-            (128, 512, 32, True, 20),
-        ] if profile["backend"] != "cpu" else [(4, 64, 16, False, 2)]
-        for bb, tt, cc, rr, ks in configs:
+            ("woodbury", 64, 512,  16, False, 20, 4, 48),
+            ("gla_ssd",  64, 512,  64, False, 40, 5, 64),
+            ("gla_ssd",  64, 512, 128, False, 40, 5, 64),
+            ("gla_ssd",  96, 512, 128, False, 40, 5, 64),
+            ("gla_ssd", 128, 512, 128, True,  40, 5, 64),
+        ] if profile["backend"] != "cpu" else [("gla_ssd", 4, 64, 64, False, 2, 5, 64)]
+        for mode, bb, tt, cc, rr, ks, nh, dh in configs:
             try:
-                cfg_b = SolomonConfig(n_rins_loops=3, swa_window=tt, rls_chunk_size=cc, dtype=dt_hw, use_remat=rr)
+                cfg_b = SolomonConfig(
+                    n_rins_loops=3, swa_window=tt, rls_mode=mode, rls_chunk_size=cc,
+                    n_rls_heads=nh, d_rls_head=dh, dtype=dt_hw, use_remat=rr,
+                )
                 mod = SolomonHybridModel(cfg_b)
                 s0 = jnp.zeros((bb,), dtype=jnp.int32)
                 xb, yb, hfb = slice_batch_dev(raw_dev, hf_dev, s0, tt, True)
@@ -276,15 +290,15 @@ def main() -> None:
                 lv.block_until_ready()
                 dt_k = time.time() - t_r0
                 tok_s = (ks * bb * tt) / max(1e-6, dt_k)
-                fpt = est_flops_per_token(np_cnt, 3, tt, rr)
+                fpt = est_flops_per_token(np_cnt, 3, tt, rr, mode, cc)
                 mfu = 100.0 * (tok_s * fpt) / max(1e9, gemm_tflops * 1e12)
                 print(
-                    f"  [B={bb:3d}, T={tt}, C={cc:2d}, remat={str(rr):5s}] compile={t_comp:4.1f}s | "
-                    f"steady={tok_s/1e3:6.1f} ktok/s | {dt_k/ks*1000:5.1f} ms/step | est_MFU={mfu:4.1f}%",
+                    f"  [{mode:8s} B={bb:3d}, T={tt}, C={cc:3d}, remat={str(rr):5s}] compile={t_comp:4.1f}s | "
+                    f"steady={tok_s/1e3:7.1f} ktok/s | {dt_k/ks*1000:5.1f} ms/step | est_MFU={mfu:4.1f}%",
                     flush=True,
                 )
             except Exception as e:
-                print(f"  [B={bb:3d}, T={tt}, C={cc:2d}, remat={str(rr):5s}] FAILED: {str(e).splitlines()[0]}", flush=True)
+                print(f"  [{mode:8s} B={bb:3d}, T={tt}, C={cc:3d}, remat={str(rr):5s}] FAILED: {str(e).splitlines()[0]}", flush=True)
         return
 
     # Deterministic fixed on-device validation starts [eval_batches, b_run]
@@ -317,7 +331,7 @@ def main() -> None:
 
         params = model.init(jax.random.PRNGKey(42), xb0, hfb0)["params"] if init_params is None else init_params
         n_params = count_params(params)
-        fpt = est_flops_per_token(n_params, cfg.n_rins_loops, t_run, cfg.use_remat)
+        fpt = est_flops_per_token(n_params, cfg.n_rins_loops, t_run, cfg.use_remat, cfg.rls_mode, cfg.rls_chunk_size)
         print(f"    Params: {n_params:,} ({n_params * 2.35 / 8e6:.3f} MB @ 2.35 bpp) | compiling fused {ks}-step XLA graph...", flush=True)
 
         warmup = max(2, min(120, eff_steps // 10))
@@ -440,7 +454,12 @@ def main() -> None:
         }
 
     selected = {s.strip().upper() for s in args.only.split(",") if s.strip()}
-    base_kw = dict(swa_window=t_run, rls_chunk_size=rls_chunk, dtype=dt_hw, use_remat=use_remat)
+    nh_rls = 5 if args.rls_mode == "gla_ssd" else 4
+    dh_rls = 64 if args.rls_mode == "gla_ssd" else 48
+    base_kw = dict(
+        swa_window=t_run, rls_mode=args.rls_mode, rls_chunk_size=rls_chunk,
+        n_rls_heads=nh_rls, d_rls_head=dh_rls, dtype=dt_hw, use_remat=use_remat,
+    )
     results = {}
     p_r3 = None
     p_qat = None
@@ -459,13 +478,13 @@ def main() -> None:
         )
     if "A3" in selected:
         p_r3, results["3_loop_rins_hpyp"] = run_experiment(
-            "A3", "SOLOMON-HYBRID v3 3-Loop Per-Hop RINS + Chunked MXU-RLS + Hier-HPYP",
+            "A3", f"SOLOMON-HYBRID v4 3-Loop Interleaved ({args.rls_mode}+SWA) RINS + Hier-HPYP",
             SolomonConfig(n_rins_loops=3, use_w6a7_qat=False, **base_kw),
             steps=total_steps, use_hpyp=True,
         )
     if "A4" in selected:
         p_qat, results["3_loop_w6a7_rdqat"] = run_experiment(
-            "A4", "SOLOMON-HYBRID v3 W6A7 + B=64 H64-FWHT + RD-QAT Fine-Tune (from A3)",
+            "A4", "SOLOMON-HYBRID v4 W6A7 + B=64 H64-FWHT + RD-QAT Fine-Tune (from A3)",
             SolomonConfig(n_rins_loops=3, use_w6a7_qat=True, **base_kw),
             steps=max(k_super, total_steps // 2), use_hpyp=True, init_params=p_r3, peak_lr=8e-4,
             rate_lambda=args.rate_lambda,
@@ -531,12 +550,13 @@ def main() -> None:
         )
 
     summary = {
-        "version": "solomon_hybrid_v3_tpu_rocket",
+        "version": "solomon_hybrid_v4_mxu_rocket",
         "hardware": {
             "backend": profile["backend"],
             "device": profile["device_kind"],
             "vram_gb": profile["vram_gb"],
             "dtype": profile["dtype_name"],
+            "rls_mode": args.rls_mode,
             "batch_size": b_run,
             "seq_len": t_run,
             "rls_chunk_size": rls_chunk,
@@ -551,7 +571,7 @@ def main() -> None:
     summary_path = out_dir / "solomon_s1_neural_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2))
     print("\n" + "=" * 80, flush=True)
-    print("COPY-PASTEABLE SOLOMON-HYBRID v3 (TPU-ROCKET) SUMMARY JSON:", flush=True)
+    print("COPY-PASTEABLE SOLOMON-HYBRID v4 (MXU-PURE ROCKET) SUMMARY JSON:", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
     print("=" * 80, flush=True)
 

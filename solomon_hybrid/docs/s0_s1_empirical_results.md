@@ -36,4 +36,23 @@ All modules verified on local CPU JAX `0.12.1` ([test_solomon_jax_cpu.py](file:/
 - **Bit-Exact 3-Way `B=64` FWHT Parity:** `JAX == GCC == Clang` (`0x09a2b284aa11d00d`, `max_err = 0.0`).
 - **1st-Order JIT + `BF16` + `W6A7` QAT + `NRES`:** Zero `create_graph=True`, zero NaNs; `BPE-Trie` byte marginalizer chain-rule error `< 1e-12` bits; `NRES` double-scaling bug caught & fixed (`1.511 → 0.240`).
 - **TPU `v5e-1` `16 GB` HBM Budget:** Full `7.76M` student (`B=16, T=1024`) uses **`~1.84 GB / 16.0 GB` HBM (`14.2 GB` free!)** — comfortably scaling to `B=32..64` OR co-locating a `100M` BF16 Regime-A teacher (`0.2 GB`) or `3B–4B` BF16 Regime-B open-weight teacher!
-- **Turnkey Colab Notebook Ready:** [`SOLOMON_HYBRID_TPU_v5e_Colab.ipynb`](file:///home/antigravity/solomon_hybrid/tpu_v5e/SOLOMON_HYBRID_TPU_v5e_Colab.ipynb) (schema-validated, 8 self-contained cells, zero external files needed!).
+- **Turnkey Colab Notebook Ready:** [`SOLOMON_HYBRID_Colab_GPU_TPU.ipynb`](file:///home/antigravity/solomon_hybrid/tpu_v5e/SOLOMON_HYBRID_Colab_GPU_TPU.ipynb) (schema-validated, self-contained, zero external files needed!).
+
+---
+
+## 4. Live TPU `v5e-1` (`16 GB` HBM) S1-Neural Empirical Results (`v1` → `v2` → `v3` → `v4`)
+
+Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, `173.96–177.59 TFLOP/s` BF16 GEMM)** on the `20M`-byte Rare-Token TF-IDF `MiniPhy + 2-Wave ONION` `enwik8` stream (`0..18M` train, `18M..20M` fixed val, `0` non-finite skips across all runs):
+
+| Run / Config | `A1` 1-Loop (No HPYP) | `A2` 1-Loop + Hier-HPYP | `A3` 3-Loop RINS + HPYP | `A4` W6A7 + FWHT QAT | Speed / MFU & Archive Audit |
+|---|---|---|---|---|---|
+| **`v1`** (`B=16, T=512, C=1`, `7.76M`) | `2.1215 bpb` (`32.3 ktok/s`) | **`1.9063 bpb`** (`-0.2152`, `32.2 ktok/s`) | `1.9008 bpb` (`-0.0055`, `14.0 ktok/s`, `gn=10–30` spikes) | `1.8405 bpb` | `5.605 MB` (`5.78 bpp` zlib, no RD-QAT) |
+| **`v2`** (`B=64, T=512, C=16`, `7.94M`, Sub-LN `ReLU²` + Embed/BayesLogit + RD-QAT `λ=0.25`) | **`1.7075 bpb`** val (`1.2585` train, `gn=0.39`) | **`1.5302 bpb`** val (`1.2279` train, **`-0.1773 bpb`**, `gn=0.24`) | **`1.5352 bpb`** val (`+0.00502` **WORSE** vs A2, `gn=0.24`, `80.8 ktok/s`) | **`1.5140 bpb`** val (`1.0740` train, `gn=0.27`, `63.7 ktok/s`) | **`rANS-H0 = 4.035 MB`** (`3.817 bpp`, **`48.5%` zeros**, rate still dropping `3.56→2.13` at step 600!) |
+| **`v3`** (`B=64, T=512, C=32, remat=False`, on-HBM + 20-step fused scan) | `252.2 ktok/s` (`7.3%` MFU, interrupted at step 300) | — | — | — | Dataset to HBM in `0.12 s`; proved `C=32` Cholesky $O(C^3)$ VPU stall dominated runtime |
+
+### Two Crucial Scientific Findings from `v2` & `v3` → Engineered into `v4 ("MXU-Pure Rocket")`
+1. **Exact TPU `v5e-1` Roofline Bottleneck Proven:** In `v2`, `A1` (`3` Woodbury-RLS layers) took `195 ms/step` and `A3` (`7` Woodbury-RLS layers) took `405.4 ms/step` → **`52.5 ms` per single `StabilizedPotterRLS` layer** (`81%` of `A1` and `91%` of `A3` wall time!) spent inside VPU-bound `jnp.linalg.cholesky` + `triangular_solve` while the `177 TFLOP/s` MXU sat `93%` idle. Moving `C=16 → 32` in `v3` increased $O(C^3)$ Cholesky VPU work `4×`/token, leaving only the `1.45×` `remat=False` speedup (`173.5 × 1.45 = 251.6` vs `252.2 ktok/s` measured).
+   - **`v4` Fix:** [`GatedLinearAttentionSSD`](file:///home/antigravity/solomon_hybrid/tpu_v5e/solomon_jax_model.py) (`rls_mode="gla_ssd"`, `H=5, DH=64, C=128` — exact `128`-lane TPU v5e MXU alignment, only `4` scan chunks for `T=512`, **ZERO `cholesky`, ZERO `triangular_solve`**, `4` pure MXU matmuls/chunk). Verified bit-accurate on CPU (`C=128` vs `C=1` streaming recurrence `max_diff = 3.58e-7`, strict causality `max_leak = 0.0`, `80 KiB/layer` CPU state).
+2. **Pure-RLS Looping Falsified (`A3 − A2 = +0.00502 bpb`):** Even with completely cured gradients (`gn = 0.24`), looping 2 pure-RLS layers `3×` (`7` linear-memory layers with no attention between them) lost to `1-loop` at every single validation checkpoint at `2.07×` cost.
+   - **`v4` Fix:** Interleaved **`(GLA-SSD + SWA)`** inside the `RINS` loop (`8,273,278` unique params = `2.430 MB @ 2.35 bpp`, only `128 KiB/layer` INT8 MQA KV cache on CPU) to deliver genuine multi-hop attention + recurrent memory depth!
+

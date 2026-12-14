@@ -308,7 +308,7 @@ def run_experiment(
         "skipped_nonfinite": skipped,
     }
 
-base_kw = dict(swa_window=T_RUN, rls_chunk_size=int(PROFILE.get("rls_chunk_size", 16)), dtype=COMPUTE_DTYPE, use_remat=USE_REMAT)
+base_kw = dict(swa_window=T_RUN, rls_mode="gla_ssd", rls_chunk_size=int(PROFILE.get("rls_chunk_size", 128)), dtype=COMPUTE_DTYPE, use_remat=USE_REMAT)
 RESULTS = {}
 
 p_base, RESULTS["1_loop_no_hpyp"] = run_experiment(
@@ -326,14 +326,14 @@ p_r1h, RESULTS["1_loop_with_hpyp"] = run_experiment(
 )
 
 p_r3, RESULTS["3_loop_rins_hpyp"] = run_experiment(
-    "A3: SOLOMON-HYBRID v2 3-Loop Per-Hop RINS + Chunk-16 RLS + Hier-HPYP",
+    "A3: SOLOMON-HYBRID v4 3-Loop Interleaved (GLA-SSD+SWA) RINS + Hier-HPYP",
     SolomonConfig(n_rins_loops=3, use_w6a7_qat=False, **base_kw),
     steps=TOTAL_STEPS,
     use_hpyp=True,
 )
 
 p_qat, RESULTS["3_loop_w6a7_rdqat"] = run_experiment(
-    "A4: SOLOMON-HYBRID v2 W6A7 + B=64 FWHT + RD-QAT Fine-Tune (from A3)",
+    "A4: SOLOMON-HYBRID v4 W6A7 + B=64 H64-FWHT + RD-QAT Fine-Tune (from A3)",
     SolomonConfig(n_rins_loops=3, use_w6a7_qat=True, **base_kw),
     steps=max(20, TOTAL_STEPS // 2),
     use_hpyp=True,
@@ -343,12 +343,13 @@ p_qat, RESULTS["3_loop_w6a7_rdqat"] = run_experiment(
 )
 
 summary = {
-    "version": "solomon_hybrid_v2",
+    "version": "solomon_hybrid_v4_mxu_rocket",
     "hardware": {
         "backend": PROFILE["backend"],
         "device": PROFILE["device_kind"],
         "vram_gb": PROFILE["vram_gb"],
         "dtype": PROFILE["dtype_name"],
+        "rls_mode": base_kw["rls_mode"],
         "batch_size": B_RUN,
         "seq_len": T_RUN,
         "rls_chunk_size": base_kw["rls_chunk_size"],
@@ -362,7 +363,7 @@ summary = {
     },
 }
 print("\\n" + "=" * 72)
-print("COPY-PASTEABLE SOLOMON-HYBRID v2 S1-NEURAL SUMMARY JSON:")
+print("COPY-PASTEABLE SOLOMON-HYBRID v4 (MXU-PURE ROCKET) SUMMARY JSON:")
 print(json.dumps(summary, indent=2))
 print("=" * 72)
 with open("solomon_s1_neural_summary.json", "w") as f:

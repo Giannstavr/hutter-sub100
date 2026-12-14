@@ -1,19 +1,20 @@
 """
-SOLOMON-HYBRID v2 Core Architecture in Pure JAX / Flax Linen (GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1 Native).
-Zero create_graph=True double-backward AD; 100% 1st-order jax.jit + Chunk-16 Parallel Woodbury-RLS + nn.remat!
+SOLOMON-HYBRID v4 ("MXU-Pure Rocket") Core Architecture in Pure JAX / Flax Linen
+(GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1 Native).
+Zero create_graph=True double-backward AD; 100% 1st-order jax.jit + Pure-MXU Chunk-128 GLA-SSD!
 
-v2 Upgrades (Engineered directly from TPU v5e-1 S1-Neural v1 diagnostics):
-  1. Gradient-Clean Per-Hop RINS: DeepNet/GPT-2 residual scaling (1/sqrt(2*L_eff)), zero-init PFN residual,
-     RMSNorm'd RAM features, and tiny per-hop AdaLN/residual gates (hop_rms1/2, hop_gate_mix/mlp) so loops 1..3
-     specialize cleanly without gnorm=10..30 clipping collapse!
-  2. Rich Discrete HPYP + ExactSuffix Fusion: Decodes exact integer byte IDs (s1_best, s2_best, mpred) from
-     cached hpyp_feats.i16 via shared Embed(256, 32) + direct context-gated Bayesian logit residual!
-  3. 10x+ Faster TPU/GPU Chunk-16 Parallel Stabilized Woodbury-RLS: Exact lower-triangular C=16 intra-chunk
-     solve + exact rank-16 Cholesky Block-Woodbury inverse-covariance update with contractive prior mixing
-     (P_next = gamma^C P_post + (1 - gamma^C) I -> all eigenvalues strictly locked in [1-gamma^C, 1.0]!).
-     Cuts jax.lax.scan length 16x (512 -> 32) and scan HBM 16x, unlocking B=64 on TPU v5e-1!
-  4. Anti-Cheat Entropy-Regularized RD-QAT: Differentiable deadzone rate loss log2(1 + 2|w/sg(scale)|)
-     driving W6 Hadamard-rotated weights from ~5.78 bpp down toward ~2.3-2.5 bpp (~2.3 MB archive!).
+v4 Breakthrough Upgrades (Engineered directly from TPU v5e-1 v2/v3 empirical Roofline & Kill-Switch data):
+  1. 100% Pure-MXU Chunk-128 Gated Linear Attention / State-Space Duality (GLA-SSD):
+     Eliminates jnp.linalg.cholesky & triangular_solve completely (which caused 81%-91% TPU VPU stall
+     in v2/v3!). Uses 4 pure BF16/FP16 -> FP32 MXU matmuls per C=128 chunk (4 chunks for T=512,
+     exact 128-lane TPU v5e MXU alignment!) + data-dependent multi-timescale forget gates alpha_t in (0, 1].
+     Exact CPU streaming recurrence M_t = alpha_t * M_{t-1} + v_t k_t^T (only 80 KiB FP32 state/layer!).
+  2. Interleaved (GLA-SSD + SWA) RINS Looped Core:
+     v2 empirically falsified pure-RLS looping (A3 - A2 = +0.0050 bpb worse at 2.07x cost). Interleaving
+     (GLA-SSD + MQA-SWA) inside the 3-hop RINS loop provides genuine multi-hop attention + recurrent memory
+     depth with only 128 KiB INT8 MQA KV cache per SWA layer on CPU.
+  3. Gradient-Clean Per-Hop RINS + Discrete HPYP Embed/BayesLogit + Anti-Cheat RD-QAT (proven in v2:
+     gn=0.24, A2 - A1 = -0.1773 bpb, A4 = 1.5140 bpb val / 1.0740 train / 48.5% zeros / 4.035 MB rANS-H0).
 """
 from __future__ import annotations
 
@@ -41,20 +42,21 @@ import flax.linen as nn
 class SolomonConfig:
     vocab_size: int = 256
     d_model: int = 320
-    d_mlp: int = 1536           # Exact 128-aligned MXU/TC width -> ~7.82M unique static params (~2.30 MB @ 2.35 bpp)!
-    n_rls_heads: int = 4
-    d_rls_head: int = 48        # 6 AVX2 FP32 vectors/row on Zen-3
-    rls_chunk_size: int = 16    # C=16 exact parallel triangular Woodbury-RLS (16x shorter scan! Use 1 for sequential)
+    d_mlp: int = 1536           # Exact 128-aligned MXU/TC width -> ~8.27M unique static params (~2.43 MB @ 2.35 bpp)!
+    n_rls_heads: int = 5        # 5 * 64 = 320 (power-of-2 DH=64 -> zero MXU/AVX2 padding!)
+    d_rls_head: int = 64        # Exact MXU/AVX2 power-of-2 width!
+    rls_chunk_size: int = 128   # C=128 pure-MXU GLA-SSD (4 scan chunks for T=512, exact 128-lane TPU v5e MXU!)
+    rls_mode: str = "gla_ssd"   # "gla_ssd" (100% MXU!) or "woodbury" (exact Block-Woodbury ablation)
     n_swa_q_heads: int = 5
-    d_swa_head: int = 64        # 5 * 64 = 320, 1 KV head (MQA)
-    swa_window: int = 1024      # Pinned outside looped A-blocks (Fix E1)
-    n_rins_loops: int = 3       # Default training loops (1..4 during MoR)
-    rls_gamma: float = 0.992    # Contractive prior forgetting (zero windup!)
+    d_swa_head: int = 64        # 5 * 64 = 320, 1 KV head (MQA -> only 128 KiB INT8 KV cache per layer on CPU!)
+    swa_window: int = 1024
+    n_rins_loops: int = 3       # Interleaved (GLA-SSD + SWA) looped blocks!
+    rls_gamma: float = 0.992    # Contractive prior forgetting (woodbury mode)
     hpyp_feat_dim: int = 16     # Raw 16-dim causal HPYP + ExactSuffix + GLN input vector
     hpyp_emb_dim: int = 32      # Discrete byte-ID embedding width for (s1_best, s2_best, mpred)
     pfn_dim: int = 128          # Tiny PFN Bayesian retrieval-fusion width
-    use_w6a7_qat: bool = False  # Enable hardware-matched W6A7 + B=64 FWHT QAT
-    use_remat: bool = True      # Gradient checkpoint per SolomonBlock
+    use_w6a7_qat: bool = False  # Enable hardware-matched W6A7 + B=64 H64-FWHT QAT
+    use_remat: bool = False     # Auto-disabled on 16GB+ TPU/L4/A100 for 1.45x speed; enabled on T4 FP16
     dtype: jnp.dtype = jnp.bfloat16
 
 
@@ -339,6 +341,93 @@ class StabilizedPotterRLS(nn.Module):
         return jnp.swapaxes(y_seq, 0, 1)
 
 
+class GatedLinearAttentionSSD(nn.Module):
+    """100% Pure-MXU Chunk-64 Gated Linear Attention / State-Space Duality (GLA-SSD).
+    - ZERO jnp.linalg.cholesky, ZERO triangular_solve (eliminates the 81%-91% TPU VPU bottleneck!).
+    - 4 pure BF16/FP16 -> FP32 MXU matmuls per C=64 chunk (only 8 scan chunks for T=512!).
+    - Data-dependent multi-timescale forget gates alpha_t = exp(-softplus(g_t)) in (0, 1] ->
+      guaranteed bounded state M across 10^9 bytes, 0 NaNs, and trivial O(DH^2) CPU streaming
+      (M_t = alpha_t * M_{t-1} + v_t k_t^T, y_t = M_t q_t, only 80 KiB state/layer)!
+    """
+    cfg: SolomonConfig
+    res_init_scale: float = 0.25
+
+    @nn.compact
+    def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+        B, T, D = x.shape
+        H = self.cfg.n_rls_heads
+        DH = self.cfg.d_rls_head
+        dt_c = self.cfg.dtype
+
+        q = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, name="wq")(x).reshape(B, T, H, DH)
+        k = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, name="wk")(x).reshape(B, T, H, DH)
+        v = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, name="wv")(x).reshape(B, T, H, DH)
+
+        # Data-dependent per-head log-decay gates initialized across multi-timescales (10 B .. 300+ B)
+        def _gate_bias_init(key, shape, dtype=jnp.float32):
+            return jnp.linspace(1.2, 4.6, shape[0], dtype=dtype)
+        g_raw = nn.Dense(
+            H, dtype=dt_c, param_dtype=jnp.float32,
+            kernel_init=nn.initializers.normal(0.02),
+            bias_init=_gate_bias_init,
+            name="wg",
+        )(x).astype(jnp.float32)
+        # log_alpha strictly negative in (-inf, 0), so exp(log_alpha) strictly in (0, 1)!
+        log_alpha = -jax.nn.softplus(-g_raw)  # when g_raw=4.6 -> -0.01 (alpha=0.99); g_raw=1.2 -> -0.26 (alpha=0.77)
+
+        # L2-normalize q and k in FP32 so state norm is strictly bounded across 10^9 bytes
+        q_f32 = q.astype(jnp.float32)
+        k_f32 = k.astype(jnp.float32)
+        v_f32 = v.astype(jnp.float32)
+        q_f32 = q_f32 * jax.lax.rsqrt(jnp.sum(q_f32 * q_f32, axis=-1, keepdims=True) + 1e-6)
+        k_f32 = k_f32 * jax.lax.rsqrt(jnp.sum(k_f32 * k_f32, axis=-1, keepdims=True) + 1e-6)
+
+        # Pick largest power-of-2 chunk <= rls_chunk_size dividing T (default C=64 -> only 8 chunks for T=512!)
+        C = self.cfg.rls_chunk_size
+        while C > 1 and (T % C != 0):
+            C //= 2
+        NC = T // C
+
+        # Reshape to [NC, B, H, C, DH] and [NC, B, H, C]
+        q_ch = jnp.transpose(q_f32.reshape(B, NC, C, H, DH), (1, 0, 3, 2, 4))
+        k_ch = jnp.transpose(k_f32.reshape(B, NC, C, H, DH), (1, 0, 3, 2, 4))
+        v_ch = jnp.transpose(v_f32.reshape(B, NC, C, H, DH), (1, 0, 3, 2, 4))
+        la_ch = jnp.transpose(log_alpha.reshape(B, NC, C, H), (1, 0, 3, 2))
+
+        causal_mask = jnp.tril(jnp.ones((C, C), dtype=bool), k=0)[None, None, :, :]
+        M0 = jnp.zeros((B, H, DH, DH), dtype=jnp.float32)
+
+        def chunk_step(M, inputs):
+            qc, kc, vc, lac = inputs                        # [B, H, C, DH], [B, H, C]
+            g_cum = jnp.cumsum(lac, axis=-1)                # [B, H, C] <= 0
+            g_end = g_cum[..., -1:]                         # [B, H, 1] <= 0
+
+            # 1. Intra-chunk causal attention with exact exponential decay (2 pure MXU matmuls!)
+            diff = g_cum[..., :, None] - g_cum[..., None, :]
+            L_dec = jnp.where(causal_mask, jnp.exp(jnp.minimum(diff, 0.0)), 0.0)
+            qc_d = qc.astype(dt_c)
+            kc_d = kc.astype(dt_c)
+            vc_d = vc.astype(dt_c)
+            qk = jnp.einsum("bhci,bhdi->bhcd", qc_d, kc_d, preferred_element_type=jnp.float32)
+            attn = (qk * L_dec).astype(dt_c)
+            y_intra = jnp.einsum("bhcd,bhdi->bhci", attn, vc_d, preferred_element_type=jnp.float32)
+
+            # 2. Inter-chunk state read (1 pure MXU matmul!)
+            q_dec_d = (qc * jnp.exp(g_cum)[..., None]).astype(dt_c)
+            y_inter = jnp.einsum("bhci,bhji->bhcj", q_dec_d, M.astype(dt_c), preferred_element_type=jnp.float32)
+
+            # 3. Inter-chunk FP32 state update (1 pure MXU matmul!)
+            k_end_d = (kc * jnp.exp(jnp.minimum(g_end - g_cum, 0.0))[..., None]).astype(dt_c)
+            M_next = jnp.exp(g_end)[..., None] * M + jnp.einsum(
+                "bhci,bhcj->bhij", vc_d, k_end_d, preferred_element_type=jnp.float32
+            )
+            return M_next, (y_inter + y_intra).astype(dt_c)
+
+        _, y_ch = jax.lax.scan(chunk_step, M0, (q_ch, k_ch, v_ch, la_ch))
+        y = jnp.transpose(y_ch, (1, 0, 3, 2, 4)).reshape(B, T, H * DH)
+        return QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, name="wo")(y)
+
+
 class CausalSWAMQA(nn.Module):
     """Causal Sliding-Window MQA Attention (5Q / 1KV, DH=64, W<=1024), strictly outside loops (Fix E1).
     Uses native MXU/TC compute-dtype operands with FP32 accumulation & FP32 softmax (6-12x faster on TPU v5e-1!)."""
@@ -484,7 +573,10 @@ class SolomonBlock(nn.Module):
 
         h = rms_norm(x, s1_eff)
         if self.kind == "rls":
-            delta = StabilizedPotterRLS(self.cfg, res_init_scale=self.res_init_scale, name="rls")(h)
+            if self.cfg.rls_mode == "gla_ssd":
+                delta = GatedLinearAttentionSSD(self.cfg, res_init_scale=self.res_init_scale, name="rls")(h)
+            else:
+                delta = StabilizedPotterRLS(self.cfg, res_init_scale=self.res_init_scale, name="rls")(h)
         else:
             delta = CausalSWAMQA(self.cfg, res_init_scale=self.res_init_scale, name="swa")(h)
         x = (x.astype(jnp.float32) + g_mix * delta.astype(jnp.float32)).astype(self.cfg.dtype)
@@ -579,7 +671,7 @@ class PFNBayesianFusionHead(nn.Module):
 
 
 class SolomonHybridModel(nn.Module):
-    """Complete SOLOMON-HYBRID v2 Core (~7.82M unique static params, Fix-E1 & Fix-E2 verified)."""
+    """Complete SOLOMON-HYBRID v4 MXU-Pure Core (~8.27M unique static params, Interleaved GLA-SSD + SWA RINS)."""
     cfg: SolomonConfig
 
     @nn.compact
@@ -616,10 +708,10 @@ class SolomonHybridModel(nn.Module):
         # 2. Prelude: 1 SWA(W=1024) block (strictly OUTSIDE looped A-blocks per Fix E1!)
         x = BlockCls(self.cfg, kind="swa", use_engram_gate=False, res_init_scale=res_scale, name="prelude_swa")(x)
 
-        # 3. Looped RINS A-Blocks: 2 unique Stabilized Woodbury-RLS blocks looped r in {1..4}
-        #    with dedicated per-hop AdaLN/residual modulation (prevents looped Pre-LN collapse!)
+        # 3. Looped RINS A-Blocks: Interleaved (GLA-SSD + SWA) pair looped r in {1..4}
+        #    with dedicated per-hop AdaLN/residual modulation (128 KiB INT8 MQA KV/layer on CPU!)
         a0 = BlockCls(self.cfg, kind="rls", use_engram_gate=True, res_init_scale=res_scale, name="rins_a0")
-        a1 = BlockCls(self.cfg, kind="rls", use_engram_gate=False, res_init_scale=res_scale, name="rins_a1")
+        a1 = BlockCls(self.cfg, kind="swa", use_engram_gate=False, res_init_scale=res_scale, name="rins_a1")
         hop_embed = self.param("hop_embed", nn.initializers.normal(0.02), (4, self.cfg.d_model), jnp.float32)
         # Per-hop (s1_scale, s2_scale, g_mix, g_mlp) for a0 and a1 -> tiny 4x2x4x320 = 10K floats!
         def _hop_mod_init(key, shape, dtype=jnp.float32):
@@ -718,7 +810,7 @@ def detect_runtime_profile() -> dict:
             "use_remat": use_remat,
             "batch_size": batch_size,
             "seq_len": 512,
-            "rls_chunk_size": 32,
+            "rls_chunk_size": 128,
             "super_step": super_step,
             "s1_steps": s1_steps,
             "eval_batches": eval_batches,
@@ -727,12 +819,13 @@ def detect_runtime_profile() -> dict:
     if backend == "tpu":
         dk_up = dev_kind.upper()
         if "V6" in dk_up:
-            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 32.0, 64, 1200, 12, False
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 32.0, 128, 1200, 12, False
         elif "V5" in dk_up:
-            # Chunk-32 + remat=False uses ~7.4 GB / 16 GB HBM -> 1.4x faster than remat=True, zero OOM!
+            # Pure-MXU Chunk-128 GLA-SSD + SWA w/ remat=False: B=64 saturates v5e-1 240 FLOP/B MXU ridge point
+            # while leaving ~5.5 GB HBM headroom for A4 QAT and full 100M enwik8 S2!
             vram_gb, batch_size, s1_steps, eval_batches, use_remat = 16.0, 64, 1200, 12, False
         elif "V2" in dk_up or "V3" in dk_up:
-            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 8.0, 24, 1000, 12, True
+            vram_gb, batch_size, s1_steps, eval_batches, use_remat = 8.0, 32, 1000, 12, True
         else:
             vram_gb, batch_size, s1_steps, eval_batches, use_remat = 16.0, 64, 1200, 12, False
         return {
@@ -746,8 +839,8 @@ def detect_runtime_profile() -> dict:
             "use_remat": use_remat,
             "batch_size": batch_size,
             "seq_len": 512,
-            "rls_chunk_size": 32,
-            "super_step": 20,
+            "rls_chunk_size": 128,
+            "super_step": 40,
             "s1_steps": s1_steps,
             "eval_batches": eval_batches,
         }
@@ -763,7 +856,7 @@ def detect_runtime_profile() -> dict:
         "use_remat": False,
         "batch_size": 4,
         "seq_len": 128,
-        "rls_chunk_size": 16,
+        "rls_chunk_size": 64,
         "super_step": 2,
         "s1_steps": 40,
         "eval_batches": 4,

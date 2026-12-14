@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import optax
 
 from solomon_jax_model import (
+    GatedLinearAttentionSSD,
     ReluSqMLP,
     SolomonConfig,
     SolomonHybridModel,
@@ -63,7 +64,7 @@ def run_two_steps(cfg: SolomonConfig, loss_scale: float, dummy_x, dummy_y, dummy
 
 def main():
     print("=" * 78, flush=True)
-    print("SOLOMON-HYBRID v2 PRE-FLIGHT VERIFICATION (CAUSALITY + SPD + BF16/FP16 + RD-QAT)", flush=True)
+    print("SOLOMON-HYBRID v4 PRE-FLIGHT VERIFICATION (GLA-SSD + CAUSALITY + BF16/FP16 + RD-QAT)", flush=True)
     print(f"JAX {jax.__version__} | Devices: {jax.devices()}", flush=True)
     print("=" * 78, flush=True)
 
@@ -77,8 +78,26 @@ def main():
     print(f"[T1] B=64 FWHT max_err={fwht_err:.9f} | FNV-1a=0x{h:016x} (C++ match!)", flush=True)
     assert fwht_err == 0.0 and h == 0x09a2b284aa11d00d
 
-    # T2: STRICT CAUSALITY PROOF of Chunk-16 Woodbury-RLS (zero future leakage!)
-    cfg_c16 = SolomonConfig(dtype=jnp.float32, rls_chunk_size=16, use_remat=False, swa_window=64, n_rins_loops=2)
+    # T2a: STRICT CAUSALITY + EXACT C=128 vs C=1 STREAMING PARITY OF GLA-SSD!
+    cfg_g128 = SolomonConfig(dtype=jnp.float32, rls_mode="gla_ssd", rls_chunk_size=128, use_remat=False, swa_window=256)
+    cfg_g1   = SolomonConfig(dtype=jnp.float32, rls_mode="gla_ssd", rls_chunk_size=1,   use_remat=False, swa_window=256)
+    gla128 = GatedLinearAttentionSSD(cfg_g128)
+    gla1   = GatedLinearAttentionSSD(cfg_g1)
+    x_g = jax.random.normal(jax.random.PRNGKey(11), (2, 256, cfg_g128.d_model), dtype=jnp.float32)
+    gp = gla128.init(jax.random.PRNGKey(12), x_g)["params"]
+    yg128 = gla128.apply({"params": gp}, x_g)
+    yg1   = gla1.apply({"params": gp}, x_g)
+    gla_diff = float(jnp.max(jnp.abs(yg128 - yg1)))
+    assert gla_diff < 1e-5, f"GLA-SSD C=128 vs C=1 mismatch: {gla_diff}"
+    for t_mut in (63, 128, 197):
+        x_mut = x_g.at[:, t_mut:, :].set(x_g[:, t_mut:, :] + 7.0)
+        y_mut = gla128.apply({"params": gp}, x_mut)
+        leak = float(jnp.max(jnp.abs(y_mut[:, :t_mut, :] - yg128[:, :t_mut, :])))
+        assert leak == 0.0, f"GLA-SSD future leak at t={t_mut}: {leak}"
+    print(f"[T2a] GLA-SSD C=128 STRICT CAUSALITY (t=63,128,197): max_leak=0.0 | EXACT C=128 vs C=1 max_diff={gla_diff:.2e} (PASS!)", flush=True)
+
+    # T2b: STRICT CAUSALITY PROOF of Chunk-16 Woodbury-RLS (zero future leakage!)
+    cfg_c16 = SolomonConfig(dtype=jnp.float32, rls_mode="woodbury", rls_chunk_size=16, n_rls_heads=4, d_rls_head=48, use_remat=False, swa_window=64, n_rins_loops=2)
     rls_c16 = StabilizedPotterRLS(cfg_c16)
     x_rand = jax.random.normal(jax.random.PRNGKey(7), (2, 48, cfg_c16.d_model), dtype=jnp.float32)
     rls_p = rls_c16.init(jax.random.PRNGKey(8), x_rand)["params"]
@@ -90,10 +109,10 @@ def main():
         leak_same_tok_v = float(jnp.max(jnp.abs(y_mut[:, t_mut, :] - y_base[:, t_mut, :])))
         assert leak_prefix < 1e-6, f"FUTURE LEAKAGE detected before t={t_mut}: {leak_prefix}"
         assert leak_same_tok_v > 1e-4, f"Output didn't depend on q_t at t={t_mut}!"
-    print("[T2] Chunk-16 Woodbury-RLS STRICT CAUSALITY (t=16, 23, 35): max_leak=0.000000 (100% PASS!)", flush=True)
+    print("[T2b] Chunk-16 Woodbury-RLS STRICT CAUSALITY (t=16, 23, 35): max_leak=0.000000 (100% PASS!)", flush=True)
 
     # T3: Chunk-16 vs Sequential C=1 correlation + Adversarial Rank-Deficient Block-Woodbury SPD check
-    cfg_c1 = SolomonConfig(dtype=jnp.float32, rls_chunk_size=1, use_remat=False, swa_window=64, n_rins_loops=2)
+    cfg_c1 = SolomonConfig(dtype=jnp.float32, rls_mode="woodbury", rls_chunk_size=1, n_rls_heads=4, d_rls_head=48, use_remat=False, swa_window=64, n_rins_loops=2)
     rls_c1 = StabilizedPotterRLS(cfg_c1)
     y_seq = rls_c1.apply({"params": rls_p}, x_rand)
     corr = float(np.corrcoef(np.asarray(y_base).ravel(), np.asarray(y_seq).ravel())[0, 1])
