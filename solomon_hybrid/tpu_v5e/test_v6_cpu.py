@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-SOLOMON-HYBRID v6 Pre-Flight Mathematical Verification Suite (CPU JAX).
-Verifies EVERY v6 invariant BEFORE running on TPU v5e-1 / GPU:
+SOLOMON-HYBRID v6.1 Pre-Flight Mathematical Verification Suite (CPU JAX).
+Verifies EVERY v6.1 invariant BEFORE running on TPU v5e-1 / GPU:
   T1: B=64 FWHT involution & exact C++ parity (0x09a2b284aa11d00d)
   T2: GLA-SSD (H=6, DH=64) C=128 vs C=1 exact streaming parity (max_diff < 1e-5)
-  T3: FULL 15.6M BPE-4096 MODEL STRICT CAUSALITY (mutates BOTH tok_ids & hf_u16 at t=15,32,47 -> max_leak == 0.0!)
-  T4: Tied FWHT-64 W6A7 Coverage (>=98.5%!), Exact Param Count (~15.6M), & BF16 step0 -> step1 drop
+  T3: FULL 15.88M BPE-4096 MODEL STRICT CAUSALITY (mutates BOTH tok_ids & hf_u16 -> max_leak == 0.0!)
+  T4: Tied FWHT-64 W6A7 Coverage (>=98.5%!), Exact Param Count (~15.88M), & BF16 step0 -> step1 drop
   T5: NVIDIA T4 FP16 Mode (loss_scale=1024 + remat + ReLU^2 overflow guard)
   T6: Active-Sigma RD-QAT + Zero-Alloc 5-Index Scatter-Add Gradient Proof (bayes_gates grad > 0 & rate drops!)
+  T7: EXACT FULL-MODEL STREAMING EQUIVALENCE (single 128-tok window vs 2x64 AND 4x32 carried SWA-KV + GLA-M!)
+      + per-lane state reset causality proof (zero leak on lane 0!)
+  T8: Streaming Gradients across ALL 3 Remat Policies (none / swa_remat / full_remat) + Zero-Recompile
+      Dynamic LR Injection + AdaptivePlateauController Complete State-Machine Proof!
 """
 import time
 import numpy as np
@@ -17,20 +21,22 @@ import optax
 
 from solomon_v6_model import (
     GatedLinearAttentionSSD,
-    ReluSqMLP,
     SolomonV6Config,
     SolomonV6Model,
     compute_w6_rate_bpp,
     count_params,
     fwht64_last_axis,
+    init_stream_state,
+    reset_stream_state_where,
 )
+from run_v6_breakthrough import AdaptivePlateauController
 
 
 def main():
-    print("=" * 84, flush=True)
-    print("SOLOMON-HYBRID v6 PRE-FLIGHT VERIFICATION (BPE-4096 + 15.6M + SCATTER-PFN + W6A7)", flush=True)
+    print("=" * 88, flush=True)
+    print("SOLOMON-HYBRID v6.1 PRE-FLIGHT VERIFICATION (STREAMING + PLATEAU + 15.88M + W6A7)", flush=True)
     print(f"JAX {jax.__version__} | Devices: {jax.devices()}", flush=True)
-    print("=" * 84, flush=True)
+    print("=" * 88, flush=True)
 
     # T1: Exact B=64 FWHT parity
     v_np = np.array([((i * 17) % 31 - 15) * 0.25 for i in range(64)], dtype=np.float32)
@@ -43,8 +49,8 @@ def main():
     assert fwht_err == 0.0 and h == 0x09a2b284aa11d00d
 
     # T2: GLA-SSD (H=6, DH=64) C=128 vs C=1 exact streaming parity
-    cfg128 = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=128, swa_window=256)
-    cfg1 = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=1, swa_window=256)
+    cfg128 = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=128, swa_window=256, swa_cache_len=256)
+    cfg1 = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=1, swa_window=256, swa_cache_len=256)
     g128, g1 = GatedLinearAttentionSSD(cfg128), GatedLinearAttentionSSD(cfg1)
     xg = jax.random.normal(jax.random.PRNGKey(11), (2, 256, cfg128.d_model), dtype=jnp.float32)
     gp = g128.init(jax.random.PRNGKey(12), xg)["params"]
@@ -52,8 +58,8 @@ def main():
     assert diff_gla < 1e-5, f"GLA-SSD C=128 vs C=1 mismatch: {diff_gla}"
     print(f"[T2] GLA-SSD (H=6, DH=64) C=128 vs C=1 exact streaming parity: max_diff={diff_gla:.2e} (PASS!)", flush=True)
 
-    # T3: FULL 15.6M MODEL STRICT CAUSALITY (mutates BOTH tok_ids & hf_u16 -> max_leak == 0.0!)
-    cfg_c = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, use_remat=False)
+    # T3: FULL 15.88M MODEL STRICT CAUSALITY (mutates BOTH tok_ids & hf_u16 -> max_leak == 0.0!)
+    cfg_c = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, use_remat=False)
     mod_c = SolomonV6Model(cfg_c)
     x_c = jax.random.randint(jax.random.PRNGKey(21), (2, 64), 0, 4096, dtype=jnp.int32)
     hf_c = jax.random.randint(jax.random.PRNGKey(22), (2, 64, 16), 0, 4096, dtype=jnp.uint16)
@@ -70,7 +76,7 @@ def main():
         max_leak = max(max_leak, leak)
         assert leak < 1e-6, f"FUTURE LEAKAGE at t={t_mut}: {leak}"
         assert dep > 1e-4, f"Model ignored current input at t={t_mut}!"
-    print(f"[T3] FULL 15.6M BPE-4096 MODEL STRICT CAUSALITY (t=15,32,47): max_leak={max_leak:.1e} (100% PASS!)", flush=True)
+    print(f"[T3] FULL 15.88M BPE-4096 MODEL STRICT CAUSALITY (t=15,32,47): max_leak={max_leak:.1e} (100% PASS!)", flush=True)
 
     # T4: Exact Param Count, >=98.5% W6 Coverage, & BF16 Training Steps
     n_params = count_params(cp)
@@ -80,7 +86,7 @@ def main():
     assert 14_500_000 <= n_params <= 16_800_000, f"Unexpected param count: {n_params}"
     assert w6_cov >= 98.5, f"Too many unquantized fp16 params! w6_cov={w6_cov:.2f}%"
 
-    cfg_bf16 = SolomonV6Config(dtype=jnp.bfloat16, gla_chunk_size=32, swa_window=64, use_remat=False)
+    cfg_bf16 = SolomonV6Config(dtype=jnp.bfloat16, gla_chunk_size=32, swa_window=64, swa_cache_len=64, use_remat=False)
     mod_bf = SolomonV6Model(cfg_bf16)
     y_c = jax.random.randint(jax.random.PRNGKey(24), (2, 64), 0, 4096, dtype=jnp.int32)
     tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1.5e-3, weight_decay=0.02))
@@ -105,7 +111,7 @@ def main():
     assert np.isfinite(float(l1)) and float(l1) < float(l0)
 
     # T5: FP16 T4 Mode + Overflow Guard
-    cfg_fp16 = SolomonV6Config(dtype=jnp.float16, gla_chunk_size=32, swa_window=64, use_remat=True)
+    cfg_fp16 = SolomonV6Config(dtype=jnp.float16, gla_chunk_size=32, swa_window=64, swa_cache_len=64, use_remat=True)
     mod_fp = SolomonV6Model(cfg_fp16)
     os_fp = tx.init(cp)
 
@@ -125,7 +131,7 @@ def main():
     assert np.isfinite(float(fl1)) and float(fl1) < float(fl0)
 
     # T6: Active-Sigma W6A7 RD-QAT + Zero-Alloc 5-Index Scatter-Add Gradient Verification!
-    cfg_q = SolomonV6Config(dtype=jnp.bfloat16, gla_chunk_size=32, swa_window=64, use_w6a7_qat=True, use_remat=True)
+    cfg_q = SolomonV6Config(dtype=jnp.bfloat16, gla_chunk_size=32, swa_window=64, swa_cache_len=64, use_w6a7_qat=True, use_remat=True)
     mod_q = SolomonV6Model(cfg_q)
     tx_q = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(3e-3, weight_decay=0.02))
     os_q = tx_q.init(p_bf)
@@ -136,7 +142,7 @@ def main():
             lg = mod_q.apply({"params": pr}, x, hf)
             ce = optax.softmax_cross_entropy_with_integer_labels(lg, y).mean() / jnp.log(2.0)
             rb = compute_w6_rate_bpp(pr, cfg_q.w6_step_mult)
-            return ce * 0.347 + 0.30 * rb, (ce, rb)
+            return ce * 0.347 + 0.50 * rb, (ce, rb)
         (_, (ce, rb)), g = jax.value_and_grad(lf, has_aux=True)(p)
         u, nos = tx_q.update(g, os_s, p)
         gate_gn = optax.global_norm(g["pfn_head"]["bayes_gates"])
@@ -152,7 +158,110 @@ def main():
         flush=True,
     )
     assert np.isfinite(float(ceq)) and float(rnow) < r0 and float(g_gate) > 0.0
-    print("\nALL 6 SOLOMON-HYBRID v6 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
+
+    # T7: EXACT FULL 8-LAYER STREAMING EQUIVALENCE (Single 128-tok vs 2x64 AND 4x32 carried SWA-KV + GLA-M!)
+    cfg_st = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, use_remat=False)
+    mod_st = SolomonV6Model(cfg_st)
+    x_long = jax.random.randint(jax.random.PRNGKey(71), (2, 128), 0, 4096, dtype=jnp.int32)
+    hf_long = jax.random.randint(jax.random.PRNGKey(72), (2, 128, 16), 0, 4096, dtype=jnp.uint16)
+    lg_full = mod_st.apply({"params": cp}, x_long, hf_long)
+
+    # 2 x 64 chunks (T == W_cache)
+    st = init_stream_state(cfg_st, 2)
+    lg_a, st = mod_st.apply({"params": cp}, x_long[:, :64], hf_long[:, :64], st, False, True)
+    lg_b, st = mod_st.apply({"params": cp}, x_long[:, 64:], hf_long[:, 64:], st, False, True)
+    diff_2x64 = float(jnp.max(jnp.abs(jnp.concatenate([lg_a, lg_b], axis=1) - lg_full)))
+
+    # 4 x 32 chunks (T < W_cache, tests partial cache shifting!)
+    st4 = init_stream_state(cfg_st, 2)
+    outs4 = []
+    for k in range(4):
+        lg_k, st4 = mod_st.apply({"params": cp}, x_long[:, k*32:(k+1)*32], hf_long[:, k*32:(k+1)*32], st4, False, True)
+        outs4.append(lg_k)
+    diff_4x32 = float(jnp.max(jnp.abs(jnp.concatenate(outs4, axis=1) - lg_full)))
+
+    # Per-lane reset proof: reset lane 0 only -> lane 0 matches cold-start, lane 1 matches full-stream!
+    st_warm = init_stream_state(cfg_st, 2)
+    _, st_warm = mod_st.apply({"params": cp}, x_long[:, :64], hf_long[:, :64], st_warm, False, True)
+    st_masked = reset_stream_state_where(st_warm, jnp.array([True, False]))
+    lg_masked, _ = mod_st.apply({"params": cp}, x_long[:, 64:], hf_long[:, 64:], st_masked, False, True)
+    lg_cold_second = mod_st.apply({"params": cp}, x_long[:, 64:], hf_long[:, 64:])
+    diff_lane0_reset = float(jnp.max(jnp.abs(lg_masked[0] - lg_cold_second[0])))
+    diff_lane1_warm = float(jnp.max(jnp.abs(lg_masked[1] - lg_full[1, 64:])))
+    print(
+        f"[T7] EXACT 8L STREAMING PARITY: 2x64 diff={diff_2x64:.2e} | 4x32 diff={diff_4x32:.2e} | "
+        f"lane0-reset={diff_lane0_reset:.2e}, lane1-warm={diff_lane1_warm:.2e} (EXACT PASS!)",
+        flush=True,
+    )
+    assert diff_2x64 < 1e-4 and diff_4x32 < 1e-4 and diff_lane0_reset < 1e-4 and diff_lane1_warm < 1e-4
+
+    # T8: Streaming Grads across ALL 3 Remat Policies + Zero-Recompile Dynamic LR + Plateau Controller Proof!
+    st_grad = init_stream_state(cfg_bf16, 2)
+    grad_norms = {}
+    for label, r_full, r_swa in (("none", False, False), ("swa_remat", False, True), ("full_remat", True, False)):
+        cfg_r = SolomonV6Config(
+            dtype=jnp.bfloat16, gla_chunk_size=32, swa_window=64, swa_cache_len=64,
+            use_w6a7_qat=True, use_remat=r_full, use_swa_remat=r_swa,
+        )
+        mod_r = SolomonV6Model(cfg_r)
+        def _lf(pr):
+            lg, nst = mod_r.apply({"params": pr}, x_c, hf_c, st_grad, False, True)
+            ce = optax.softmax_cross_entropy_with_integer_labels(lg, y_c).mean() / jnp.log(2.0)
+            return ce, jax.lax.stop_gradient(nst)
+        (lv, _), gr = jax.value_and_grad(_lf, has_aux=True)(cp)
+        gn_r = float(optax.global_norm(gr))
+        assert np.isfinite(float(lv)) and np.isfinite(gn_r) and gn_r > 0.0
+        grad_norms[label] = gn_r
+
+    # Dynamic LR injection with optax.inject_hyperparams (zero recompilation!)
+    tx_dyn = optax.chain(
+        optax.clip_by_global_norm(1.0),
+        optax.inject_hyperparams(optax.adamw)(learning_rate=1.5e-3, weight_decay=0.02),
+    )
+    os_dyn = tx_dyn.init(cp)
+    @jax.jit
+    def dyn_update(p, ost, g, lr_scalar):
+        new_hp = dict(ost[1].hyperparams)
+        new_hp["learning_rate"] = lr_scalar
+        ost_lr = (ost[0], ost[1]._replace(hyperparams=new_hp))
+        u, nos = tx_dyn.update(g, ost_lr, p)
+        return optax.apply_updates(p, u), nos, optax.global_norm(u)
+    dummy_g = jax.tree_util.tree_map(lambda v: jnp.ones_like(v) * 1e-3, cp)
+    _, os_d1, un1 = dyn_update(cp, os_dyn, dummy_g, jnp.float32(1.5e-3))
+    _, _, un2 = dyn_update(cp, os_dyn, dummy_g, jnp.float32(7.5e-4))
+    lr_ratio = float(un1) / max(1e-12, float(un2))
+    assert 1.95 <= lr_ratio <= 2.05, f"Dynamic LR halving did not scale update by 2x! ratio={lr_ratio}"
+
+    # AdaptivePlateauController exhaustive edge-case proof
+    ctrl = AdaptivePlateauController(initial_lr=1.5e-3, min_delta=0.0020, lr_patience=2, stop_patience=4, min_lr=1.5e-5)
+    d1 = ctrl.step(1, 1.5000)
+    assert d1.improved_strict and d1.improved_significant and d1.no_improve_count == 0 and not d1.lr_halved
+    # Sub-threshold win on 1/4: MUST save as new strict best AND register 1/4!
+    d2 = ctrl.step(2, 1.4990)
+    assert d2.improved_strict and (not d2.improved_significant) and d2.no_improve_count == 1 and ctrl.best_epoch == 2
+    # Sub-threshold win on 2/4: MUST save as new strict best AND halve LR!
+    d3 = ctrl.step(3, 1.4985)
+    assert d3.improved_strict and (not d3.improved_significant) and d3.no_improve_count == 2 and d3.lr_halved
+    assert abs(d3.new_lr - 7.5e-4) < 1e-12 and ctrl.best_epoch == 3
+    # Significant drop after halving: MUST reset patience to 0/4!
+    d4 = ctrl.step(4, 1.4900)
+    assert d4.improved_strict and d4.improved_significant and d4.no_improve_count == 0 and ctrl.best_epoch == 4
+    # Now 4 consecutive under-threshold / stalling epochs, with a tiny win on the VERY LAST (4/4) epoch!
+    d5 = ctrl.step(5, 1.4895)  # 1/4 minimal win
+    assert d5.improved_strict and d5.no_improve_count == 1 and ctrl.best_epoch == 5
+    d6 = ctrl.step(6, 1.4892)  # 2/4 minimal win -> LR halved to 3.75e-4!
+    assert d6.improved_strict and d6.lr_halved and abs(d6.new_lr - 3.75e-4) < 1e-12 and ctrl.best_epoch == 6
+    d7 = ctrl.step(7, 1.4910)  # 3/4 slight regression -> MUST NOT overwrite best!
+    assert (not d7.improved_strict) and d7.no_improve_count == 3 and ctrl.best_epoch == 6
+    d8 = ctrl.step(8, 1.4888)  # 4/4 minimal win (1.4900 - 1.4888 = 0.0012 < 0.0020) -> STOP & KEEP EPOCH 8 AS BEST!
+    assert d8.improved_strict and d8.should_stop and d8.no_improve_count == 4 and ctrl.best_epoch == 8 and abs(ctrl.best_strict - 1.4888) < 1e-9
+
+    print(
+        f"[T8] Streaming Grads (none={grad_norms['none']:.2f}, swa_rem={grad_norms['swa_remat']:.2f}, full_rem={grad_norms['full_remat']:.2f}) | "
+        f"DynLR ratio={lr_ratio:.3f} (2.000x!) | Plateau Controller 8/8 edge cases PASS!",
+        flush=True,
+    )
+    print("\nALL 8 SOLOMON-HYBRID v6.1 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
 
 
 if __name__ == "__main__":

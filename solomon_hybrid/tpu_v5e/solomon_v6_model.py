@@ -1,26 +1,25 @@
 """
-SOLOMON-HYBRID v6 ("Pure Bitter-Lesson BPE-4096 + Deep 15.6M Non-Looped MXU Core")
+SOLOMON-HYBRID v6.1 ("Pure Bitter-Lesson BPE-4096 + Deep 15.6M Non-Looped Streaming MXU Core")
 in Pure JAX / Flax Linen (GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1 Native).
 
-v6 Breakthrough Architecture (Directly engineered from v5 Stage S2 empirical kills):
+v6.1 Breakthrough Architecture (Zero-Cold-Start Exact Streaming + Deep 15.88M Non-Looped Core):
   1. Pure Bitter-Lesson Lossless BPE-4096 (r = 2.884 raw B/tok on enwik8, ZERO human/Wiki regexes):
-     Eliminates v5's fixed r=4 right-shift lag & 4-phase word-slicing completely! Every single layer
-     sees the exact previous token directly, with T=512 tokens = ~1,477 raw bytes context (T=768 -> ~2,215 B).
-  2. Deep Non-Looped 8-Layer Unique Core (~15.6M unique params; RINS 3-loop KILLED after v5 proved -0.00067 bpb!):
-     D=384, D_MLP=1536, H=6, DH=64 (100% 128-aligned TPU MXU & 64-aligned FWHT-64!).
-     Exact topology: (SWA, GLA+Engram, SWA, GLA+Engram, SWA, GLA+Engram, SWA, SWA) = 5 MQA-SWA + 3 Chunk-128 GLA-SSD.
-  3. 99.5% FWHT-64 + Sparsity-Invariant Active-Sigma W6A7 Coverage (Targeting ~1.50-1.65 bpp = ~2.9-3.2 MB/copy!):
-     Even tied tok_emb/lm_head (384x4096), ram_tok_emb (64x4096), Engram gates (256x384), and PFN layers
-     are 100% 64-aligned for B=64 FWHT + Active-Sigma W6A7 quantization!
-  4. Token-Level 5-Way BAYES-RAM Fusion with Zero-Allocation Scatter-Add Logit Residual:
-     Direct in-place .at[b, t, id].add(...) onto 5 exact predicted tokens (s1, s2, s3, s_skip, mpred)
-     avoiding 2.68 GB of wasted one_hot tensors, with V=4096-calibrated 24.0*tanh(x/24.0) softcap!
+     Eliminates fixed byte-chunk right-shift lag & 4-phase word-slicing completely! Every layer sees the exact
+     previous token directly, with T=512 tokens = ~1,477 raw bytes context per step.
+  2. Exact Zero-Cold-Start Streaming State Carry Across Windows (100% Mathematically Equivalent to Infinite Sequence!):
+     - 5 MQA-SWA layers carry exact unrotated (K_prev, V_prev, valid_prev) caches (W=512 tok = ~1.48 KB; 42 MB @ B=64!)
+       with translation-invariant relative RoPE so every token attends to its exact full 512-token window!
+     - 3 Chunk-128 GLA-SSD layers carry exact FP32 recurrent state M [B, 6, 64, 64] (18.9 MB @ B=64!) across the
+       entire 1.56 MB stream with ZERO window-boundary resets (exact continuous infinite-horizon recurrence!).
+  3. 99.87% FWHT-64 + Sparsity-Invariant Active-Sigma W6A7 Coverage:
+     Tied tok_emb/lm_head (384x4096), ram_tok_emb (64x4096), Engram gates (256x384), and PFN layers are 64-aligned.
+  4. Token-Level 5-Way BAYES-RAM Fusion with Zero-Allocation Scatter-Add Logit Residual + 24.0 softcap.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -47,14 +46,43 @@ class SolomonV6Config:
     d_head: int = 64
     layer_pattern: Tuple[str, ...] = ("swa", "gla", "swa", "gla", "swa", "gla", "swa", "swa")
     gla_chunk_size: int = 128   # Exact 128-lane TPU v5e MXU tile alignment (4 chunks for T=512)
-    swa_window: int = 512       # 512 BPE tokens (~1,477 raw bytes); scales cleanly to 768 (~2,215 B)
+    swa_window: int = 512       # 512 BPE tokens (~1,477 raw bytes) exact causal window
+    swa_cache_len: int = 512    # Carried MQA KV cache length for zero-cold-start streaming (exact when == swa_window)
     ram_emb_dim: int = 64       # Exact 64-aligned so ram_tok_emb (64x4096) also gets FWHT-64 W6 packing!
     mem_proj_dim: int = 256     # Exact 64-aligned compressed RAM feature width for Engram & PFN
     pfn_dim: int = 256          # Exact 64-aligned PFN width
     use_w6a7_qat: bool = False
-    w6_step_mult: float = 0.48  # Sparsity-invariant active-sigma W6 step -> ~1.50-1.65 bpp (~2.9-3.2 MB/copy!)
-    use_remat: bool = False
+    w6_step_mult: float = 0.48  # Sparsity-invariant active-sigma W6 step
+    use_remat: bool = False     # Full block rematerialization
+    use_swa_remat: bool = False # Lightweight SWA-attention-only remat (~4% FLOPs, saves ~2.5 GB HBM!)
     dtype: jnp.dtype = jnp.bfloat16
+
+
+def init_stream_state(cfg: SolomonV6Config, batch_size: int) -> Tuple[Any, ...]:
+    """Allocate zero-initialized per-layer exact streaming state (61 MB total for B=64, W=512):
+      - 'swa' layer: (k_prev [B, W_cache, DH], v_prev [B, W_cache, DH], valid_prev [B] int32)
+      - 'gla' layer: M [B, H, DH, DH] float32
+    """
+    states = []
+    w_cache = cfg.swa_cache_len
+    for kind in cfg.layer_pattern:
+        if kind == "gla":
+            states.append(jnp.zeros((batch_size, cfg.n_heads, cfg.d_head, cfg.d_head), dtype=jnp.float32))
+        else:
+            states.append((
+                jnp.zeros((batch_size, w_cache, cfg.d_head), dtype=cfg.dtype),
+                jnp.zeros((batch_size, w_cache, cfg.d_head), dtype=cfg.dtype),
+                jnp.zeros((batch_size,), dtype=jnp.int32),
+            ))
+    return tuple(states)
+
+
+def reset_stream_state_where(stream_state: Tuple[Any, ...], reset_mask: jnp.ndarray) -> Tuple[Any, ...]:
+    """Zero out streaming state for lanes where reset_mask[b] == True (e.g. stream wrap or lane-0 warmup)."""
+    def _mask_leaf(leaf: jnp.ndarray) -> jnp.ndarray:
+        b_mask = reset_mask.reshape((reset_mask.shape[0],) + (1,) * (leaf.ndim - 1))
+        return jnp.where(b_mask, jnp.zeros_like(leaf), leaf)
+    return jax.tree_util.tree_map(_mask_leaf, stream_state)
 
 
 def rms_norm(x: jnp.ndarray, scale: Optional[jnp.ndarray] = None, eps: float = 1e-6) -> jnp.ndarray:
@@ -165,12 +193,17 @@ class QLinear(nn.Module):
 
 class GatedLinearAttentionSSD(nn.Module):
     """100% Pure-MXU Chunk-128 Gated Linear Attention / State-Space Duality (H=6, DH=64).
-    Exact CPU streaming recurrence M_t = alpha_t M_{t-1} + v_t k_t^T (only 96 KiB FP32 state/layer!)."""
+    Exact CPU/TPU streaming recurrence M_t = alpha_t M_{t-1} + v_t k_t^T (only 96 KiB FP32 state/layer!)."""
     cfg: SolomonV6Config
     res_init_scale: float = 0.25
 
     @nn.compact
-    def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+    def __call__(
+        self,
+        x: jnp.ndarray,
+        init_state: Optional[jnp.ndarray] = None,
+        return_state: bool = False,
+    ):
         B, T, D = x.shape
         H = self.cfg.n_heads
         DH = self.cfg.d_head
@@ -207,7 +240,7 @@ class GatedLinearAttentionSSD(nn.Module):
         la_ch = jnp.transpose(log_alpha.reshape(B, NC, C, H), (1, 0, 3, 2))
 
         causal_mask = jnp.tril(jnp.ones((C, C), dtype=bool), k=0)[None, None, :, :]
-        M0 = jnp.zeros((B, H, DH, DH), dtype=jnp.float32)
+        M0 = jnp.zeros((B, H, DH, DH), dtype=jnp.float32) if init_state is None else init_state.astype(jnp.float32)
 
         def chunk_step(M, inputs):
             qc, kc, vc, lac = inputs
@@ -229,22 +262,32 @@ class GatedLinearAttentionSSD(nn.Module):
             )
             return M_next, (y_inter + y_intra).astype(dt_c)
 
-        _, y_ch = jax.lax.scan(chunk_step, M0, (q_ch, k_ch, v_ch, la_ch))
+        M_final, y_ch = jax.lax.scan(chunk_step, M0, (q_ch, k_ch, v_ch, la_ch))
         y = jnp.transpose(y_ch, (1, 0, 3, 2, 4)).reshape(B, T, H * DH)
-        return QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(y)
+        out = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(y)
+        if return_state:
+            return out, M_final
+        return out
 
 
 class CausalSWAMQA(nn.Module):
-    """Causal Sliding-Window MQA Attention (6Q / 1KV, DH=64 -> 128 KiB INT8 KV cache/layer on CPU!)."""
+    """Causal Sliding-Window MQA Attention (6Q / 1KV, DH=64 -> 128 KiB INT8 KV cache/layer on CPU!).
+    Supports exact zero-cold-start streaming via carried unrotated (k_prev, v_prev, valid_prev) + relative RoPE."""
     cfg: SolomonV6Config
     res_init_scale: float = 0.25
 
     @nn.compact
-    def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+    def __call__(
+        self,
+        x: jnp.ndarray,
+        kv_cache: Optional[Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]] = None,
+        return_state: bool = False,
+    ):
         B, T, D = x.shape
         NH = self.cfg.n_heads
         DH = self.cfg.d_head
         dt_c = self.cfg.dtype
+        swa_win = self.cfg.swa_window
 
         q = QLinear(NH * DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wq")(x).reshape(B, T, NH, DH)
         k = QLinear(DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wk")(x)
@@ -254,27 +297,72 @@ class CausalSWAMQA(nn.Module):
             k = ste_quant_a7(k)
             v = ste_quant_a7(v)
 
-        pos = jnp.arange(T, dtype=jnp.float32)
         inv_freq = 1.0 / (10000.0 ** (jnp.arange(0, DH, 2, dtype=jnp.float32) / DH))
-        angles = pos[:, None] * inv_freq[None, :]
-        cos, sin = jnp.cos(angles)[None, :, :], jnp.sin(angles)[None, :, :]
 
-        def apply_rope(t_in):
+        def _apply_rope(t_in, pos_vec):
+            angles = pos_vec[:, None] * inv_freq[None, :]
+            cos = jnp.cos(angles)[None, :, :]
+            sin = jnp.sin(angles)[None, :, :]
             t_f = t_in.astype(jnp.float32)
             t1, t2 = t_f[..., 0::2], t_f[..., 1::2]
             c = cos[:, :, None, :] if t_f.ndim == 4 else cos
             s = sin[:, :, None, :] if t_f.ndim == 4 else sin
             return jnp.stack([t1 * c - t2 * s, t1 * s + t2 * c], axis=-1).reshape(t_in.shape).astype(dt_c)
 
-        q, k = apply_rope(q), apply_rope(k)
-        scores = jnp.einsum("bthd,bsd->bhts", q, k, preferred_element_type=jnp.float32) * (1.0 / math.sqrt(DH))
-        idx = jnp.arange(T)
-        dist = idx[:, None] - idx[None, :]
-        mask = (dist >= 0) & (dist < self.cfg.swa_window)
-        scores = jnp.where(mask[None, None, :, :], scores, -1e9)
-        probs = jax.nn.softmax(scores, axis=-1).astype(dt_c)
-        out = jnp.einsum("bhts,bsd->bthd", probs, v, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
-        return QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(out)
+        if kv_cache is None:
+            def _attn_nocache(q_in, k_in, v_in):
+                pos = jnp.arange(T, dtype=jnp.float32)
+                qr, kr = _apply_rope(q_in, pos), _apply_rope(k_in, pos)
+                scores = jnp.einsum("bthd,bsd->bhts", qr, kr, preferred_element_type=jnp.float32) * (1.0 / math.sqrt(DH))
+                idx = jnp.arange(T)
+                dist = idx[:, None] - idx[None, :]
+                mask = (dist >= 0) & (dist < swa_win)
+                scores = jnp.where(mask[None, None, :, :], scores, -1e9)
+                probs = jax.nn.softmax(scores, axis=-1).astype(dt_c)
+                return jnp.einsum("bhts,bsd->bthd", probs, v_in, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
+
+            out = jax.checkpoint(_attn_nocache)(q, k, v) if self.cfg.use_swa_remat else _attn_nocache(q, k, v)
+            proj = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(out)
+            if return_state:
+                w_cache = self.cfg.swa_cache_len
+                if T >= w_cache:
+                    new_k, new_v = k[:, -w_cache:, :], v[:, -w_cache:, :]
+                    new_valid = jnp.full((B,), w_cache, dtype=jnp.int32)
+                else:
+                    pad = jnp.zeros((B, w_cache - T, DH), dtype=dt_c)
+                    new_k = jnp.concatenate([pad, k], axis=1)
+                    new_v = jnp.concatenate([pad, v], axis=1)
+                    new_valid = jnp.full((B,), T, dtype=jnp.int32)
+                return proj, (new_k, new_v, new_valid)
+            return proj
+
+        k_prev, v_prev, valid_prev = kv_cache
+        w_prev = k_prev.shape[1]
+        k_cat = jnp.concatenate([k_prev.astype(dt_c), k], axis=1)
+        v_cat = jnp.concatenate([v_prev.astype(dt_c), v], axis=1)
+
+        def _attn_cached(q_in, kc_in, vc_in, vp_in):
+            pos_k = jnp.arange(w_prev + T, dtype=jnp.float32)
+            pos_q = pos_k[w_prev:]
+            qr = _apply_rope(q_in, pos_q)
+            kr = _apply_rope(kc_in, pos_k)
+            scores = jnp.einsum("bthd,bsd->bhts", qr, kr, preferred_element_type=jnp.float32) * (1.0 / math.sqrt(DH))
+            q_i = jnp.arange(w_prev, w_prev + T, dtype=jnp.int32)
+            k_i = jnp.arange(w_prev + T, dtype=jnp.int32)
+            dist = q_i[:, None] - k_i[None, :]
+            win_mask = (dist >= 0) & (dist < swa_win)
+            valid_mask = k_i[None, :] >= (w_prev - vp_in[:, None])
+            mask = win_mask[None, None, :, :] & valid_mask[:, None, None, :]
+            scores = jnp.where(mask, scores, -1e9)
+            probs = jax.nn.softmax(scores, axis=-1).astype(dt_c)
+            return jnp.einsum("bhts,bsd->bthd", probs, vc_in, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
+
+        out = jax.checkpoint(_attn_cached)(q, k_cat, v_cat, valid_prev) if self.cfg.use_swa_remat else _attn_cached(q, k_cat, v_cat, valid_prev)
+        proj = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(out)
+        if return_state:
+            new_valid = jnp.minimum(w_prev, valid_prev + T).astype(jnp.int32)
+            return proj, (k_cat[:, -w_prev:, :], v_cat[:, -w_prev:, :], new_valid)
+        return proj
 
 
 class ReluSqMLP(nn.Module):
@@ -380,21 +468,36 @@ class SolomonV6Block(nn.Module):
     kind: str  # "swa" or "gla"
     use_engram_gate: bool = False
     res_init_scale: float = 0.25
+    return_state: bool = False
 
     @nn.compact
-    def __call__(self, x: jnp.ndarray, mem_256: Optional[jnp.ndarray] = None) -> jnp.ndarray:
+    def __call__(
+        self,
+        x: jnp.ndarray,
+        mem_256: Optional[jnp.ndarray] = None,
+        layer_state: Optional[Any] = None,
+    ):
         s1 = self.param("rms1", nn.initializers.ones, (self.cfg.d_model,), jnp.float32)
         s2 = self.param("rms2", nn.initializers.ones, (self.cfg.d_model,), jnp.float32)
         h = rms_norm(x, s1)
+        new_state = None
         if self.kind == "gla":
-            delta = GatedLinearAttentionSSD(self.cfg, res_init_scale=self.res_init_scale, name="gla")(h)
+            out = GatedLinearAttentionSSD(self.cfg, res_init_scale=self.res_init_scale, name="gla")(
+                h, init_state=layer_state, return_state=self.return_state
+            )
+            delta, new_state = out if self.return_state else (out, None)
         else:
-            delta = CausalSWAMQA(self.cfg, res_init_scale=self.res_init_scale, name="swa")(h)
+            out = CausalSWAMQA(self.cfg, res_init_scale=self.res_init_scale, name="swa")(
+                h, kv_cache=layer_state, return_state=self.return_state
+            )
+            delta, new_state = out if self.return_state else (out, None)
         x = (x.astype(jnp.float32) + delta.astype(jnp.float32)).astype(self.cfg.dtype)
         if self.use_engram_gate and mem_256 is not None:
             x = EngramContextGate(self.cfg, name="engram")(x, mem_256)
         mlp_delta = ReluSqMLP(self.cfg, res_init_scale=self.res_init_scale, name="mlp")(rms_norm(x, s2))
         x = (x.astype(jnp.float32) + mlp_delta.astype(jnp.float32)).astype(self.cfg.dtype)
+        if self.return_state:
+            return x, new_state
         return x
 
 
@@ -426,7 +529,7 @@ class PFNBayesianTokenHead(nn.Module):
 
 
 class SolomonV6Model(nn.Module):
-    """Complete SOLOMON-HYBRID v6 Deep Non-Looped BPE-4096 Model (~15.6M unique params -> ~3.0 MB @ 1.55 bpp!)."""
+    """Complete SOLOMON-HYBRID v6.1 Deep Non-Looped Streaming BPE-4096 Model (~15.88M unique params)."""
     cfg: SolomonV6Config
 
     @nn.compact
@@ -434,7 +537,9 @@ class SolomonV6Model(nn.Module):
         self,
         tok_ids: jnp.ndarray,
         hf_u16: Optional[jnp.ndarray] = None,
+        stream_state: Optional[Tuple[Any, ...]] = None,
         return_features: bool = False,
+        return_state: bool = False,
     ):
         B, T = tok_ids.shape
         V = self.cfg.vocab_size
@@ -472,12 +577,21 @@ class SolomonV6Model(nn.Module):
         s_in = self.param("rms_in", nn.initializers.ones, (D,), jnp.float32)
         x = rms_norm((x_tok.astype(jnp.float32) + mem_in.astype(jnp.float32)).astype(dt_c), s_in)
 
-        # 3. Deep 8-Layer Unique Interleaved (SWA + GLA-SSD) Backbone (ZERO looping!)
+        # 3. Deep 8-Layer Unique Interleaved (SWA + GLA-SSD) Streaming Backbone (ZERO looping!)
+        new_states = []
         for idx, kind in enumerate(self.cfg.layer_pattern):
             use_eng = (kind == "gla")
-            x = BlockCls(self.cfg, kind=kind, use_engram_gate=use_eng, res_init_scale=res_scale, name=f"layer_{idx}_{kind}")(
-                x, mem_256 if use_eng else None
+            l_st = None if stream_state is None else stream_state[idx]
+            blk = BlockCls(
+                self.cfg, kind=kind, use_engram_gate=use_eng,
+                res_init_scale=res_scale, return_state=return_state,
+                name=f"layer_{idx}_{kind}",
             )
+            if return_state:
+                x, n_st = blk(x, mem_256 if use_eng else None, l_st)
+                new_states.append(n_st)
+            else:
+                x = blk(x, mem_256 if use_eng else None, l_st)
 
         s_out = self.param("rms_out", nn.initializers.ones, (D,), jnp.float32)
         h_out = rms_norm(x, s_out)
@@ -508,8 +622,12 @@ class SolomonV6Model(nn.Module):
 
         # V=4096-calibrated softcap (24.0 avoids clipping confident exact-match probabilities p=0.995!)
         logits = 24.0 * jnp.tanh(logits_f32 / 24.0)
+        if return_features and return_state:
+            return logits, h_final.astype(jnp.float32), tuple(new_states)
         if return_features:
             return logits, h_final.astype(jnp.float32)
+        if return_state:
+            return logits, tuple(new_states)
         return logits
 
 
