@@ -155,31 +155,32 @@ if not os.path.exists("data/enwik8_onion_tfidf.bin"):
 else:
     print("Using cached data/enwik8_onion_tfidf.bin")
 
-# 2. Verified S1a Hierarchical Gasthaus HPYP (Dense o1 + K=16/12/8/4) + ExactSuffix + GLN
-# Emits 16 strictly-causal int16 features per byte (~640 MB for 20M bytes; zero target leakage!)
+# 2. Verified v5 Tier-1 BAYES-RAM (HPYP o1..o16 + Skip-Byte + 8M ExactSuffix + GLN)
+# Emits 16 strictly-causal uint8 features per byte (1.60 GB for ALL 100M bytes; zero target leakage!)
 hpyp_src = r'''
 __HIER_HPYP_SRC__
 '''
-N_EXTRACT = 20_000_000
-if not os.path.exists("data/hpyp_feats.i16") or os.path.getsize("data/hpyp_feats.i16") != N_EXTRACT * 32:
+N_EXTRACT = 100_000_000
+hpyp_file = f"data/hpyp_feats_v5_{N_EXTRACT // 1_000_000}m.u8"
+if not os.path.exists(hpyp_file) or os.path.getsize(hpyp_file) != N_EXTRACT * 16:
     with open("extract_hpyp_hier.cpp", "w") as f:
         f.write(hpyp_src)
-    subprocess.run(["g++", "-O3", "-std=c++20", "extract_hpyp_hier.cpp", "-o", "extract_hpyp_hier"], check=True)
+    subprocess.run(["g++", "-O3", "-std=c++20", "extract_hpyp_hier.cpp", "-o", "extract_hpyp_v5"], check=True)
     subprocess.run(
-        ["./extract_hpyp_hier", str(N_EXTRACT), "data/enwik8_onion_tfidf.bin", "data/hpyp_feats.i16"],
+        ["./extract_hpyp_v5", str(N_EXTRACT), "data/enwik8_onion_tfidf.bin", hpyp_file],
         check=True,
     )
 else:
-    print(f"Using cached data/hpyp_feats.i16 ({os.path.getsize('data/hpyp_feats.i16')/1e6:.1f} MB)")
+    print(f"Using cached {hpyp_file} ({os.path.getsize(hpyp_file)/1e6:.1f} MB u8)")
 """))
 
     model_src = Path("/home/antigravity/solomon_hybrid/tpu_v5e/solomon_jax_model.py").read_text()
     cells.append(nbf.v4.new_code_cell(
-        "# @title Cell 3: Self-Contained SOLOMON-HYBRID JAX/Flax Model (GPU FP16/BF16 + TPU BF16 + nn.remat)\n"
+        "# @title Cell 3: Self-Contained SOLOMON-HYBRID v5 JAX/Flax Model (r=4 Chunking + Pure-MXU GLA-SSD + Active-Sigma W6A7)\n"
         + model_src
     ))
 
-    cells.append(nbf.v4.new_code_cell("""# @title Cell 4: Auto-Tuned S1-Neural Kill-Switch Ablations + W6A7 QAT (GPU & TPU Native)
+    cells.append(nbf.v4.new_code_cell("""# @title Cell 4: SOLOMON-HYBRID v5 Stage S2 Full-100M enwik8 Runner (NO Val Split — Pure MDL!)
 import json, time
 import numpy as np
 import jax
@@ -194,200 +195,128 @@ COMPUTE_DTYPE = PROFILE["dtype"]
 LOSS_SCALE    = float(PROFILE["loss_scale"])
 USE_REMAT     = bool(PROFILE["use_remat"])
 B_RUN         = int(PROFILE["batch_size"])
-T_RUN         = int(PROFILE["seq_len"])
-TOTAL_STEPS   = int(PROFILE["s1_steps"])      # Override here if desired (e.g., 15000 for full S2!)
+T_RAW         = int(PROFILE["seq_len"])
+R_STRIDE      = int(PROFILE.get("chunk_stride", 4))
+T_CH          = T_RAW // R_STRIDE
+TOTAL_STEPS   = int(PROFILE["s1_steps"])
 EVAL_BATCHES  = int(PROFILE["eval_batches"])
 
-# Load 20 MB slice of TF-IDF MiniPhy + 2-Wave ONION stream + memory-mapped 16-dim causal HPYP features
-N_USE = 20_000_000
-VAL_START = 18_000_000
-raw = np.fromfile("data/enwik8_onion_tfidf.bin", dtype=np.uint8, count=N_USE)
-hfeats_i16 = np.memmap("data/hpyp_feats.i16", dtype=np.int16, mode="r", shape=(N_USE, 16))
+# Load ALL 100M bytes of TF-IDF MiniPhy + 2-Wave ONION stream + compact u8 v5 BAYES-RAM directly into HBM!
+N_USE = 100_000_000
+raw_np = np.fromfile("data/enwik8_onion_tfidf.bin", dtype=np.uint8, count=N_USE)
+hf_np  = np.fromfile("data/hpyp_feats_v5_100m.u8", dtype=np.uint8, count=N_USE * 16).reshape(N_USE, 16)
+raw_dev = jax.device_put(jnp.asarray(raw_np, dtype=jnp.uint8))
+hf_dev  = jax.device_put(jnp.asarray(hf_np, dtype=jnp.uint8))
 
-# Deterministic fixed validation starts so all 4 ablations evaluate on the EXACT same validation bytes!
-_val_rng = np.random.default_rng(2026)
-VAL_STARTS = [_val_rng.integers(VAL_START, N_USE - T_RUN - 2, size=B_RUN) for _ in range(EVAL_BATCHES)]
+MAX_START = N_USE - T_RAW - 2
+GRID_STARTS = np.linspace(0, MAX_START, num=EVAL_BATCHES * B_RUN, dtype=np.int64).astype(np.int32).reshape(EVAL_BATCHES, B_RUN)
+EVAL_STARTS_DEV = jax.device_put(jnp.asarray(GRID_STARTS, dtype=jnp.int32))
 
-def slice_batch(starts, use_hpyp: bool = True):
-    x = np.stack([raw[s : s + T_RUN] for s in starts]).astype(np.int32)
-    y = np.stack([raw[s + 1 : s + 1 + T_RUN] for s in starts]).astype(np.int32)
-    if use_hpyp:
-        hf = np.stack([hfeats_i16[s + 1 : s + 1 + T_RUN] for s in starts]).astype(np.float32) * (1.0 / 32767.0)
-    else:
-        hf = np.zeros((len(starts), T_RUN, 16), dtype=np.float32)
-    return jnp.array(x), jnp.array(y), jnp.array(hf)
+def slice_batch_dev(raw_d, hf_d, starts):
+    x = jax.vmap(lambda s: jax.lax.dynamic_slice(raw_d, (s,), (T_RAW,)))(starts).astype(jnp.int32)
+    y = jax.vmap(lambda s: jax.lax.dynamic_slice(raw_d, (s + 1,), (T_RAW,)))(starts).astype(jnp.int32)
+    hf = jax.vmap(lambda s: jax.lax.dynamic_slice(hf_d, (s + 1, 0), (T_RAW, 16)))(starts).astype(jnp.float32) * (1.0 / 255.0)
+    return x, y, hf
 
-def run_experiment(
-    name: str,
-    cfg: SolomonConfig,
-    steps: int,
-    use_hpyp: bool = True,
-    init_params=None,
-    peak_lr: float = 2.0e-3,
-    rate_lambda: float = 0.0,
-):
-    print(f"\\n=== [{PROFILE['backend'].upper()}:{PROFILE['device_kind']}] {name} (steps={steps}, B={B_RUN}, T={T_RUN}, C={cfg.rls_chunk_size}, {PROFILE['dtype_name']}, rate_lambda={rate_lambda:g}) ===", flush=True)
+def run_experiment(name: str, cfg: SolomonConfig, steps: int, init_params=None, peak_lr: float = 2.0e-3, rate_lambda: float = 0.0):
+    ks = max(1, min(int(PROFILE.get("super_step", 40)), steps))
+    n_super = max(1, (steps + ks - 1) // ks)
+    eff_steps = n_super * ks
+    print(f"\\n=== [{PROFILE['backend'].upper()}:{PROFILE['device_kind']}] {name} (steps={eff_steps}, B={B_RUN}, T={T_RAW}, r={cfg.chunk_stride}, rate_lambda={rate_lambda:g}) ===", flush=True)
     model = SolomonHybridModel(cfg)
-    rng_np = np.random.default_rng(123)
-    s0 = rng_np.integers(0, VAL_START - T_RUN - 2, size=B_RUN)
-    xb, yb, hfb = slice_batch(s0, use_hpyp=use_hpyp)
-
-    if init_params is None:
-        params = model.init(jax.random.PRNGKey(42), xb, hfb)["params"]
-    else:
-        params = init_params
+    xb0, _, hfb0 = slice_batch_dev(raw_dev, hf_dev, jnp.zeros((B_RUN,), dtype=jnp.int32))
+    params = model.init(jax.random.PRNGKey(42), xb0, hfb0)["params"] if init_params is None else init_params
     n_params = count_params(params)
-    print(f"Params: {n_params:,} ({n_params * 2.35 / 8e6:.3f} MB @ 2.35 bpp) | remat={cfg.use_remat} | loss_scale={LOSS_SCALE:g}", flush=True)
+    print(f"Params: {n_params:,} ({n_params * 2.35 / 8e6:.3f} MB @ 2.35 bpp)", flush=True)
 
-    warmup = max(20, min(120, steps // 10))
-    sched = optax.warmup_cosine_decay_schedule(0.0, peak_lr, warmup, max(warmup + 1, steps), peak_lr * 0.08)
-    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(sched, weight_decay=0.05))
+    warmup = max(20, min(160, eff_steps // 12))
+    sched = optax.warmup_cosine_decay_schedule(0.0, peak_lr, warmup, max(warmup + 1, eff_steps), peak_lr * 0.05)
+    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(sched, weight_decay=0.02))
     opt_state = tx.init(params)
 
     @jax.jit
-    def step_fn(p, os_state, x, y, hf):
-        def loss_fn(pr):
-            logits, p_bnd, _ = model.apply({"params": pr}, x, hf)
-            ce = optax.softmax_cross_entropy_with_integer_labels(logits, y).mean() / jnp.log(2.0)
-            bnd_loss = 0.05 * (jnp.mean(p_bnd) - 0.20) ** 2
-            rbpp = compute_w6_rate_bpp(pr) if rate_lambda > 0.0 else jnp.array(0.0, dtype=jnp.float32)
-            return (ce + bnd_loss + rate_lambda * rbpp) * LOSS_SCALE, (ce, rbpp)
-
-        (_, (ce, rbpp)), grads = jax.value_and_grad(loss_fn, has_aux=True)(p)
-        grads = jax.tree_util.tree_map(lambda g: g.astype(jnp.float32) / LOSS_SCALE, grads)
-        gnorm = optax.global_norm(grads)
-        is_ok = jnp.isfinite(gnorm) & jnp.isfinite(ce)
-        upd, new_os = tx.update(grads, os_state, p)
-        cand_p = optax.apply_updates(p, upd)
-        new_p = jax.tree_util.tree_map(lambda a, b: jnp.where(is_ok, a, b), cand_p, p)
-        new_os = jax.tree_util.tree_map(lambda a, b: jnp.where(is_ok, a, b), new_os, os_state)
-        return new_p, new_os, ce, rbpp, gnorm, is_ok
+    def super_step(p, os_s, rk, rd, hd):
+        def body(carry, _):
+            pr, ost, r, sk = carry
+            r, subk = jax.random.split(r)
+            st = jax.random.randint(subk, (B_RUN,), 0, MAX_START, dtype=jnp.int32)
+            x, y, hf = slice_batch_dev(rd, hd, st)
+            def loss_fn(prm):
+                logits, p_bnd, _ = model.apply({"params": prm}, x, hf)
+                ce = optax.softmax_cross_entropy_with_integer_labels(logits, y).mean() / jnp.log(2.0)
+                bnd_loss = 0.02 * (jnp.mean(p_bnd) - 0.25) ** 2
+                rbpp = compute_w6_rate_bpp(prm, cfg.w6_step_mult) if rate_lambda > 0.0 else jnp.array(0.0, dtype=jnp.float32)
+                return (ce + bnd_loss + rate_lambda * rbpp) * LOSS_SCALE, (ce, rbpp)
+            (_, (ce, rbpp)), grads = jax.value_and_grad(loss_fn, has_aux=True)(pr)
+            grads = jax.tree_util.tree_map(lambda g: g.astype(jnp.float32) / LOSS_SCALE, grads)
+            gnorm = optax.global_norm(grads)
+            is_ok = jnp.isfinite(gnorm) & jnp.isfinite(ce)
+            upd, new_os = tx.update(grads, ost, pr)
+            new_p = jax.tree_util.tree_map(lambda a, b: jnp.where(is_ok, a, b), optax.apply_updates(pr, upd), pr)
+            new_os = jax.tree_util.tree_map(lambda a, b: jnp.where(is_ok, a, b), new_os, ost)
+            return (new_p, new_os, r, sk + (~is_ok).astype(jnp.int32)), (ce, rbpp, gnorm)
+        (po, oso, rko, sko), (ces, rbpps, gns) = jax.lax.scan(body, (p, os_s, rk, jnp.int32(0)), None, length=ks)
+        return po, oso, rko, sko, ces[-1], rbpps[-1], gns[-1]
 
     @jax.jit
-    def eval_fn(p, x, y, hf):
-        logits, _, _ = model.apply({"params": p}, x, hf)
-        return optax.softmax_cross_entropy_with_integer_labels(logits, y).mean() / jnp.log(2.0)
+    def eval_grid(p, es, rd, hd):
+        def body(_, st):
+            x, y, hf = slice_batch_dev(rd, hd, st)
+            lg, _, _ = model.apply({"params": p}, x, hf)
+            return None, optax.softmax_cross_entropy_with_integer_labels(lg, y).mean() / jnp.log(2.0)
+        _, ls = jax.lax.scan(body, None, es)
+        return jnp.mean(ls)
 
-    t_comp0 = time.time()
-    params, opt_state, ce, rbpp, gnorm, ok = step_fn(params, opt_state, xb, yb, hfb)
+    rk = jax.random.PRNGKey(123)
+    t_c0 = time.time()
+    params, opt_state, rk, sk, ce, rbpp, gn = super_step(params, opt_state, rk, raw_dev, hf_dev)
     ce.block_until_ready()
-    t_compile = time.time() - t_comp0
-    print(f"  XLA compile + step 1: {t_compile:.1f}s | init_train={float(ce):.4f} bpb | gnorm={float(gnorm):.3f}", flush=True)
+    print(f"  compiled+{ks} steps in {time.time()-t_c0:.1f}s | batch={float(ce):.4f} | gn={float(gn):.2f}", flush=True)
+    t0 = time.time()
+    corpus_bpb = float("nan")
+    for si in range(2, n_super + 1):
+        params, opt_state, rk, ski, ce, rbpp, gn = super_step(params, opt_state, rk, raw_dev, hf_dev)
+        ce.block_until_ready()
+        if si % max(1, n_super // 6) == 0 or si == n_super:
+            corpus_bpb = float(eval_grid(params, EVAL_STARTS_DEV, raw_dev, hf_dev))
+            tok_s = ((si - 1) * ks * B_RUN * T_RAW) / max(1e-6, time.time() - t0)
+            print(f"  step {si*ks:5d}/{eff_steps} | FULL_CORPUS={corpus_bpb:.4f} bpb ({corpus_bpb*12.5:.2f} MB) | gn={float(gn):.2f} | {tok_s/1e6:.2f} Mtok/s", flush=True)
+    return params, {"name": name, "params": n_params, "steps": eff_steps, "full_corpus_bpb": round(corpus_bpb, 5)}
 
-    t_steady0 = time.time()
-    skipped = 0 if bool(ok) else 1
-    log_every = max(1, steps // 5)
-    val_bpb = float("nan")
-    for st in range(2, steps + 1):
-        starts = rng_np.integers(0, VAL_START - T_RUN - 2, size=B_RUN)
-        xb, yb, hfb = slice_batch(starts, use_hpyp=use_hpyp)
-        params, opt_state, ce, rbpp, gnorm, ok = step_fn(params, opt_state, xb, yb, hfb)
-        if not bool(ok):
-            skipped += 1
-        if st % log_every == 0 or st == steps:
-            vals = [float(eval_fn(params, *slice_batch(vs, use_hpyp=use_hpyp))) for vs in VAL_STARTS]
-            val_bpb = float(np.mean(vals))
-            dt = max(1e-6, time.time() - t_steady0)
-            tok_s = ((st - 1) * B_RUN * T_RUN) / dt
-            print(
-                f"  step {st:5d}/{steps} | train={float(ce):.4f} | val={val_bpb:.4f} bpb | gn={float(gnorm):.2f} | "
-                f"{tok_s/1e3:.1f} ktok/s | skipped={skipped} | elapsed={dt:.1f}s",
-                flush=True,
-            )
-
-    dt_total = max(1e-6, time.time() - t_steady0)
-    steady_tok_s = ((max(1, steps - 1)) * B_RUN * T_RUN) / dt_total
-    return params, {
-        "name": name,
-        "params": n_params,
-        "steps": steps,
-        "val_bpb": round(val_bpb, 5),
-        "compile_s": round(t_compile, 1),
-        "train_s": round(dt_total, 1),
-        "tok_per_s": round(steady_tok_s, 1),
-        "skipped_nonfinite": skipped,
-    }
-
-base_kw = dict(swa_window=T_RUN, rls_mode="gla_ssd", rls_chunk_size=int(PROFILE.get("rls_chunk_size", 128)), dtype=COMPUTE_DTYPE, use_remat=USE_REMAT)
+base_kw = dict(chunk_stride=R_STRIDE, swa_window=T_CH, rls_mode="gla_ssd", rls_chunk_size=min(T_CH, 128), dtype=COMPUTE_DTYPE, use_remat=USE_REMAT)
 RESULTS = {}
-
-p_base, RESULTS["1_loop_no_hpyp"] = run_experiment(
-    "A1: 1-Loop Baseline (No HPYP)",
-    SolomonConfig(n_rins_loops=1, use_w6a7_qat=False, **base_kw),
-    steps=TOTAL_STEPS,
-    use_hpyp=False,
+p_1l, RESULTS["s2_1loop_r4"] = run_experiment("S2_1LOOP: v5 1-Loop r=4 + BAYES-RAM", SolomonConfig(n_rins_loops=1, **base_kw), steps=TOTAL_STEPS)
+p_3l, RESULTS["s2_3loop_r4"] = run_experiment("S2_3LOOP: v5 3-Loop Fixed-RINS r=4", SolomonConfig(n_rins_loops=3, **base_kw), steps=TOTAL_STEPS)
+win_p, win_l = (p_3l, 3) if RESULTS["s2_3loop_r4"]["full_corpus_bpb"] < RESULTS["s2_1loop_r4"]["full_corpus_bpb"] else (p_1l, 1)
+qat_kw = {**base_kw, "use_remat": True if (PROFILE["vram_gb"] > 0 and PROFILE["vram_gb"] <= 16.5) else USE_REMAT}
+p_qat, RESULTS["s2_w6a7_rdqat"] = run_experiment(
+    f"S2_QAT: Active-Sigma W6A7 RD-QAT (from {win_l}-loop)",
+    SolomonConfig(n_rins_loops=win_l, use_w6a7_qat=True, **qat_kw),
+    steps=max(40, TOTAL_STEPS // 2), init_params=win_p, peak_lr=8e-4, rate_lambda=0.35,
 )
-
-p_r1h, RESULTS["1_loop_with_hpyp"] = run_experiment(
-    "A2: 1-Loop + Discrete Hier-HPYP Fusion (Embed+Engram+BayesLogit)",
-    SolomonConfig(n_rins_loops=1, use_w6a7_qat=False, **base_kw),
-    steps=TOTAL_STEPS,
-    use_hpyp=True,
-)
-
-p_r3, RESULTS["3_loop_rins_hpyp"] = run_experiment(
-    "A3: SOLOMON-HYBRID v4 3-Loop Interleaved (GLA-SSD+SWA) RINS + Hier-HPYP",
-    SolomonConfig(n_rins_loops=3, use_w6a7_qat=False, **base_kw),
-    steps=TOTAL_STEPS,
-    use_hpyp=True,
-)
-
-p_qat, RESULTS["3_loop_w6a7_rdqat"] = run_experiment(
-    "A4: SOLOMON-HYBRID v4 W6A7 + B=64 H64-FWHT + RD-QAT Fine-Tune (from A3)",
-    SolomonConfig(n_rins_loops=3, use_w6a7_qat=True, **base_kw),
-    steps=max(20, TOTAL_STEPS // 2),
-    use_hpyp=True,
-    init_params=p_r3,
-    peak_lr=8e-4,
-    rate_lambda=0.25,
-)
-
-summary = {
-    "version": "solomon_hybrid_v4_mxu_rocket",
-    "hardware": {
-        "backend": PROFILE["backend"],
-        "device": PROFILE["device_kind"],
-        "vram_gb": PROFILE["vram_gb"],
-        "dtype": PROFILE["dtype_name"],
-        "rls_mode": base_kw["rls_mode"],
-        "batch_size": B_RUN,
-        "seq_len": T_RUN,
-        "rls_chunk_size": base_kw["rls_chunk_size"],
-    },
-    "results": RESULTS,
-    "deltas_bpb": {
-        "hpyp_fusion_gain (A2-A1)": round(RESULTS["1_loop_with_hpyp"]["val_bpb"] - RESULTS["1_loop_no_hpyp"]["val_bpb"], 5),
-        "rins_3loop_gain (A3-A2)": round(RESULTS["3_loop_rins_hpyp"]["val_bpb"] - RESULTS["1_loop_with_hpyp"]["val_bpb"], 5),
-        "total_arch_gain (A3-A1)": round(RESULTS["3_loop_rins_hpyp"]["val_bpb"] - RESULTS["1_loop_no_hpyp"]["val_bpb"], 5),
-        "w6a7_rdqat_gap (A4-A3)": round(RESULTS["3_loop_w6a7_rdqat"]["val_bpb"] - RESULTS["3_loop_rins_hpyp"]["val_bpb"], 5),
-    },
-}
-print("\\n" + "=" * 72)
-print("COPY-PASTEABLE SOLOMON-HYBRID v4 (MXU-PURE ROCKET) SUMMARY JSON:")
-print(json.dumps(summary, indent=2))
-print("=" * 72)
-with open("solomon_s1_neural_summary.json", "w") as f:
-    json.dump(summary, f, indent=2)
+print(json.dumps(RESULTS, indent=2))
 """))
 
-    cells.append(nbf.v4.new_code_cell("""# @title Cell 5: Export B=64 Hadamard-Rotated W6 Weights + rANS Order-0 & Zlib Archive Size Audit
+    cells.append(nbf.v4.new_code_cell("""# @title Cell 5: Export Active-Sigma B=64 Hadamard-Rotated W6 Weights + Per-Tensor rANS & Zlib Archive Audit
 import os, numpy as np, jax, jax.numpy as jnp
 
-def export_w6_hadamard(params, out_path="solomon_w6_export.npz"):
-    flat = {}
-    all_q = []
-    other_bytes = 0
+def export_w6_hadamard(params, step_mult=0.52, out_path="solomon_v5_w6_export.npz"):
+    flat, all_q = {}, []
+    per_tensor_bits, other_bytes = 0.0, 0
     for path, val in jax.tree_util.tree_flatten_with_path(params)[0]:
         name = "/".join(str(k.key if hasattr(k, "key") else k) for k in path)
         arr = np.asarray(val, dtype=np.float32)
         if arr.ndim == 2 and arr.shape[0] >= 64 and arr.shape[1] >= 64:
             if arr.shape[0] % 64 == 0:
                 arr = np.asarray(fwht64_last_axis(jnp.array(arr.T)).T, dtype=np.float32)
-            scale = np.max(np.abs(arr), axis=0, keepdims=True) / 31.0 + 1e-8
+            scale = np.asarray(w6_active_sigma_scale(jnp.array(arr), step_mult=step_mult), dtype=np.float32)
             q = np.clip(np.round(arr / scale), -31, 31).astype(np.int8)
             flat[name + ".q"] = q
             flat[name + ".s"] = scale.astype(np.float16)
             all_q.append(q.ravel())
+            tc = np.bincount(q.ravel().astype(np.int32) + 31, minlength=63)
+            tp = tc[tc > 0] / float(q.size)
+            per_tensor_bits += float(-np.sum(tp * np.log2(tp))) * q.size + 63 * 16
             other_bytes += scale.size * 2
         else:
             flat[name] = arr.astype(np.float16)
@@ -397,11 +326,10 @@ def export_w6_hadamard(params, out_path="solomon_w6_export.npz"):
     probs = counts[counts > 0] / float(q_cat.size)
     h0_bpp = float(-np.sum(probs * np.log2(probs)))
     zero_pct = float(100.0 * np.mean(q_cat == 0))
-    rans_mb = (q_cat.size * h0_bpp / 8.0 + other_bytes) / 1e6
+    rans_pt_mb = (per_tensor_bits / 8.0 + other_bytes) / 1e6
     np.savez_compressed(out_path, **flat)
     sz_mb = os.path.getsize(out_path) / 1e6
-    bpp = (os.path.getsize(out_path) * 8.0) / max(1, count_params(params))
-    print(f"Exported {out_path}: rANS-H0={rans_mb:.3f} MB ({h0_bpp:.3f} bpp, {zero_pct:.1f}% zeros) | zlib={sz_mb:.3f} MB ({bpp:.2f} bpp)")
+    print(f"Exported {out_path}: PerTensor-rANS={rans_pt_mb:.3f} MB ({per_tensor_bits/q_cat.size:.3f} bpp) | Global-H0={h0_bpp:.3f} bpp ({zero_pct:.1f}% zeros) | zlib={sz_mb:.3f} MB")
 
 export_w6_hadamard(p_qat)
 """))

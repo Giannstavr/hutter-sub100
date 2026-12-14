@@ -4,30 +4,27 @@ Clean-slate Bitter-Lesson compression architecture targeting `~80 MB` on `enwik9
 
 ## Quick Start on Google Colab (Real-Time Live Progress!)
 
-Run directly in a Google Colab cell (auto-detects **Tesla T4 FP16**, **L4 / A100 / H100 BF16**, **TPU v5e-1 / v6e-1 BF16**, or **CPU**; pins Colab's CUDA/TPU `jaxlib`; uses **v4 100% Pure-MXU Chunk-128 `GLA-SSD` + Interleaved `(GLA-SSD + SWA)` RINS**, on-HBM dataset + fused `40`-step `jax.lax.scan`, discrete byte-ID `HPYP` fusion + direct Bayesian logit residual, and anti-cheat `RD-QAT`):
+Run directly in a Google Colab cell (auto-detects **Tesla T4 FP16**, **L4 / A100 / H100 BF16**, **TPU v5e-1 / v6e-1 BF16**, or **CPU**; pins Colab's CUDA/TPU `jaxlib`; runs **v5 Stage S2 Full-100M `enwik8` MDL** with **NO val split**, real strictly-causal `r = 4` chunking [`T = 2048 B` context!], 5-way `u8` `BAYES-RAM`, sparsity-invariant active-sigma `W6A7` RD-QAT targeting `<= 2.4 MB/copy`, exact full-`100M` sweep, and 1-pass strictly-causal online `BONG/LoFi`!):
 
 ```bash
+# Already cloned runtime (reuses cached ./data/ automatically!):
+!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
+
 # Fresh runtime:
 !git clone https://github.com/Giannstavr/hutter-sub100.git
 !python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
-
-# Already cloned runtime (reuses cached ./data/ automatically!):
-!git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py
 ```
 
-Useful CLI modes (Roofline MFU profiler, ablations, or full 100 MB `enwik8` Stage S2):
+Useful CLI modes:
 ```bash
-# 45-second TPU/GPU Roofline MFU sweep (compares Woodbury vs Pure-MXU GLA-SSD C=64/128, B=64/96/128!)
+# 45-second v5 r=4 Roofline & OOM-safety sweep (1-loop, 3-loop, QAT)
 !git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --bench-only
 
-# Run only A2, A3 (3-loop interleaved GLA-SSD+SWA), and A4 (W6A7 RD-QAT)
-!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --only A2,A3,A4 --steps 1200 --rate-lambda 0.25
+# Longer Stage S2 convergence run (6,400 steps = 8.4 epochs over ALL 100M bytes + 2,400 RD-QAT steps!)
+!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --steps 6400 --qat-steps 2400
 
-# Graduate to full 100 MB enwik8 Stage S2 (extracts full 100M HPYP rows in ~20s, loads 3.2 GB to HBM!)
-!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --n-use 100000000 --only A3,A4 --steps 4000
-
-# Or open the self-contained universal Colab notebook directly:
-# solomon_hybrid/tpu_v5e/SOLOMON_HYBRID_Colab_GPU_TPU.ipynb
+# Run only 1-loop + QAT + exact 100M sweep + online BONG/LoFi
+!python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_s1_neural_live.py --only S2_1LOOP,S2_QAT --steps 6400 --qat-steps 2400
 ```
 
 ## Research Reports (Swarm Theory & Empirical Kill-Switches)
