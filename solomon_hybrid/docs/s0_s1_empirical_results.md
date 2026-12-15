@@ -88,6 +88,23 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
      4. **Heterogeneous tensor sensitivity (`08` vs `05`):** refining ONLY `tok_emb/ram_emb` (`10%` of params) to `0.18` saved `-0.283 MB` payload for `+0.219 MB` weights (`η = 1.29×` even zero-shot!).
      5. **`v6.3` Entropy-Constrained LSQ (`EC-LSQ`):** Learns a differentiable per-tensor `log_step` (zero weight decay, `0 B` archive overhead since baked into per-column FP16 scales) across **all `61` quantized 2D matrices** (including `mem_proj` for `100%` forward/rate/export parity), jointly driven by exact Esser et al. LSQ CE gradient (`+2·ΔD_l`) and Charbonnier rate gradient (`-λ·(N_l/N_tot)·c_l/ln 2`) to solve **exact Shannon reverse water-filling** directly from the saved Drive float checkpoint (`solomon_v61_main_best.npz`) with ZERO float retraining!
 
+---
+
+## 5. Live `v6.3` `EC-LSQ` Results (`enwik8`) & `v7 TURBO-MXU` (`< 10 min/epoch enwik9`) Engineering Pivot
+
+### Live `v6.3` (`ecls_lam028`, 57 ep, TPU `v5e-1`, `0.59 MrawB/s`, `12.7%` MFU)
+- **Zero-NaN Stability & Dead-Column Cure Proven:** Gradient norm stayed flat at `gn = 0.08–0.09` across all 57 epochs and every LR halving (`0` non-finite skips vs `gn = 4.72` explosion in `v6.1`).
+- **Exact-100M Streaming Result (`W6A7KV7` + `FWHT-64`):** Static **`1.04226 raw_bpb` (`13.028 MB`)** → **`+Online BONG/LoFi`: `1.03948 raw_bpb` (`12.994 MB`)**; `PerTensor-rANS + BPE` = **`3.306 MB` (`1.604 bpp`, `70.5%` zeros, `max|q| = 31` — full `W6` dynamic range!)** → `S_HP = 19.786 MB`, `S_LTCB = 16.480 MB`.
+- **Two Critical Scientific Discoveries Driving `v7 TURBO-MXU`:**
+  1. **`EC-LSQ` Architectural Sensitivity Profile:** Learned per-tensor water-filling automatically revealed which modules carry real compression leverage: `tok_emb = 0.420`, `ram_emb = 0.651`, `SWA = 0.665`, `MLP = 0.755` vs **`GLA = 0.925`** and **`Engram/PFN = 0.989`** (pushing to the `1.50` ceiling). This directly motivated `v7`'s **SWA-heavy layout (`7 SWA + 1 mid GLA` [8L] or `5 SWA + 1 mid GLA` [6L])**.
+  2. **`2.5×` Rate-Surrogate Gap Diagnosed & Cured:** `v6.3`'s `log2(1 + 2|r|)` surrogate read `0.641 bpp` while true `PerTensor-rANS` was `1.604 bpp` because it omitted the binary zero-mask entropy $H_2(p_0)$. `v7` replaces it with the **Exact Differentiable Spike-and-Laplace $H_2(p_0)$ Rate Surrogate** (`compute_exact_rate_bpp`, matching real `PerTensor-rANS` to `+0.057..+0.086 bpp` with slope `1.00` across `8%–89%` sparsity) and auto-calibrates $\lambda = 2 N_q / B_{\text{raw}}$ (exact $S_{\text{HP}}$ slope in bits/raw-byte) while selecting strict-best checkpoints directly on actual discrete `PerTensor-rANS`.
+  3. **5 TPU `v5e-1` Roofline Fixes (`v6.1`'s `0.72 MrawB/s` = `23.1 min/ep enwik9` → Target `< 10 min/ep enwik9`):**
+     - Native TPU Pallas **`SplashAttention` MQA** (`LocalMask` + `SegmentIds`, zero `[B, H, T, T+W]` FP32 HBM materialization!) + bit-exact Block-128 Banded XLA fallback on GPU.
+     - Exact **128-lane MXU geometry** (`d_model=512, H=4, d_head=128, d_mlp=1536`, fused `wqkv`, `AI ≥ 256 > 215` ridge).
+     - **Apple Cut-Cross-Entropy Chunked LM Head** (`chunk_m=4096`, `64 MB` block vs `1.07 GB` full logits) + single vectorized 5-way scatter, freeing `3+ GB` HBM so `B=128, T=512` runs at `remat=False`.
+     - **Zero-overhead BF16 `ReLU²` MLP** (drops 1536-wide FP32 MLP `rms_norm`) + **BF16-MXU `FWHT-64`** (`12×` faster QAT!).
+     - **Async double-buffered host→TPU super-batch streamer** + compact **`16 B/tok` `BAYES-RAM`** (`5.4 GB` total for ALL `340M` `enwik9` tokens, `< 250 MB` TPU HBM, `0.0 ms` PCIe stall).
+
 
 
 
