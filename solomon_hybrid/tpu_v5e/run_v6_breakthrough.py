@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
 """
-SOLOMON-HYBRID v6.2 ("Zero-Cold-Start Streaming + Persistent Drive Sync + Quantization Audit & Smooth RD-QAT")
+SOLOMON-HYBRID v6.3 ("Zero-Cold-Start Streaming + Entropy-Constrained LSQ (EC-LSQ) + Persistent Drive Sync")
 Full-100M enwik8 Breakthrough Runner (GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1).
 
-Quick Start on Google Colab:
-  # 1. 45s Zero-Shot Quantization Audit on your saved 10.17 MB float model (NO retraining!):
+Quick Start on Google Colab (resumes directly from saved Drive float model — ZERO float retraining!):
+  # 1. enwik8 HP/LTCB Push (EC-LSQ W6A7, lam=0.28, init step=0.24 -> solves Shannon water-filling over all 61 matrices!):
   !git -C hutter-sub100 pull && python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py \
-      --quant-audit --resume-ckpt /content/drive/MyDrive/solomon_hybrid_v61_ckpts/solomon_v61_main_best.npz
+      --only S2_QAT --resume-ckpt /content/drive/MyDrive/solomon_hybrid_v61_ckpts/solomon_v61_main_best.npz \
+      --w6-step-mult 0.24 --rate-lambda 0.28 --run-tag ecls_lam028
 
-  # 2. Improved Smooth W6A7 RD-QAT directly from your saved Drive float model (+15% faster remat=False, Drive-synced!):
+  # 2. enwik9-Calibrated Low-Distortion Anchor (EC-LSQ W6A7, lam=0.08, init step=0.20):
   !python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v6_breakthrough.py \
       --only S2_QAT --resume-ckpt /content/drive/MyDrive/solomon_hybrid_v61_ckpts/solomon_v61_main_best.npz \
-      --w6-step-mult 0.28 --rate-lambda 0.15 --run-tag s028_lam015
+      --w6-step-mult 0.20 --rate-lambda 0.08 --run-tag ecls_enwik9_lam008
 
-v6.2 Upgrades over v6.1 (Built directly from live 0.8135 bpb / 10.17 MB TPU v5e-1 run autopsy!):
-  1. Automatic Persistent Google Drive Mirroring (--drive-dir auto):
-     Auto-detects mounted /content/drive/MyDrive and mirrors EVERY strict-best float & QAT checkpoint,
-     W6 archive export, BPE merge table, and JSON summary immediately so work is NEVER lost!
-  2. --quant-audit Mode (45s Zero-Shot Breakdown on ANY Saved Float Model):
-     Isolates BF16 vs A7-only vs A7-noKV vs A8-only vs W6-only (step 0.48/0.35/0.25/0.18) vs fine-emb
-     vs W6A7 vs no-FWHT vs W8A8 on the deterministic 4.54 MB streaming-warm grid + exact PerTensor-rANS!
-  3. Cured v6.1 Dead-Column 1/scale Gradient Explosion (gn 0.25->4.72):
-     Tensor-relative dead-column floor in w6_active_sigma_scale + smooth Charbonnier deadzone rate
-     surrogate (ZERO L1 cusp chattering at w=0, ZERO clip_by_global_norm throttling at low LR!).
-  4. +15% Faster QAT (remat=False first on >=16 GB TPU v5e-1 with auto OOM fallback) + Live Exact
-     PerTensor-rANS MB & S_HP printed at the end of EVERY QAT epoch!
+v6.3 Upgrades over v6.2 (Built directly from live 13-mode --quant-audit on the 10.17 MB TPU v5e-1 float model!):
+  1. Entropy-Constrained LSQ (EC-LSQ, enabled by default in S2_QAT):
+     Every quantized 2D matrix (all 61 matrices: tied tok_emb/lm_head, ram_emb, mem_proj, SWA, GLA, Engram, MLP, PFN)
+     learns its own differentiable per-tensor `log_step` (zero weight decay, 0 B archive tax since baked into per-column
+     FP16 scales!), jointly driven by exact Esser et al. LSQ CE gradient (+2*Delta_D_l) and smooth Charbonnier rate
+     gradient (-lam*N_l/N_tot*c_l/ln2) -> automatically solves Shannon reverse water-filling across the entire network!
+  2. Seamless Float-to-EC-LSQ Checkpoint Resume (`merge_init_params_with_template`):
+     Loads any saved float checkpoint (e.g. solomon_v61_main_best.npz) directly into EC-LSQ S2_QAT (initializing the 61
+     `log_step` scalars cleanly), or resumes any EC-LSQ checkpoint with its learned steps intact!
+  3. 100% Forward/Rate/Export Parity (including `mem_proj`) + Live Learned Step Diagnostics every QAT epoch!
 """
 from __future__ import annotations
 
@@ -313,6 +312,48 @@ def save_params_ckpt(path: Path, params_host: Any, meta: dict, drive_dir: Option
     mirror_to_drive(meta_path, drive_dir)
 
 
+def _is_log_step_key(key: str) -> bool:
+    leaf = key.rsplit("/", 1)[-1]
+    return leaf.endswith("log_step")
+
+
+def merge_init_params_with_template(src_params: Any, template_params: Any) -> tuple[Any, int]:
+    """Merge pretrained `src_params` into `template_params` with strict weight verification.
+    Allows seamless float-ckpt -> EC-LSQ QAT (initializes missing `*log_step` leaves from template)
+    AND EC-LSQ ckpt -> fixed-step / float eval (drops `*log_step` leaves cleanly), while strictly
+    asserting every real weight tensor key & shape matches!"""
+    import jax
+    import jax.numpy as jnp
+
+    src_map = {}
+    for kp, val in jax.tree_util.tree_flatten_with_path(src_params)[0]:
+        key = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+        src_map[key] = val
+
+    leaves_with_path, treedef = jax.tree_util.tree_flatten_with_path(template_params)
+    tmpl_keys = set()
+    new_leaves = []
+    n_added_steps = 0
+    for kp, tmpl in leaves_with_path:
+        key = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+        tmpl_keys.add(key)
+        if key in src_map:
+            arr = src_map[key]
+            if tuple(arr.shape) != tuple(tmpl.shape):
+                raise ValueError(f"Shape mismatch for '{key}': src {arr.shape} vs template {tmpl.shape}")
+            new_leaves.append(jnp.asarray(arr, dtype=tmpl.dtype))
+        elif _is_log_step_key(key):
+            new_leaves.append(tmpl)
+            n_added_steps += 1
+        else:
+            raise KeyError(f"Missing required parameter '{key}' when merging checkpoint into model!")
+
+    unexpected_extra = [k for k in src_map if k not in tmpl_keys and not _is_log_step_key(k)]
+    if unexpected_extra:
+        raise KeyError(f"Unexpected non-log_step parameters in source checkpoint: {unexpected_extra[:5]}")
+    return jax.tree_util.tree_unflatten(treedef, new_leaves), n_added_steps
+
+
 def load_params_ckpt(path: Path, template_params: Any) -> Any:
     """Load FP32 .npz checkpoint into exact JAX pytree matching `template_params`."""
     import jax
@@ -325,6 +366,9 @@ def load_params_ckpt(path: Path, template_params: Any) -> Any:
     for kp, tmpl in leaves_with_path:
         key = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
         if key not in data:
+            if _is_log_step_key(key):
+                new_leaves.append(tmpl)
+                continue
             raise KeyError(f"Missing parameter '{key}' in checkpoint {path}")
         arr = data[key]
         if arr.shape != tmpl.shape:
@@ -340,11 +384,11 @@ def audit_and_export_quant_archive(
     export_path: Optional[Path] = None,
     drive_dir: Optional[Path] = None,
 ) -> dict:
-    """Exact discrete PerTensor-rANS + Global-rANS + optional compressed .npz export matching cfg bitwidth/FWHT."""
+    """Exact discrete PerTensor-rANS + Global-rANS + optional compressed .npz export matching cfg bitwidth/FWHT/EC-LSQ."""
     import jax
     import jax.numpy as jnp
     import numpy as np
-    from solomon_v6_model import count_params, fwht64_last_axis, w6_active_sigma_scale
+    from solomon_v6_model import count_params, fwht64_last_axis, lookup_tensor_step, w6_active_sigma_scale
 
     w_bits = cfg.eff_w_bits
     if w_bits <= 0:
@@ -362,6 +406,7 @@ def audit_and_export_quant_archive(
             "per_tensor_rans_bpp": 16.0,
             "per_tensor_rans_archive_mb": round(raw_fp16_mb, 3),
             "zlib_plus_bpe_mb": None,
+            "learned_step_summary": None,
         }
 
     qmax_int = 127 if w_bits >= 8 else 31
@@ -372,13 +417,17 @@ def audit_and_export_quant_archive(
     per_tensor_bits = 0.0
     other_bytes = int(merge_table_bytes)
     max_abs_q = 0
+    step_by_name: dict[str, float] = {}
 
     for path, val in jax.tree_util.tree_flatten_with_path(params_any)[0]:
         name = "/".join(str(k.key if hasattr(k, "key") else k) for k in path)
+        if _is_log_step_key(name):
+            # 0 B archive overhead: learned per-tensor step is already baked into per-column FP16 `scale`!
+            continue
         arr = np.asarray(val, dtype=np.float32)
         if arr.ndim == 2 and arr.shape[0] >= 64 and arr.shape[1] >= 64:
-            is_emb = ("tok_emb_kernel" in name) or ("ram_emb_kernel" in name)
-            sm = cfg.eff_emb_step_mult if is_emb else cfg.w6_step_mult
+            sm = float(lookup_tensor_step(params_any, path, default_step=cfg.w6_step_mult, emb_step=cfg.eff_emb_step_mult))
+            step_by_name[name] = sm
             if cfg.use_fwht and (arr.shape[0] % 64 == 0):
                 arr = np.asarray(fwht64_last_axis(jnp.array(arr.T)).T, dtype=np.float32)
             scale = np.asarray(w6_active_sigma_scale(jnp.array(arr), step_mult=sm, qmax=qmax_f), dtype=np.float32)
@@ -406,6 +455,24 @@ def audit_and_export_quant_archive(
     rans_pertensor_mb = (per_tensor_bits / 8.0 + other_bytes) / 1e6
     pertensor_bpp = per_tensor_bits / max(1, q_cat.size)
 
+    step_vals = np.array(list(step_by_name.values()), dtype=np.float32)
+    swa_steps = [v for k, v in step_by_name.items() if "/swa/" in k]
+    gla_steps = [v for k, v in step_by_name.items() if "/gla/" in k]
+    mlp_steps = [v for k, v in step_by_name.items() if "/mlp/" in k]
+    ep_steps = [v for k, v in step_by_name.items() if ("/engram/" in k or "pfn_head/" in k or "mem_" in k)]
+    step_summary = {
+        "count": int(len(step_vals)),
+        "min": round(float(np.min(step_vals)), 4),
+        "median": round(float(np.median(step_vals)), 4),
+        "max": round(float(np.max(step_vals)), 4),
+        "tok_emb": round(float(step_by_name.get("tok_emb_kernel", cfg.eff_emb_step_mult)), 4),
+        "ram_emb": round(float(step_by_name.get("ram_enrich/ram_emb_kernel", cfg.eff_emb_step_mult)), 4),
+        "swa_mean": round(float(np.mean(swa_steps)), 4) if swa_steps else None,
+        "gla_mean": round(float(np.mean(gla_steps)), 4) if gla_steps else None,
+        "mlp_mean": round(float(np.mean(mlp_steps)), 4) if mlp_steps else None,
+        "engram_pfn_mean": round(float(np.mean(ep_steps)), 4) if ep_steps else None,
+    }
+
     zlib_mb = None
     if export_path is not None and flat is not None:
         np.savez_compressed(export_path, **flat)
@@ -424,6 +491,7 @@ def audit_and_export_quant_archive(
         "per_tensor_rans_bpp": round(pertensor_bpp, 3),
         "per_tensor_rans_archive_mb": round(rans_pertensor_mb, 3),
         "zlib_plus_bpe_mb": zlib_mb,
+        "learned_step_summary": step_summary,
     }
 
 
@@ -433,7 +501,7 @@ def _is_oom_error(exc: Exception) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v6.2 Streaming Plateau + Quant-Audit + Drive Sync Runner")
+    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v6.3 Streaming Plateau + EC-LSQ + Quant-Audit + Drive Sync Runner")
     parser.add_argument("--data-dir", type=str, default="data", help="Directory for enwik8 & cached BPE/BAYES-RAM")
     parser.add_argument("--drive-dir", type=str, default="auto", help="Google Drive mirror dir ('auto' detects /content/drive/MyDrive, 'none' disables)")
     parser.add_argument("--run-tag", type=str, default="", help="Optional suffix for QAT checkpoints/exports so runs never overwrite each other")
@@ -456,21 +524,22 @@ def main() -> None:
     parser.add_argument("--remat", type=str, default="auto", choices=["auto", "false", "swa", "full"], help="Remat policy (auto has OOM fallback)")
     parser.add_argument("--peak-lr", type=float, default=1.5e-3, help="Initial peak LR for S2_MAIN")
     parser.add_argument("--qat-lr", type=float, default=6.0e-4, help="Initial peak LR for S2_QAT")
-    parser.add_argument("--rate-lambda", type=float, default=0.25, help="Smooth Charbonnier RD-QAT entropy weight (0.0=distortion only, 0.06=enwik9, 0.25-0.45=enwik8)")
+    parser.add_argument("--rate-lambda", type=float, default=0.28, help="Smooth Charbonnier RD-QAT entropy weight (0.0=distortion only, 0.08=enwik9, 0.28=enwik8 HP)")
     parser.add_argument("--quant-w-bits", type=int, default=6, choices=[0, 6, 8], help="Weight bitwidth for S2_QAT (6=W6 [-31,31], 8=W8 [-127,127])")
     parser.add_argument("--quant-act-bits", type=int, default=7, choices=[0, 7, 8], help="Activation bitwidth for S2_QAT (0=BF16, 7=A7, 8=A8)")
     parser.add_argument("--quant-kv-bits", type=int, default=7, choices=[0, 7, 8], help="SWA KV cache bitwidth for S2_QAT (0=BF16, 7=A7, 8=A8)")
     parser.add_argument("--no-fwht", action="store_true", help="Disable B=64 FWHT rotation during S2_QAT (for ablations)")
-    parser.add_argument("--w6-step-mult", type=float, default=0.30, help="Sparsity-invariant active-sigma step multiplier (0.28-0.32 uses full W6 [-31,31])")
-    parser.add_argument("--w6-emb-step-mult", type=float, default=0.0, help="Optional finer step multiplier for tied tok_emb/lm_head & ram_emb (0=same)")
+    parser.add_argument("--no-learn-w-step", action="store_true", help="Disable Entropy-Constrained LSQ per-tensor learnable log_step (revert to fixed step)")
+    parser.add_argument("--w6-step-mult", type=float, default=0.24, help="Initial active-sigma step multiplier (EC-LSQ adapts every matrix automatically from here!)")
+    parser.add_argument("--w6-emb-step-mult", type=float, default=0.0, help="Optional finer init step for tied tok_emb/lm_head & ram_emb (0=same)")
     parser.add_argument("--eval-chains", type=int, default=0, help="Deterministic streaming-warm eval chains (0 = auto [16x3=4.54 MB])")
     parser.add_argument("--eval-chain-len", type=int, default=3, help="Scored streaming windows per eval chain after 1 warmup window")
     parser.add_argument("--only", type=str, default="S2_MAIN,S2_QAT", help="Comma-separated stages: S2_MAIN,S2_QAT")
-    parser.add_argument("--resume-ckpt", type=str, default="", help="Path to FP32 .npz checkpoint (e.g. saved Drive solomon_v61_main_best.npz)")
+    parser.add_argument("--resume-ckpt", type=str, default="", help="Path to FP32 .npz checkpoint (float or EC-LSQ, e.g. Drive solomon_v61_main_best.npz)")
     parser.add_argument("--quant-audit", action="store_true", help="Run 45s zero-shot quantization breakdown on --resume-ckpt (NO retraining!)")
     parser.add_argument("--skip-main-exact", action="store_true", help="Skip BF16 Exact-100M streaming audit right after S2_MAIN")
     parser.add_argument("--skip-online-bong", action="store_true", help="Skip 1-pass causal online BONG/LoFi evaluation")
-    parser.add_argument("--bench-only", action="store_true", help="Run v6.2 Streaming TPU/GPU Roofline & HBM OOM-safety sweep")
+    parser.add_argument("--bench-only", action="store_true", help="Run v6.3 Streaming EC-LSQ TPU/GPU Roofline & HBM OOM-safety sweep")
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic smoke test without enwik8")
     parser.add_argument("--out-dir", type=str, default=".", help="Local directory for checkpoints, summary JSON & W6 export")
     args = parser.parse_args()
@@ -517,8 +586,8 @@ def main() -> None:
     max_ep_str = "INF (early-stop)" if args.max_epochs <= 0 else str(args.max_epochs)
     qat_ep_str = "INF (early-stop)" if args.qat_max_epochs <= 0 else str(args.qat_max_epochs)
 
-    print("=" * 94, flush=True)
-    print(f"SOLOMON-HYBRID v6.2 (STREAMING + SMOOTH RD-QAT + DRIVE SYNC) | JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}", flush=True)
+    print("=" * 96, flush=True)
+    print(f"SOLOMON-HYBRID v6.3 (STREAMING + EC-LSQ + DRIVE SYNC) | JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}", flush=True)
     print(
         f"Hardware: {profile['backend'].upper()} ({profile['device_kind']}, {profile['vram_gb']} GB) | "
         f"V=4096 | B={b_run}, T={t_seq}, W_kv={swa_cache_len}, GLA_C={gla_chunk} | {profile['dtype_name']} | super={k_super}",
@@ -526,15 +595,15 @@ def main() -> None:
     )
     print(
         f"Schedule: MAIN={max_ep_str}, QAT={qat_ep_str} | pat={args.lr_patience}/{args.stop_patience} | "
-        f"QAT=W{args.quant_w_bits}A{args.quant_act_bits}KV{args.quant_kv_bits} step={args.w6_step_mult:g} "
-        f"(emb={args.w6_emb_step_mult or args.w6_step_mult:g}) lam={args.rate_lambda:g} fwht={not args.no_fwht}",
+        f"QAT=W{args.quant_w_bits}A{args.quant_act_bits}KV{args.quant_kv_bits} ec_lsq={not args.no_learn_w_step} "
+        f"init_step={args.w6_step_mult:g} (emb={args.w6_emb_step_mult or args.w6_step_mult:g}) lam={args.rate_lambda:g} fwht={not args.no_fwht}",
         flush=True,
     )
     if drive_dir is not None:
         print(f"[drive] Persistent Google Drive mirror ACTIVE -> {drive_dir}", flush=True)
     else:
         print("[drive] Google Drive mirror inactive (mount /content/drive/MyDrive or pass --drive-dir <path>)", flush=True)
-    print("=" * 94, flush=True)
+    print("=" * 96, flush=True)
 
     # Hardware GEMM sanity benchmark
     n_dim = 2048 if profile["backend"] != "cpu" else 512
@@ -591,17 +660,18 @@ def main() -> None:
 
     # Optional Streaming Roofline & HBM OOM-Safety Sweep (--bench-only)
     if args.bench_only:
-        print("\n=== RUNNING v6.2 EXACT STREAMING (W_kv=512) TPU/GPU ROOFLINE & HBM OOM-SAFETY SWEEP ===", flush=True)
+        print("\n=== RUNNING v6.3 EXACT STREAMING + EC-LSQ (W_kv=512) TPU/GPU ROOFLINE & HBM OOM-SAFETY SWEEP ===", flush=True)
         configs = [
-            ("v62_str_nr",       64, 512, 512, 128, False, False, False, 40),
-            ("v62_str_swarem",   64, 512, 512, 128, False, True,  False, 40),
-            ("v62_QAT_nr",       64, 512, 512, 128, False, False, True,  40),
-            ("v62_QAT_swarem",   64, 512, 512, 128, False, True,  True,  40),
-        ] if profile["backend"] != "cpu" else [("v62_cpu_smoke", 4, 64, 64, 32, False, False, True, 2)]
+            ("v63_str_nr",       64, 512, 512, 128, False, False, False, 40),
+            ("v63_str_swarem",   64, 512, 512, 128, False, True,  False, 40),
+            ("v63_ECLS_nr",      64, 512, 512, 128, False, False, True,  40),
+            ("v63_ECLS_swarem",  64, 512, 512, 128, False, True,  True,  40),
+        ] if profile["backend"] != "cpu" else [("v63_cpu_smoke", 4, 64, 64, 32, False, False, True, 2)]
         for cname, bb, tt, ww, cc, r_full, r_swa, qat, ks in configs:
             try:
                 cfg_b = SolomonV6Config(
                     swa_window=tt, swa_cache_len=ww, gla_chunk_size=cc, use_w6a7_qat=qat,
+                    learn_w_step=(qat and not args.no_learn_w_step),
                     w6_step_mult=args.w6_step_mult, dtype=dt_hw, use_remat=r_full, use_swa_remat=r_swa,
                 )
                 mod = SolomonV6Model(cfg_b)
@@ -624,7 +694,10 @@ def main() -> None:
                             lg, nst = mod.apply({"params": prm}, xx, hh, st_c, False, True)
                             loss = optax.softmax_cross_entropy_with_integer_labels(lg, yy).mean() / jnp.log(2.0)
                             if qat:
-                                loss = loss + args.rate_lambda * compute_w6_rate_bpp(prm, args.w6_step_mult)
+                                loss = loss + args.rate_lambda * compute_w6_rate_bpp(
+                                    prm, step_mult=cfg_b.w6_step_mult, emb_step_mult=cfg_b.w6_emb_step_mult,
+                                    qmax=cfg_b.eff_w_qmax, use_fwht=cfg_b.use_fwht,
+                                )
                             return loss, jax.lax.stop_gradient(nst)
                         (l, nst), g = jax.value_and_grad(lf, has_aux=True)(pp)
                         u, noo = tx.update(g, oo, pp)
@@ -677,21 +750,27 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Helper to load a checkpoint (needed for both --quant-audit and --resume-ckpt)
+    # Helper to load a float OR EC-LSQ checkpoint cleanly (auto-detects `*log_step` scalars in .npz!)
     def load_ckpt_params(ckpt_str: str):
         r_path = Path(ckpt_str)
-        print(f"[resume] Loading FP32 checkpoint from {r_path}...", flush=True)
-        cfg_tmpl = SolomonV6Config(swa_window=t_seq, swa_cache_len=swa_cache_len, gla_chunk_size=gla_chunk, dtype=dt_hw)
+        with np.load(r_path) as probe_npz:
+            has_lsq_steps = any(_is_log_step_key(k) for k in probe_npz.files)
+        kind_str = "EC-LSQ" if has_lsq_steps else "FP32 float"
+        print(f"[resume] Loading {kind_str} checkpoint from {r_path}...", flush=True)
+        cfg_tmpl = SolomonV6Config(
+            swa_window=t_seq, swa_cache_len=swa_cache_len, gla_chunk_size=gla_chunk,
+            use_w6a7_qat=has_lsq_steps, learn_w_step=has_lsq_steps, dtype=dt_hw,
+        )
         mod_tmpl = SolomonV6Model(cfg_tmpl)
         st_tmpl = init_stream_state(cfg_tmpl, 1)
         xb_t = jnp.zeros((1, t_seq), dtype=jnp.int32)
         hf_t = jnp.zeros((1, t_seq, 16), dtype=jnp.uint16)
         tmpl = mod_tmpl.init(jax.random.PRNGKey(0), xb_t, hf_t, st_tmpl, False, True)["params"]
         loaded = load_params_ckpt(r_path, tmpl)
-        print(f"[resume] Loaded {count_params(loaded):,} params cleanly!", flush=True)
-        return loaded
+        print(f"[resume] Loaded {count_params(loaded):,} params ({kind_str}) cleanly!", flush=True)
+        return loaded, has_lsq_steps
 
-    resumed_params = load_ckpt_params(args.resume_ckpt) if args.resume_ckpt else None
+    resumed_params, resumed_has_lsq = load_ckpt_params(args.resume_ckpt) if args.resume_ckpt else (None, False)
 
     # ======================================================================================
     # ZERO-SHOT QUANTIZATION AUDIT MODE (--quant-audit): 45s Complete Diagnostic Breakdown!
@@ -705,34 +784,57 @@ def main() -> None:
                     jax.random.PRNGKey(42), jnp.zeros((1, t_seq), dtype=jnp.int32),
                     jnp.zeros((1, t_seq, 16), dtype=jnp.uint16), init_stream_state(cfg_s, 1), False, True
                 )["params"]
+                resumed_has_lsq = False
             else:
                 raise ValueError("--quant-audit requires --resume-ckpt <path/to/solomon_v61_main_best.npz>")
 
+        # Strip `*log_step` for fixed-step rows so Flax apply never sees unused keys when auditing an EC-LSQ ckpt!
+        if resumed_has_lsq:
+            cfg_flt = SolomonV6Config(swa_window=t_seq, swa_cache_len=swa_cache_len, gla_chunk_size=gla_chunk, dtype=dt_hw)
+            tmpl_flt = SolomonV6Model(cfg_flt).init(
+                jax.random.PRNGKey(0), jnp.zeros((1, t_seq), dtype=jnp.int32),
+                jnp.zeros((1, t_seq, 16), dtype=jnp.uint16), init_stream_state(cfg_flt, 1), False, True
+            )["params"]
+            fixed_params, _ = merge_init_params_with_template(resumed_params, tmpl_flt)
+        else:
+            fixed_params = resumed_params
+
         audit_specs = [
-            ("00_BF16_baseline",      dict(quant_w_bits=0, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("01_A7_only_all",        dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("02_A7_noKV",            dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("03_A8_only_all",        dict(quant_w_bits=0, quant_act_bits=8, quant_kv_bits=8, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("04_W6_only_s048",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("05_W6_only_s035",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.35, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("06_W6_only_s025",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.25, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("07_W6_only_s018",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.18, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("08_W6_s035_emb018",     dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.35, w6_emb_step_mult=0.18, use_fwht=True)),
-            ("09_W6A7_v61_s048",      dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("10_W6A7_s028",          dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.28, w6_emb_step_mult=0.0,  use_fwht=True)),
-            ("11_W6A7_s028_noFWHT",   dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.28, w6_emb_step_mult=0.0,  use_fwht=False)),
-            ("12_W8A8_s012",          dict(quant_w_bits=8, quant_act_bits=8, quant_kv_bits=8, w6_step_mult=0.12, w6_emb_step_mult=0.0,  use_fwht=True)),
+            ("00_BF16_baseline",      dict(quant_w_bits=0, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("01_A7_only_all",        dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("02_A7_noKV",            dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("03_A8_only_all",        dict(quant_w_bits=0, quant_act_bits=8, quant_kv_bits=8, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("04_W6_only_s048",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("05_W6_only_s035",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.35, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("06_W6_only_s025",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.25, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("07_W6_only_s018",       dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.18, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("08_W6_s035_emb018",     dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.35, w6_emb_step_mult=0.18, use_fwht=True,  learn_w_step=False)),
+            ("09_W6A7_v61_s048",      dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.48, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("10_W6A7_s028",          dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.28, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
+            ("11_W6A7_s028_noFWHT",   dict(quant_w_bits=6, quant_act_bits=7, quant_kv_bits=7, w6_step_mult=0.28, w6_emb_step_mult=0.0,  use_fwht=False, learn_w_step=False)),
+            ("12_W8A8_s012",          dict(quant_w_bits=8, quant_act_bits=8, quant_kv_bits=8, w6_step_mult=0.12, w6_emb_step_mult=0.0,  use_fwht=True,  learn_w_step=False)),
         ]
         if args.synthetic_smoke and profile["backend"] == "cpu":
             audit_specs = [audit_specs[0], audit_specs[1], audit_specs[4], audit_specs[10], audit_specs[12]]
+        if resumed_has_lsq:
+            audit_specs.append((
+                "13_EC_LSQ_learned",
+                dict(
+                    quant_w_bits=args.quant_w_bits, quant_act_bits=args.quant_act_bits,
+                    quant_kv_bits=args.quant_kv_bits, w6_step_mult=args.w6_step_mult,
+                    w6_emb_step_mult=args.w6_emb_step_mult, use_fwht=(not args.no_fwht), learn_w_step=True,
+                ),
+            ))
 
         print("\n" + "=" * 108, flush=True)
-        print("ZERO-SHOT QUANTIZATION AUDIT ON SAVED FLOAT CHECKPOINT (NO RETRAINING!)", flush=True)
+        print("ZERO-SHOT QUANTIZATION AUDIT ON SAVED CHECKPOINT (NO RETRAINING!)", flush=True)
         print(f"{'Mode':22s} | {'STREAM bpb':10s} | {'Delta bpb':9s} | {'Payload MB':10s} | {'rANS MB':8s} | {'bpp':6s} | {'Zero%':6s} | {'Max|q|':6s}", flush=True)
         print("-" * 108, flush=True)
 
-        p_dev = jax.device_put(resumed_params)
-        p_host = jax.device_get(resumed_params)
+        p_fixed_dev = jax.device_put(fixed_params)
+        p_fixed_host = jax.device_get(fixed_params)
+        p_full_dev = jax.device_put(resumed_params) if resumed_has_lsq else p_fixed_dev
+        p_full_host = jax.device_get(resumed_params) if resumed_has_lsq else p_fixed_host
         base_bpb = None
         audit_rows = []
 
@@ -742,6 +844,8 @@ def main() -> None:
                 use_w6a7_qat=False, dtype=dt_hw, **qkw,
             )
             mod_a = SolomonV6Model(cfg_a)
+            p_d_use = p_full_dev if qkw["learn_w_step"] else p_fixed_dev
+            p_h_use = p_full_host if qkw["learn_w_step"] else p_fixed_host
 
             @jax.jit
             def _eval_one(p, chain_bases, td, hd):
@@ -760,12 +864,12 @@ def main() -> None:
                 return jnp.mean(c_losses)
 
             t_a0 = time.time()
-            bpb_val = float(_eval_one(p_dev, eval_chain_bases_dev, tok_dev, hf_dev))
+            bpb_val = float(_eval_one(p_d_use, eval_chain_bases_dev, tok_dev, hf_dev))
             if base_bpb is None:
                 base_bpb = bpb_val
             delta_val = bpb_val - base_bpb
             pay_mb = bpb_val * (raw_bytes_total / 8e6)
-            w_aud = audit_and_export_quant_archive(p_host, cfg_a, merge_table_bytes, export_path=None)
+            w_aud = audit_and_export_quant_archive(p_h_use, cfg_a, merge_table_bytes, export_path=None)
             dt_a = time.time() - t_a0
             print(
                 f"{label:22s} | {bpb_val:10.5f} | {delta_val:+9.5f} | {pay_mb:10.3f} | "
@@ -783,16 +887,17 @@ def main() -> None:
                 "per_tensor_rans_bpp": w_aud["per_tensor_rans_bpp"],
                 "zero_sparsity_pct": w_aud["zero_sparsity_pct"],
                 "max_abs_q": w_aud["max_abs_q"],
+                "learned_step_summary": w_aud["learned_step_summary"] if qkw["learn_w_step"] else None,
             })
 
         print("=" * 108, flush=True)
         audit_out = {
-            "version": "solomon_hybrid_v62_quant_audit",
+            "version": "solomon_hybrid_v63_quant_audit",
             "checkpoint": args.resume_ckpt,
             "eval_scored_mb": round(eval_scored_mb, 2),
             "rows": audit_rows,
         }
-        audit_path = out_dir / f"solomon_v62_quant_audit{tag_sfx}.json"
+        audit_path = out_dir / f"solomon_v63_quant_audit{tag_sfx}.json"
         audit_path.write_text(json.dumps(audit_out, indent=2))
         mirror_to_drive(audit_path, drive_dir)
         print("COPY-PASTEABLE QUANT-AUDIT JSON:", flush=True)
@@ -874,13 +979,14 @@ def main() -> None:
         q_a = args.quant_act_bits if is_qat else 0
         q_kv = args.quant_kv_bits if is_qat else 0
         use_fwht = (not args.no_fwht) if is_qat else True
+        learn_step = bool(is_qat and q_w > 0 and (not args.no_learn_w_step))
 
         print(
             f"\n>>> [{tag}] {name}\n"
             f"    B={b_run}, T={t_seq}, W_kv={swa_cache_len}, ep_steps={steps_per_epoch} ({n_super_ep}x{ks_eff}), "
-            f"lr={peak_lr:.2e} (min {min_lr:.1e}, warmup {eff_warmup} st), W{q_w}A{q_a}KV{q_kv} step={args.w6_step_mult:g}, "
-            f"rate_lambda={rate_lambda:g}, min_delta={min_delta:.4f}, patience={args.lr_patience}/{args.stop_patience}, "
-            f"max_ep={'INF' if max_epochs <= 0 else max_epochs}",
+            f"lr={peak_lr:.2e} (min {min_lr:.1e}, warmup {eff_warmup} st), W{q_w}A{q_a}KV{q_kv} ec_lsq={learn_step} "
+            f"init_step={args.w6_step_mult:g}, rate_lambda={rate_lambda:g}, min_delta={min_delta:.4f}, "
+            f"patience={args.lr_patience}/{args.stop_patience}, max_ep={'INF' if max_epochs <= 0 else max_epochs}",
             flush=True,
         )
 
@@ -894,6 +1000,7 @@ def main() -> None:
                 quant_act_bits=q_a,
                 quant_kv_bits=q_kv,
                 use_fwht=use_fwht,
+                learn_w_step=learn_step,
                 w6_step_mult=args.w6_step_mult,
                 w6_emb_step_mult=args.w6_emb_step_mult,
                 dtype=dt_hw,
@@ -903,15 +1010,27 @@ def main() -> None:
             mod_try = SolomonV6Model(cfg_try)
             st_init = init_stream_state(cfg_try, b_run)
             xb0, _, hfb0 = slice_batch_dev(tok_dev, hf_dev, pos_ep1, t_seq)
+            n_added_steps = 0
+            p_tmpl = mod_try.init(jax.random.PRNGKey(42), xb0, hfb0, st_init, False, True)["params"]
             if init_params is None:
-                p_try = mod_try.init(jax.random.PRNGKey(42), xb0, hfb0, st_init, False, True)["params"]
+                p_try = p_tmpl
             else:
-                p_try = jax.device_put(init_params)
+                p_merged, n_added_steps = merge_init_params_with_template(init_params, p_tmpl)
+                p_try = jax.device_put(p_merged)
 
             n_params = count_params(p_try)
+
+            def _wd_mask(prm):
+                return jax.tree_util.tree_map_with_path(
+                    lambda kp, _: not _is_log_step_key("/".join(str(k.key if hasattr(k, "key") else k) for k in kp)),
+                    prm,
+                )
+
             tx = optax.chain(
                 optax.clip_by_global_norm(1.0),
-                optax.inject_hyperparams(optax.adamw)(learning_rate=peak_lr, weight_decay=0.02),
+                optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
+                    learning_rate=peak_lr, weight_decay=0.02, mask=_wd_mask,
+                ),
             )
             os_try = tx.init(p_try)
 
@@ -1001,8 +1120,9 @@ def main() -> None:
                     rb = jnp.array(0.0, dtype=jnp.float32)
                 return ce_mean, rb
 
+            lsq_note = f" (+{n_added_steps} EC-LSQ log_step scalars initialized)" if n_added_steps > 0 else ""
             print(
-                f"    Params: {n_params:,} | trying remat=(full={r_full}, swa={r_swa}) | compiling {ks_eff}-step streaming XLA graph...",
+                f"    Params: {n_params:,}{lsq_note} | trying remat=(full={r_full}, swa={r_swa}) | compiling {ks_eff}-step streaming XLA graph...",
                 flush=True,
             )
             try:
@@ -1125,10 +1245,12 @@ def main() -> None:
                             "rate_surrogate_bpp": round(ev_rate, 5),
                             "metric_mdl_bpb": round(metric_now, 6),
                             "per_tensor_rans_mb": w_live["per_tensor_rans_archive_mb"] if w_live else None,
+                            "learned_step_summary": w_live["learned_step_summary"] if (w_live and compiled_cfg.learn_w_step) else None,
                             "lr": dec.old_lr,
                             "quant_w_bits": compiled_cfg.eff_w_bits,
                             "quant_act_bits": compiled_cfg.eff_act_bits,
                             "quant_kv_bits": compiled_cfg.eff_kv_bits,
+                            "learn_w_step": compiled_cfg.learn_w_step,
                             "rate_lambda": rate_lambda,
                             "w6_step_mult": compiled_cfg.w6_step_mult,
                             "w6_emb_step_mult": compiled_cfg.w6_emb_step_mult,
@@ -1145,9 +1267,18 @@ def main() -> None:
             if is_qat and w_live is not None:
                 w_mb_now = w_live["per_tensor_rans_archive_mb"]
                 s_hp_now = 2.0 * w_mb_now + 0.18 + est_mb
+                s_ltcb_now = w_mb_now + 0.18 + est_mb
+                ls_sum = w_live.get("learned_step_summary") or {}
+                ls_str = (
+                    f" | s=[{ls_sum['min']:.2f}..{ls_sum['median']:.2f}..{ls_sum['max']:.2f} "
+                    f"emb={ls_sum['tok_emb']:.2f} mlp={ls_sum['mlp_mean']:.2f}]"
+                    if (compiled_cfg.learn_w_step and ls_sum and ls_sum.get("mlp_mean") is not None)
+                    else ""
+                )
                 m_str = (
                     f"STREAM={ev_bpb:.5f} ({est_mb:.2f} MB) | rANS={w_mb_now:.3f} MB ({w_live['per_tensor_rans_bpp']:.2f} bpp, "
-                    f"{w_live['zero_sparsity_pct']:.1f}%z) | HP~{s_hp_now:.2f} | MDL={metric_now:.5f} (best={dec.best_strict:.5f})"
+                    f"{w_live['zero_sparsity_pct']:.1f}%z){ls_str} | HP~{s_hp_now:.2f} LTCB~{s_ltcb_now:.2f} | "
+                    f"MDL={metric_now:.5f} (best={dec.best_strict:.5f})"
                 )
             else:
                 m_str = f"STREAM={ev_bpb:.5f} bpb ({est_mb:.2f} MB | best={dec.best_strict:.5f} @ ep {ctrl.best_epoch})"
@@ -1164,6 +1295,7 @@ def main() -> None:
                 "streaming_raw_bpb": round(ev_bpb, 5),
                 "rate_surrogate_bpp": round(ev_rate, 4),
                 "per_tensor_rans_mb": w_live["per_tensor_rans_archive_mb"] if w_live else None,
+                "learned_step_summary": w_live["learned_step_summary"] if (w_live and compiled_cfg.learn_w_step) else None,
                 "metric": round(metric_now, 5),
                 "lr": dec.old_lr,
                 "improved_strict": dec.improved_strict,
@@ -1223,7 +1355,8 @@ def main() -> None:
             ram_emb_dim=cfg.ram_emb_dim, mem_proj_dim=cfg.mem_proj_dim, pfn_dim=cfg.pfn_dim,
             use_w6a7_qat=cfg.use_w6a7_qat, quant_w_bits=cfg.quant_w_bits,
             quant_act_bits=cfg.quant_act_bits, quant_kv_bits=cfg.quant_kv_bits,
-            use_fwht=cfg.use_fwht, w6_step_mult=cfg.w6_step_mult, w6_emb_step_mult=cfg.w6_emb_step_mult,
+            use_fwht=cfg.use_fwht, learn_w_step=cfg.learn_w_step,
+            w6_step_mult=cfg.w6_step_mult, w6_emb_step_mult=cfg.w6_emb_step_mult,
             use_remat=False, use_swa_remat=False, dtype=cfg.dtype,
         )
         model = SolomonV6Model(eval_cfg)
@@ -1361,9 +1494,9 @@ def main() -> None:
     exact_main_eval = {}
 
     if "S2_MAIN" in selected:
-        p_main, cfg_main, results["s2_main_v62"] = run_adaptive_stage(
+        p_main, cfg_main, results["s2_main_v63"] = run_adaptive_stage(
             tag="S2_MAIN",
-            name="SOLOMON-HYBRID v6.2 Streaming Deep 8L Unique (5 SWA + 3 GLA-SSD) BPE-4096 + Token BAYES-RAM",
+            name="SOLOMON-HYBRID v6.3 Streaming Deep 8L Unique (5 SWA + 3 GLA-SSD) BPE-4096 + Token BAYES-RAM",
             is_qat=False,
             init_params=resumed_params,
             peak_lr=args.peak_lr,
@@ -1372,16 +1505,17 @@ def main() -> None:
             rate_lambda=0.0,
             min_delta=args.min_delta,
             max_epochs=args.max_epochs,
-            ckpt_path=out_dir / f"solomon_v62_main_best{tag_sfx}.npz",
+            ckpt_path=out_dir / f"solomon_v63_main_best{tag_sfx}.npz",
         )
         p_final, final_cfg = p_main, cfg_main
         if not args.skip_main_exact:
             exact_main_eval = eval_exact_100m_streaming(p_main, cfg_main, label="BF16_MAIN", run_online=False)
 
     if "S2_QAT" in selected:
+        lsq_lbl = "EC-LSQ" if not args.no_learn_w_step else "Fixed-Step"
         p_qat, cfg_qat, results["s2_w6a7_rdqat"] = run_adaptive_stage(
             tag="S2_QAT",
-            name=f"SOLOMON-HYBRID v6.2 Smooth Streaming W{args.quant_w_bits}A{args.quant_act_bits}KV{args.quant_kv_bits} RD-QAT",
+            name=f"SOLOMON-HYBRID v6.3 {lsq_lbl} Streaming W{args.quant_w_bits}A{args.quant_act_bits}KV{args.quant_kv_bits} RD-QAT",
             is_qat=True,
             init_params=p_main,
             peak_lr=args.qat_lr,
@@ -1390,7 +1524,7 @@ def main() -> None:
             rate_lambda=args.rate_lambda,
             min_delta=args.qat_min_delta,
             max_epochs=args.qat_max_epochs,
-            ckpt_path=out_dir / f"solomon_v62_qat_best{tag_sfx}.npz",
+            ckpt_path=out_dir / f"solomon_v63_qat_best{tag_sfx}.npz",
         )
         p_final, final_cfg = p_qat, cfg_qat
 
@@ -1400,9 +1534,10 @@ def main() -> None:
         exp_cfg = final_cfg if final_cfg.eff_w_bits > 0 else SolomonV6Config(
             use_w6a7_qat=True, quant_w_bits=args.quant_w_bits, quant_act_bits=args.quant_act_bits,
             quant_kv_bits=args.quant_kv_bits, use_fwht=(not args.no_fwht),
+            learn_w_step=False,
             w6_step_mult=args.w6_step_mult, w6_emb_step_mult=args.w6_emb_step_mult,
         )
-        export_path = out_dir / f"solomon_v62_w{exp_cfg.eff_w_bits}_export{tag_sfx}.npz"
+        export_path = out_dir / f"solomon_v63_w{exp_cfg.eff_w_bits}_export{tag_sfx}.npz"
         export_stats = audit_and_export_quant_archive(
             jax.device_get(p_final), exp_cfg, merge_table_bytes, export_path=export_path, drive_dir=drive_dir
         )
@@ -1413,10 +1548,14 @@ def main() -> None:
             f"{export_stats['zero_sparsity_pct']:.1f}% zeros) | zlib={export_stats['zlib_plus_bpe_mb']} MB",
             flush=True,
         )
+        if export_stats.get("learned_step_summary") and exp_cfg.learn_w_step:
+            print(f"[ec-lsq] Learned per-tensor step water-filling: {json.dumps(export_stats['learned_step_summary'])}", flush=True)
 
     exact_final_eval, hp_scoreboard = {}, {}
     if p_final is not None and final_cfg is not None:
-        final_label = f"W{final_cfg.eff_w_bits}A{final_cfg.eff_act_bits}_QAT" if final_cfg.eff_w_bits > 0 else "BF16_MAIN"
+        final_label = f"W{final_cfg.eff_w_bits}A{final_cfg.eff_act_bits}_ECLS" if final_cfg.learn_w_step else (
+            f"W{final_cfg.eff_w_bits}A{final_cfg.eff_act_bits}_QAT" if final_cfg.eff_w_bits > 0 else "BF16_MAIN"
+        )
         exact_final_eval = eval_exact_100m_streaming(
             p_final, final_cfg, label=final_label, run_online=(not args.skip_online_bong)
         )
@@ -1440,9 +1579,9 @@ def main() -> None:
         }
 
     deltas = {}
-    if "s2_main_v62" in results and "s2_w6a7_rdqat" in results:
+    if "s2_main_v63" in results and "s2_w6a7_rdqat" in results:
         deltas["quant_rdqat_grid_gap_raw_bpb"] = round(
-            results["s2_w6a7_rdqat"]["best_streaming_grid_raw_bpb"] - results["s2_main_v62"]["best_streaming_grid_raw_bpb"], 5
+            results["s2_w6a7_rdqat"]["best_streaming_grid_raw_bpb"] - results["s2_main_v63"]["best_streaming_grid_raw_bpb"], 5
         )
     if exact_main_eval and exact_final_eval and final_cfg is not None and final_cfg.eff_w_bits > 0:
         deltas["quant_exact100m_streaming_gap_raw_bpb"] = round(
@@ -1450,7 +1589,7 @@ def main() -> None:
         )
 
     summary = {
-        "version": "solomon_hybrid_v62_streaming_smooth_rdqat",
+        "version": "solomon_hybrid_v63_streaming_ecls_rdqat",
         "drive_mirror_dir": str(drive_dir) if drive_dir is not None else None,
         "run_tag": args.run_tag,
         "resume_ckpt": args.resume_ckpt,
@@ -1461,6 +1600,7 @@ def main() -> None:
             "gla_chunk_size": gla_chunk, "steps_per_epoch": steps_per_epoch,
             "quant_w_bits": args.quant_w_bits, "quant_act_bits": args.quant_act_bits,
             "quant_kv_bits": args.quant_kv_bits, "use_fwht": not args.no_fwht,
+            "learn_w_step": not args.no_learn_w_step,
             "w6_step_mult": args.w6_step_mult, "w6_emb_step_mult": args.w6_emb_step_mult,
             "rate_lambda": args.rate_lambda, "lr_patience": args.lr_patience, "stop_patience": args.stop_patience,
             "min_delta": args.min_delta, "qat_min_delta": args.qat_min_delta,
@@ -1473,13 +1613,13 @@ def main() -> None:
         "exact_final_streaming_eval": exact_final_eval,
         "enwik8_hp_scoreboard": hp_scoreboard,
     }
-    summary_path = out_dir / f"solomon_v62_summary{tag_sfx}.json"
+    summary_path = out_dir / f"solomon_v63_summary{tag_sfx}.json"
     summary_path.write_text(json.dumps(summary, indent=2))
     mirror_to_drive(summary_path, drive_dir)
-    print("\n" + "=" * 94, flush=True)
-    print("COPY-PASTEABLE SOLOMON-HYBRID v6.2 SUMMARY JSON:", flush=True)
+    print("\n" + "=" * 96, flush=True)
+    print("COPY-PASTEABLE SOLOMON-HYBRID v6.3 SUMMARY JSON:", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
-    print("=" * 94, flush=True)
+    print("=" * 96, flush=True)
 
 
 if __name__ == "__main__":

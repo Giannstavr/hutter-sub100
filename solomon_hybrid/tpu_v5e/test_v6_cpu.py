@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-SOLOMON-HYBRID v6.1 Pre-Flight Mathematical Verification Suite (CPU JAX).
-Verifies EVERY v6.1 invariant BEFORE running on TPU v5e-1 / GPU:
+SOLOMON-HYBRID v6.3 Pre-Flight Mathematical Verification Suite (CPU JAX).
+Verifies EVERY v6.3 invariant BEFORE running on TPU v5e-1 / GPU:
   T1: B=64 FWHT involution & exact C++ parity (0x09a2b284aa11d00d)
   T2: GLA-SSD (H=6, DH=64) C=128 vs C=1 exact streaming parity (max_diff < 1e-5)
   T3: FULL 15.88M BPE-4096 MODEL STRICT CAUSALITY (mutates BOTH tok_ids & hf_u16 -> max_leak == 0.0!)
@@ -12,6 +12,9 @@ Verifies EVERY v6.1 invariant BEFORE running on TPU v5e-1 / GPU:
       + per-lane state reset causality proof (zero leak on lane 0!)
   T8: Streaming Gradients across ALL 3 Remat Policies (none / swa_remat / full_remat) + Zero-Recompile
       Dynamic LR Injection + AdaptivePlateauController Complete State-Machine Proof!
+  T9: Dead-Column 1/scale Gradient Fix + Smooth Charbonnier Zero-Grad + Granular W0/W6/W8 & A0/A7/A8 Proof!
+  T10: Entropy-Constrained LSQ (EC-LSQ) End-to-End Proof (61/61 learned log_step scalars, float->EC-LSQ merge,
+       strictly negative rate grads on all 61 matrices, finite non-zero LSQ CE grads, zero-WD mask, & archive parity!)
 """
 import time
 import numpy as np
@@ -29,14 +32,18 @@ from solomon_v6_model import (
     init_stream_state,
     reset_stream_state_where,
 )
-from run_v6_breakthrough import AdaptivePlateauController
+from run_v6_breakthrough import (
+    AdaptivePlateauController,
+    audit_and_export_quant_archive,
+    merge_init_params_with_template,
+)
 
 
 def main():
-    print("=" * 88, flush=True)
-    print("SOLOMON-HYBRID v6.1 PRE-FLIGHT VERIFICATION (STREAMING + PLATEAU + 15.88M + W6A7)", flush=True)
+    print("=" * 92, flush=True)
+    print("SOLOMON-HYBRID v6.3 PRE-FLIGHT VERIFICATION (STREAMING + EC-LSQ + 15.88M + W6A7)", flush=True)
     print(f"JAX {jax.__version__} | Devices: {jax.devices()}", flush=True)
-    print("=" * 88, flush=True)
+    print("=" * 92, flush=True)
 
     # T1: Exact B=64 FWHT parity
     v_np = np.array([((i * 17) % 31 - 15) * 0.25 for i in range(64)], dtype=np.float32)
@@ -293,7 +300,69 @@ def main():
         f"(vs live={live_grad_norm:.4f}) | Granular A7/W6/W8A8 PASS!",
         flush=True,
     )
-    print("\nALL 9 SOLOMON-HYBRID v6.2 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
+
+    # T10: Entropy-Constrained LSQ (EC-LSQ) End-to-End Proof (all 61 quantized 2D matrices!)
+    cfg_ecls = SolomonV6Config(
+        dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64,
+        use_w6a7_qat=True, learn_w_step=True, w6_step_mult=0.24, use_remat=False,
+    )
+    mod_ecls = SolomonV6Model(cfg_ecls)
+    tmpl_ecls = mod_ecls.init(jax.random.PRNGKey(101), x_c, hf_c)["params"]
+    p_ecls, n_added = merge_init_params_with_template(cp, tmpl_ecls)
+    assert n_added == 61, f"Expected 61 EC-LSQ log_step scalars (all 2D quantized matrices), got {n_added}"
+    assert count_params(p_ecls) == count_params(cp) + 61
+
+    # Reverse strip (EC-LSQ -> float template) must also work cleanly!
+    p_stripped, n_added_rev = merge_init_params_with_template(p_ecls, cp)
+    assert n_added_rev == 0 and count_params(p_stripped) == count_params(cp)
+
+    # Opposing Shannon water-filling gradients: CE grad finite & active, rate grad strictly < 0 on ALL 61 matrices!
+    def _ce_only(prm):
+        lg = mod_ecls.apply({"params": prm}, x_c, hf_c)
+        return optax.softmax_cross_entropy_with_integer_labels(lg, y_c).mean() / jnp.log(2.0)
+
+    def _rate_only(prm):
+        return compute_w6_rate_bpp(prm, step_mult=cfg_ecls.w6_step_mult, qmax=cfg_ecls.eff_w_qmax, use_fwht=True)
+
+    g_ce = jax.grad(_ce_only)(p_ecls)
+    g_rt = jax.grad(_rate_only)(p_ecls)
+
+    ce_lsq_grads = []
+    rt_lsq_grads = []
+    for kp, leaf in jax.tree_util.tree_flatten_with_path(g_ce)[0]:
+        key = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+        if key.rsplit("/", 1)[-1].endswith("log_step"):
+            ce_lsq_grads.append(float(leaf[0]))
+    for kp, leaf in jax.tree_util.tree_flatten_with_path(g_rt)[0]:
+        key = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+        if key.rsplit("/", 1)[-1].endswith("log_step"):
+            rt_lsq_grads.append(float(leaf[0]))
+
+    assert len(ce_lsq_grads) == 61 and len(rt_lsq_grads) == 61
+    assert all(np.isfinite(v) for v in ce_lsq_grads) and sum(abs(v) > 1e-8 for v in ce_lsq_grads) == 61
+    assert all(np.isfinite(v) and v < -1e-6 for v in rt_lsq_grads), (
+        f"Rate gradient must be strictly negative on all 61 matrices! max={max(rt_lsq_grads)}"
+    )
+
+    # Verify audit_and_export_quant_archive strictly honors learned per-tensor `log_step`!
+    aud_init = audit_and_export_quant_archive(p_ecls, cfg_ecls, merge_table_bytes=11522, export_path=None)
+    p_ecls_mut = dict(p_ecls)
+    p_ecls_mut["tok_emb_log_step"] = jnp.array([np.log(0.60)], dtype=jnp.float32)
+    aud_mut = audit_and_export_quant_archive(p_ecls_mut, cfg_ecls, merge_table_bytes=11522, export_path=None)
+    assert aud_init["learned_step_summary"]["count"] == 61
+    assert abs(aud_init["learned_step_summary"]["tok_emb"] - 0.24) < 1e-3
+    assert abs(aud_mut["learned_step_summary"]["tok_emb"] - 0.60) < 1e-3
+    assert aud_mut["per_tensor_rans_archive_mb"] < aud_init["per_tensor_rans_archive_mb"] - 0.15, (
+        f"Coarsening tok_emb_log_step should shrink rANS archive! {aud_init['per_tensor_rans_archive_mb']} -> {aud_mut['per_tensor_rans_archive_mb']}"
+    )
+
+    print(
+        f"[T10] EC-LSQ 61/61 Matrices: float->ECLS +{n_added} | all 61 rate_grads<0 (max={max(rt_lsq_grads):.5f}) | "
+        f"all 61 CE_grads active (norm={float(np.linalg.norm(ce_lsq_grads)):.4f}) | "
+        f"rANS tok_emb 0.24->0.60: {aud_init['per_tensor_rans_archive_mb']:.3f}->{aud_mut['per_tensor_rans_archive_mb']:.3f} MB (PASS!)",
+        flush=True,
+    )
+    print("\nALL 10 SOLOMON-HYBRID v6.3 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
 
 
 if __name__ == "__main__":

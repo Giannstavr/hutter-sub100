@@ -61,10 +61,32 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
      1. **Dead-Column `1/scale` Gradient Explosion Bug:** Pruned zero columns shrank `w6_active_sigma_scale` proportional to `lr`, doubling `gn` (`0.25 → 0.36 → 0.63 → 1.25 → 2.52 → 4.72`) on every LR halving and causing `clip_by_global_norm(1.0)` to throttle cross-entropy gradients by `4.7×`.
      2. **Under-Utilized `W6 [-31, 31]` Dynamic Range:** `w6_step_mult = 0.48` kept weights in `{-6..+6}` (`3×` higher quantization variance than `step_mult = 0.28`).
      3. **Shannon Memorization vs `enwik8` `2×W` Penalty:** `rate_lambda = 0.50` (8× harsher than `enwik9`'s `0.06`) pruned `78.6%` of weights into `2.863 MB` (`22.9 Mbits` total), physically unable to hold `3.21 MB` (`25.7 Mbits`) of `enwik8`-specific memorization.
-2. **`v6.2` Engineering Fixes (Verified `9/9` CPU Pre-Flight Proofs, ZERO Float Retraining Needed!):**
-   - **Tensor-Relative Dead-Column Floor (`0.50×`) + Smooth Charbonnier Deadzone Rate (`eps=0.25`):** Eliminates dead-column scale collapse and L1 cusp chattering (`T9`: `dead_col_gn < 0.02` on single `16K` matrix → `< 0.0005` on `15.88M` model vs `4.72` in `v6.1`).
-   - **45s Zero-Shot `--quant-audit` Mode:** Loads saved `solomon_v61_main_best.npz` and isolates `BF16`, `A7-only`, `A7-noKV`, `A8-only`, `W6-only` (`step=0.48/0.35/0.25/0.18`), `fine-emb`, `W6A7`, `no-FWHT`, and `W8A8` on the `4.54 MB` streaming-warm grid + exact `PerTensor-rANS`.
-   - **Automatic Persistent Google Drive Mirroring (`--drive-dir auto`) + `+15%` Faster QAT (`remat=False` default with OOM fallback) + Live Exact `PerTensor-rANS MB` every QAT epoch.**
+2. **`v6.2` Engineering Fixes & Live TPU `v5e-1` 13-Mode Zero-Shot `--quant-audit` (`solomon_v61_main_best.npz`, NO Retraining!):**
+   - **Tensor-Relative Dead-Column Floor (`0.50×`) + Smooth Charbonnier Deadzone Rate (`eps=0.25`):** Eliminates dead-column scale collapse and L1 cusp chattering (`T9`: `dead_col_gn = 0.01115` on `16K` matrix → `< 0.0005` on `15.88M` model vs `4.72` in `v6.1`).
+   - **Live Zero-Shot `--quant-audit` on `solomon_v61_main_best.npz` (`4.54 MB` deterministic streaming-warm grid):**
+
+| Mode | `STREAM bpb` | `Δ vs BF16` | `Payload MB` | `PerTensor-rANS MB` | `bpp` | `Zero%` | `Max|q|` |
+|---|---|---|---|---|---|---|---|
+| `00_BF16_baseline` | **`0.81129`** | `+0.00000` | `10.141` | `31.778` | `16.000` | `0.0%` | `0` |
+| `01_A7_only_all` | **`0.82178`** | **`+0.01048`** | `10.272` | `31.778` | `16.000` | `0.0%` | `0` |
+| `02_A7_noKV` | `0.82102` | `+0.00972` | `10.263` | `31.778` | `16.000` | `0.0%` | `0` |
+| `03_A8_only_all` | `0.81398` | `+0.00269` | `10.175` | `31.778` | `16.000` | `0.0%` | `0` |
+| `04_W6_only_s048` | `1.30630` | `+0.49500` | `16.329` | `6.313` | `3.120` | `19.2%` | `10` |
+| `05_W6_only_s035` | `1.09660` | `+0.28530` | `13.707` | `7.204` | `3.570` | `14.1%` | `14` |
+| `06_W6_only_s025` | `0.97012` | `+0.15882` | `12.126` | `8.159` | `4.051` | `10.1%` | `19` |
+| `07_W6_only_s018` | **`0.90007`** | **`+0.08878`** | `11.251` | `9.095` | `4.523` | `7.3%` | `27` |
+| `08_W6_s035_emb018` | `1.07395` | `+0.26266` | `13.424` | `7.423` | `3.680` | `13.3%` | `24` |
+| `09_W6A7_v61_s048` | `1.31342` | `+0.50213` | `16.418` | `6.313` | `3.120` | `19.2%` | `10` |
+| `10_W6A7_s028` | `1.01196` | `+0.20067` | `12.650` | `7.837` | `3.889` | `11.3%` | `17` |
+| `11_W6A7_s028_noFWHT` | `1.04694` | `+0.23565` | `13.087` | `7.800` | `3.870` | `11.7%` | `18` |
+| `12_W8A8_s012` | `0.85657` | `+0.04528` | `10.707` | `10.276` | `5.119` | `4.9%` | `40` |
+
+   - **5 Proven Conclusions Driving `v6.3` Entropy-Constrained LSQ (`EC-LSQ`):**
+     1. **`A7` activations & `SWA KV A7` are completely innocent:** only `+0.01048 bpb` total (`SWA KV A7 = +0.00076 bpb = 9.5 KB`) zero-shot — vindicating our AVX2 `W6A7` silicon kernel (`22.5 MAC/cyc`).
+     2. **`B=64` FWHT saves `-0.03498 bpb` (`-437 KB`)** zero-shot (`10` vs `11`) at identical `bpp`.
+     3. **Fixed `step_mult = 0.48` was the massive self-inflicted wound:** `+0.495 bpb` shock with `Max|q| = 10` (wasting `2/3` of `[-31, 31]`). Quantization distortion follows textbook Hessian quadratic scaling `ΔL ≈ 2.5 · s²` (`s=0.18` achieves `Max|q|=27` and `5.6×` less error: `+0.0888 bpb`).
+     4. **Heterogeneous tensor sensitivity (`08` vs `05`):** refining ONLY `tok_emb/ram_emb` (`10%` of params) to `0.18` saved `-0.283 MB` payload for `+0.219 MB` weights (`η = 1.29×` even zero-shot!).
+     5. **`v6.3` Entropy-Constrained LSQ (`EC-LSQ`):** Learns a differentiable per-tensor `log_step` (zero weight decay, `0 B` archive overhead since baked into per-column FP16 scales) across **all `61` quantized 2D matrices** (including `mem_proj` for `100%` forward/rate/export parity), jointly driven by exact Esser et al. LSQ CE gradient (`+2·ΔD_l`) and Charbonnier rate gradient (`-λ·(N_l/N_tot)·c_l/ln 2`) to solve **exact Shannon reverse water-filling** directly from the saved Drive float checkpoint (`solomon_v61_main_best.npz`) with ZERO float retraining!
 
 
 

@@ -1,8 +1,8 @@
 """
-SOLOMON-HYBRID v6.1 ("Pure Bitter-Lesson BPE-4096 + Deep 15.6M Non-Looped Streaming MXU Core")
+SOLOMON-HYBRID v6.3 ("BPE-4096 + Deep 15.88M Streaming MXU Core + Entropy-Constrained LSQ")
 in Pure JAX / Flax Linen (GPU T4/L4/A100/H100 & TPU v5e-1/v6e-1 Native).
 
-v6.1 Breakthrough Architecture (Zero-Cold-Start Exact Streaming + Deep 15.88M Non-Looped Core):
+v6.3 Breakthrough Architecture (Zero-Cold-Start Exact Streaming + Deep 15.88M Core + EC-LSQ):
   1. Pure Bitter-Lesson Lossless BPE-4096 (r = 2.884 raw B/tok on enwik8, ZERO human/Wiki regexes):
      Eliminates fixed byte-chunk right-shift lag & 4-phase word-slicing completely! Every layer sees the exact
      previous token directly, with T=512 tokens = ~1,477 raw bytes context per step.
@@ -11,13 +11,17 @@ v6.1 Breakthrough Architecture (Zero-Cold-Start Exact Streaming + Deep 15.88M No
        with translation-invariant relative RoPE so every token attends to its exact full 512-token window!
      - 3 Chunk-128 GLA-SSD layers carry exact FP32 recurrent state M [B, 6, 64, 64] (18.9 MB @ B=64!) across the
        entire 1.56 MB stream with ZERO window-boundary resets (exact continuous infinite-horizon recurrence!).
-  3. 99.87% FWHT-64 + Sparsity-Invariant Active-Sigma W6A7 Coverage:
-     Tied tok_emb/lm_head (384x4096), ram_tok_emb (64x4096), Engram gates (256x384), and PFN layers are 64-aligned.
+  3. 99.87% FWHT-64 + Entropy-Constrained LSQ (EC-LSQ) W6A7 Coverage:
+     Every quantized 2D kernel (all 61 matrices: tied tok_emb/lm_head, ram_emb, mem_proj, SWA, GLA, Engram, MLP, PFN)
+     learns its own differentiable per-tensor `log_step`, automatically solving exact Shannon reverse water-filling
+     (fine steps on sensitive tok_emb/attention, coarse sparse steps on redundant MLP weights) with 0 B archive overhead
+     since the step is baked directly into per-column FP16 scales!
   4. Token-Level 5-Way BAYES-RAM Fusion with Zero-Allocation Scatter-Add Logit Residual + 24.0 softcap.
 """
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
@@ -56,8 +60,9 @@ class SolomonV6Config:
     quant_act_bits: int = -1    # -1=inherit; 0=FP/BF16, 7=A7 [-64,63], 8=A8 [-128,127]
     quant_kv_bits: int = -1     # -1=inherit; 0=FP/BF16, 7=A7, 8=A8 for SWA K/V cache
     use_fwht: bool = True       # Exact B=64 orthogonal Walsh-Hadamard rotation before quantization
-    w6_step_mult: float = 0.30  # Sparsity-invariant active-sigma step (0.30 uses W6 [-31..31] cleanly!)
-    w6_emb_step_mult: float = 0.0  # Optional finer step for tied tok_emb/lm_head & ram_emb (0.0 = same as w6_step_mult)
+    learn_w_step: bool = False  # Entropy-Constrained LSQ: learnable per-tensor log_step (all 61 quantized matrices; 0 B archive tax!)
+    w6_step_mult: float = 0.24  # Initial sparsity-invariant active-sigma step (0.24 starts at ~0.97 bpb!)
+    w6_emb_step_mult: float = 0.0  # Optional finer init step for tied tok_emb/lm_head & ram_emb (0.0 = same)
     use_remat: bool = False     # Full block rematerialization
     use_swa_remat: bool = False # Lightweight SWA-attention-only remat (~4% FLOPs, saves ~2.5 GB HBM!)
     dtype: jnp.dtype = jnp.bfloat16
@@ -140,34 +145,42 @@ def fwht64_last_axis(x: jnp.ndarray) -> jnp.ndarray:
     return out.reshape(orig_shape).astype(x.dtype)
 
 
-def w6_active_sigma_scale(w_f32: jnp.ndarray, step_mult: float = 0.30, qmax: float = 31.0) -> jnp.ndarray:
+def w6_active_sigma_scale(w_f32: jnp.ndarray, step_mult: Any = 0.24, qmax: float = 31.0) -> jnp.ndarray:
     """Sparsity-invariant per-column quantization step strictly respecting |q| <= qmax!
-    Includes a tensor-relative dead-column floor (0.50 * tensor scale) so pruned zero columns
-    NEVER collapse scale -> 0 (cures the 1/lr dead-column gradient explosion caught in v6.1 S2_QAT!)."""
-    w2 = w_f32 * w_f32
+    Stops gradient through w_f32 statistics while staying 100% differentiable w.r.t. scalar `step_mult`
+    (enables exact Entropy-Constrained LSQ water-filling across all 61 quantized matrices!).
+    Includes a 0.50x tensor-relative dead-column floor so pruned columns NEVER collapse scale -> 0."""
+    w_sg = jax.lax.stop_gradient(w_f32)
+    w2 = w_sg * w_sg
     m2 = jnp.mean(w2, axis=0, keepdims=True)
     m4 = jnp.mean(w2 * w2, axis=0, keepdims=True)
     act_sigma = jnp.sqrt(m4 / (3.0 * m2 + 1e-12) + 1e-12)
     t_m2 = jnp.mean(w2)
     t_m4 = jnp.mean(w2 * w2)
     t_act_sigma = jnp.sqrt(t_m4 / (3.0 * t_m2 + 1e-12) + 1e-12)
-    col_floor = 0.50 * step_mult * t_act_sigma + 1e-4
-    min_safe = jnp.max(jnp.abs(w_f32), axis=0, keepdims=True) / qmax
-    return jnp.maximum(jnp.maximum(step_mult * act_sigma, min_safe), col_floor)
+    sigma_col = jnp.maximum(act_sigma, 0.50 * t_act_sigma)
+    min_safe = jnp.max(jnp.abs(w_sg), axis=0, keepdims=True) / qmax
+    return jnp.maximum(step_mult * sigma_col + 1e-4, min_safe)
 
 
-def ste_quant_w(w: jnp.ndarray, step_mult: float = 0.30, bits: int = 6) -> jnp.ndarray:
+def ste_quant_w(w: jnp.ndarray, step_mult: Any = 0.24, bits: int = 6) -> jnp.ndarray:
+    """Exact LSQ straight-through quantizer:
+      - d(w_q)/dw = 1 inside [-qmax, qmax] (0 outside)
+      - d(w_q)/d(scale) = q - u inside [-qmax, qmax] (exact Esser et al. LSQ gradient -> E[dL/ds] = (s/12)*Tr(H)!)"""
     if bits <= 0:
         return w
     qmax = 127.0 if bits >= 8 else 31.0
     w_f32 = w.astype(jnp.float32)
-    scale = jax.lax.stop_gradient(w6_active_sigma_scale(w_f32, step_mult=step_mult, qmax=qmax))
-    q = jnp.clip(jnp.round(w_f32 / scale), -qmax, qmax)
-    w_q = q * scale
-    return (w_f32 + jax.lax.stop_gradient(w_q - w_f32)).astype(w.dtype)
+    scale = w6_active_sigma_scale(w_f32, step_mult=step_mult, qmax=qmax)
+    u = w_f32 / scale
+    u_clip = jnp.clip(u, -qmax, qmax)
+    q_round = jnp.round(u_clip)
+    q_ste = u_clip + jax.lax.stop_gradient(q_round - u_clip)
+    w_q = q_ste * scale
+    return w_q.astype(w.dtype)
 
 
-def ste_quant_w6(w: jnp.ndarray, step_mult: float = 0.30) -> jnp.ndarray:
+def ste_quant_w6(w: jnp.ndarray, step_mult: Any = 0.24) -> jnp.ndarray:
     return ste_quant_w(w, step_mult=step_mult, bits=6)
 
 
@@ -187,28 +200,44 @@ def ste_quant_a7(x: jnp.ndarray) -> jnp.ndarray:
     return ste_quant_act(x, bits=7)
 
 
+def lookup_tensor_step(params, key_path, default_step: float, emb_step: float = 0.0) -> jnp.ndarray:
+    """Resolve learned per-tensor LSQ step_mult = clip(exp(log_step), 0.10, 1.50) if present in params."""
+    node = params
+    for k in key_path[:-1]:
+        node = node[k.key] if hasattr(k, "key") else node[k]
+    leaf_name = str(key_path[-1].key if hasattr(key_path[-1], "key") else key_path[-1])
+    if isinstance(node, Mapping):
+        if leaf_name == "kernel" and "log_step" in node:
+            return jnp.clip(jnp.exp(node["log_step"][0]), 0.10, 1.50)
+        if leaf_name == "tok_emb_kernel" and "tok_emb_log_step" in node:
+            return jnp.clip(jnp.exp(node["tok_emb_log_step"][0]), 0.10, 1.50)
+        if leaf_name == "ram_emb_kernel" and "ram_emb_log_step" in node:
+            return jnp.clip(jnp.exp(node["ram_emb_log_step"][0]), 0.10, 1.50)
+    is_emb = ("tok_emb_kernel" in leaf_name) or ("ram_emb_kernel" in leaf_name)
+    val = emb_step if (is_emb and emb_step > 0.0) else default_step
+    return jnp.asarray(val, dtype=jnp.float32)
+
+
 def compute_w6_rate_bpp(
     params,
-    step_mult: float = 0.30,
+    step_mult: float = 0.24,
     emb_step_mult: float = 0.0,
     qmax: float = 31.0,
     use_fwht: bool = True,
 ) -> jnp.ndarray:
     """Smooth deadzone-aware rate surrogate (bits/param) over all quantized Hadamard-rotated 2D kernels.
-    Charbonnier u = sqrt((w/s)^2 + 0.25^2) - 0.25 (half the [-0.5,+0.5] rounding deadzone) has ZERO L1
-    cusp gradient at w=0 while keeping 89.4% full sparsity push at the |w|=0.5s quantization boundary."""
+    Differentiable w.r.t. BOTH weights AND per-tensor learned LSQ `log_step` (automatically solving
+    Shannon reverse water-filling across all 61 quantized matrices!). Charbonnier eps=0.25 eliminates L1 cusp chattering."""
     total_bits = jnp.array(0.0, dtype=jnp.float32)
     total_elems = 0
     eps = 0.25
     for kp, leaf in jax.tree_util.tree_flatten_with_path(params)[0]:
         if leaf.ndim == 2 and leaf.shape[0] >= 64 and leaf.shape[1] >= 64:
-            path_str = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
-            is_emb = ("tok_emb_kernel" in path_str) or ("ram_emb_kernel" in path_str)
-            sm = emb_step_mult if (is_emb and emb_step_mult > 0.0) else step_mult
+            sm = lookup_tensor_step(params, kp, default_step=step_mult, emb_step=emb_step_mult)
             w = leaf.astype(jnp.float32)
             if use_fwht and (w.shape[0] % 64 == 0):
                 w = fwht64_last_axis(w.T).T
-            scale = jax.lax.stop_gradient(w6_active_sigma_scale(w, step_mult=sm, qmax=qmax))
+            scale = w6_active_sigma_scale(w, step_mult=sm, qmax=qmax)
             r = w / scale
             u = jnp.sqrt(r * r + eps * eps) - eps
             total_bits = total_bits + jnp.sum(jnp.log2(1.0 + 2.0 * u))
@@ -221,10 +250,11 @@ class QLinear(nn.Module):
     use_w6a7_qat: bool = False
     dtype: jnp.dtype = jnp.bfloat16
     init_scale: float = 1.0
-    w6_step_mult: float = 0.30
+    w6_step_mult: float = 0.24
     quant_w_bits: int = -1
     quant_act_bits: int = -1
     use_fwht: bool = True
+    learn_w_step: bool = False
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -245,7 +275,20 @@ class QLinear(nn.Module):
                 w_rot = w
             if a_bits > 0:
                 x = ste_quant_act(x, bits=a_bits)
-            w_eff = ste_quant_w(w_rot, step_mult=self.w6_step_mult, bits=w_bits) if w_bits > 0 else w_rot
+            if w_bits > 0:
+                if self.learn_w_step:
+                    ls = self.param(
+                        "log_step",
+                        nn.initializers.constant(math.log(max(0.10, self.w6_step_mult))),
+                        (1,),
+                        jnp.float32,
+                    )
+                    step_eff = jnp.clip(jnp.exp(ls[0]), 0.10, 1.50)
+                else:
+                    step_eff = self.w6_step_mult
+                w_eff = ste_quant_w(w_rot, step_mult=step_eff, bits=w_bits)
+            else:
+                w_eff = w_rot
         else:
             w_eff = w
         out_f32 = jnp.matmul(
@@ -266,6 +309,7 @@ def _mk_qlinear(cfg: SolomonV6Config, features: int, name: str, init_scale: floa
         quant_w_bits=cfg.eff_w_bits,
         quant_act_bits=cfg.eff_act_bits,
         use_fwht=cfg.use_fwht,
+        learn_w_step=cfg.learn_w_step,
         name=name,
     )
 
@@ -501,7 +545,17 @@ class TokenBayesRamEnricher(nn.Module):
         w_bits = self.cfg.eff_w_bits
         if w_bits > 0:
             w_rot = fwht64_last_axis(emb_w.T).T if self.cfg.use_fwht else emb_w
-            w_q = ste_quant_w(w_rot, step_mult=self.cfg.eff_emb_step_mult, bits=w_bits)
+            if self.cfg.learn_w_step:
+                r_ls = self.param(
+                    "ram_emb_log_step",
+                    nn.initializers.constant(math.log(max(0.10, self.cfg.eff_emb_step_mult))),
+                    (1,),
+                    jnp.float32,
+                )
+                r_step = jnp.clip(jnp.exp(r_ls[0]), 0.10, 1.50)
+            else:
+                r_step = self.cfg.eff_emb_step_mult
+            w_q = ste_quant_w(w_rot, step_mult=r_step, bits=w_bits)
             emb_tab = fwht64_last_axis(w_q.T) if self.cfg.use_fwht else w_q.T  # [4096, 64]
         else:
             emb_tab = emb_w.T                  # [4096, 64]
@@ -513,11 +567,9 @@ class TokenBayesRamEnricher(nn.Module):
         em = emb_tab[mp_id] * ml_conf[..., None]
 
         raw_cat = jnp.concatenate([scalars, e1, e2, e3, esk, em], axis=-1).astype(self.cfg.dtype)  # [B, T, 331]
-        mem_256 = nn.Dense(
-            self.cfg.mem_proj_dim, use_bias=False, dtype=self.cfg.dtype, param_dtype=jnp.float32,
-            kernel_init=nn.initializers.normal(1.0 / math.sqrt(raw_cat.shape[-1])),
-            name="mem_proj",
-        )(raw_cat)
+        # QLinear keeps exact param name 'mem_proj/kernel' (331x256, 100% compatible with v6.1 float ckpts!)
+        # and gives mem_proj exact W6A7 + EC-LSQ forward/rate/export parity (skips FWHT since 331 % 64 != 0).
+        mem_256 = _mk_qlinear(self.cfg, self.cfg.mem_proj_dim, "mem_proj")(raw_cat)
         s_mem = self.param("rms_mem", nn.initializers.ones, (self.cfg.mem_proj_dim,), jnp.float32)
         mem_norm = rms_norm(mem_256, s_mem)
         sparse_tuple = (s1_id, p1, s2_id, p2, s3_id, p3, skip_id, p_skip, mp_id, ml_conf)
@@ -603,7 +655,7 @@ class PFNBayesianTokenHead(nn.Module):
 
 
 class SolomonV6Model(nn.Module):
-    """Complete SOLOMON-HYBRID v6.2 Deep Non-Looped Streaming BPE-4096 Model (~15.88M unique params)."""
+    """Complete SOLOMON-HYBRID v6.3 Deep Non-Looped Streaming BPE-4096 + EC-LSQ Model (~15.88M unique params)."""
     cfg: SolomonV6Config
 
     @nn.compact
@@ -638,7 +690,20 @@ class SolomonV6Model(nn.Module):
         a_bits = self.cfg.eff_act_bits
         if w_bits > 0 or a_bits > 0:
             tok_w_rot = fwht64_last_axis(tok_w.T).T if self.cfg.use_fwht else tok_w
-            tok_w_q = ste_quant_w(tok_w_rot, step_mult=self.cfg.eff_emb_step_mult, bits=w_bits) if w_bits > 0 else tok_w_rot
+            if w_bits > 0:
+                if self.cfg.learn_w_step:
+                    t_ls = self.param(
+                        "tok_emb_log_step",
+                        nn.initializers.constant(math.log(max(0.10, self.cfg.eff_emb_step_mult))),
+                        (1,),
+                        jnp.float32,
+                    )
+                    t_step = jnp.clip(jnp.exp(t_ls[0]), 0.10, 1.50)
+                else:
+                    t_step = self.cfg.eff_emb_step_mult
+                tok_w_q = ste_quant_w(tok_w_rot, step_mult=t_step, bits=w_bits)
+            else:
+                tok_w_q = tok_w_rot
             emb_table = fwht64_last_axis(tok_w_q.T) if self.cfg.use_fwht else tok_w_q.T  # [V, D] unrotated for lookup
         else:
             tok_w_q = tok_w
