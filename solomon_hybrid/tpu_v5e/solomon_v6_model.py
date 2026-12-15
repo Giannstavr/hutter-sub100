@@ -51,11 +51,36 @@ class SolomonV6Config:
     ram_emb_dim: int = 64       # Exact 64-aligned so ram_tok_emb (64x4096) also gets FWHT-64 W6 packing!
     mem_proj_dim: int = 256     # Exact 64-aligned compressed RAM feature width for Engram & PFN
     pfn_dim: int = 256          # Exact 64-aligned PFN width
-    use_w6a7_qat: bool = False
-    w6_step_mult: float = 0.48  # Sparsity-invariant active-sigma W6 step
+    use_w6a7_qat: bool = False  # Master QAT switch (sets W=6, A=7, KV=7 when granular overrides are -1)
+    quant_w_bits: int = -1      # -1=inherit; 0=FP/BF16, 6=W6 [-31,31], 8=W8 [-127,127]
+    quant_act_bits: int = -1    # -1=inherit; 0=FP/BF16, 7=A7 [-64,63], 8=A8 [-128,127]
+    quant_kv_bits: int = -1     # -1=inherit; 0=FP/BF16, 7=A7, 8=A8 for SWA K/V cache
+    use_fwht: bool = True       # Exact B=64 orthogonal Walsh-Hadamard rotation before quantization
+    w6_step_mult: float = 0.30  # Sparsity-invariant active-sigma step (0.30 uses W6 [-31..31] cleanly!)
+    w6_emb_step_mult: float = 0.0  # Optional finer step for tied tok_emb/lm_head & ram_emb (0.0 = same as w6_step_mult)
     use_remat: bool = False     # Full block rematerialization
     use_swa_remat: bool = False # Lightweight SWA-attention-only remat (~4% FLOPs, saves ~2.5 GB HBM!)
     dtype: jnp.dtype = jnp.bfloat16
+
+    @property
+    def eff_w_bits(self) -> int:
+        return self.quant_w_bits if self.quant_w_bits >= 0 else (6 if self.use_w6a7_qat else 0)
+
+    @property
+    def eff_act_bits(self) -> int:
+        return self.quant_act_bits if self.quant_act_bits >= 0 else (7 if self.use_w6a7_qat else 0)
+
+    @property
+    def eff_kv_bits(self) -> int:
+        return self.quant_kv_bits if self.quant_kv_bits >= 0 else (7 if self.use_w6a7_qat else 0)
+
+    @property
+    def eff_w_qmax(self) -> float:
+        return 127.0 if self.eff_w_bits >= 8 else 31.0
+
+    @property
+    def eff_emb_step_mult(self) -> float:
+        return self.w6_emb_step_mult if self.w6_emb_step_mult > 0.0 else self.w6_step_mult
 
 
 def init_stream_state(cfg: SolomonV6Config, batch_size: int) -> Tuple[Any, ...]:
@@ -115,43 +140,77 @@ def fwht64_last_axis(x: jnp.ndarray) -> jnp.ndarray:
     return out.reshape(orig_shape).astype(x.dtype)
 
 
-def w6_active_sigma_scale(w_f32: jnp.ndarray, step_mult: float = 0.48) -> jnp.ndarray:
-    """Sparsity-invariant W6 per-column quantization step strictly respecting |q| <= 31!
-    E[w^4] / (3 * E[w^2]) = sigma_nz^2 is 100% invariant to zero-sparsity fraction p."""
-    m2 = jnp.mean(w_f32 * w_f32, axis=0, keepdims=True)
-    m4 = jnp.mean((w_f32 * w_f32) * (w_f32 * w_f32), axis=0, keepdims=True)
+def w6_active_sigma_scale(w_f32: jnp.ndarray, step_mult: float = 0.30, qmax: float = 31.0) -> jnp.ndarray:
+    """Sparsity-invariant per-column quantization step strictly respecting |q| <= qmax!
+    Includes a tensor-relative dead-column floor (0.50 * tensor scale) so pruned zero columns
+    NEVER collapse scale -> 0 (cures the 1/lr dead-column gradient explosion caught in v6.1 S2_QAT!)."""
+    w2 = w_f32 * w_f32
+    m2 = jnp.mean(w2, axis=0, keepdims=True)
+    m4 = jnp.mean(w2 * w2, axis=0, keepdims=True)
     act_sigma = jnp.sqrt(m4 / (3.0 * m2 + 1e-12) + 1e-12)
-    min_safe = jnp.max(jnp.abs(w_f32), axis=0, keepdims=True) / 31.0
-    return jnp.maximum(step_mult * act_sigma, min_safe) + 1e-8
+    t_m2 = jnp.mean(w2)
+    t_m4 = jnp.mean(w2 * w2)
+    t_act_sigma = jnp.sqrt(t_m4 / (3.0 * t_m2 + 1e-12) + 1e-12)
+    col_floor = 0.50 * step_mult * t_act_sigma + 1e-4
+    min_safe = jnp.max(jnp.abs(w_f32), axis=0, keepdims=True) / qmax
+    return jnp.maximum(jnp.maximum(step_mult * act_sigma, min_safe), col_floor)
 
 
-def ste_quant_w6(w: jnp.ndarray, step_mult: float = 0.48) -> jnp.ndarray:
+def ste_quant_w(w: jnp.ndarray, step_mult: float = 0.30, bits: int = 6) -> jnp.ndarray:
+    if bits <= 0:
+        return w
+    qmax = 127.0 if bits >= 8 else 31.0
     w_f32 = w.astype(jnp.float32)
-    scale = jax.lax.stop_gradient(w6_active_sigma_scale(w_f32, step_mult=step_mult))
-    q = jnp.clip(jnp.round(w_f32 / scale), -31.0, 31.0)
+    scale = jax.lax.stop_gradient(w6_active_sigma_scale(w_f32, step_mult=step_mult, qmax=qmax))
+    q = jnp.clip(jnp.round(w_f32 / scale), -qmax, qmax)
     w_q = q * scale
     return (w_f32 + jax.lax.stop_gradient(w_q - w_f32)).astype(w.dtype)
 
 
-def ste_quant_a7(x: jnp.ndarray) -> jnp.ndarray:
+def ste_quant_w6(w: jnp.ndarray, step_mult: float = 0.30) -> jnp.ndarray:
+    return ste_quant_w(w, step_mult=step_mult, bits=6)
+
+
+def ste_quant_act(x: jnp.ndarray, bits: int = 7) -> jnp.ndarray:
+    if bits <= 0:
+        return x
+    qmax = 127.0 if bits >= 8 else 63.0
+    qmin = -128.0 if bits >= 8 else -64.0
     x_f32 = x.astype(jnp.float32)
-    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True) / 63.0 + 1e-8)
-    q = jnp.clip(jnp.round(x_f32 / scale), -64.0, 63.0)
+    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True) / qmax + 1e-8)
+    q = jnp.clip(jnp.round(x_f32 / scale), qmin, qmax)
     x_q = q * scale
     return (x_f32 + jax.lax.stop_gradient(x_q - x_f32)).astype(x.dtype)
 
 
-def compute_w6_rate_bpp(params, step_mult: float = 0.48) -> jnp.ndarray:
-    """Anti-cheat differentiable deadzone rate surrogate (bits/param) over all W6 Hadamard-rotated 2D kernels."""
+def ste_quant_a7(x: jnp.ndarray) -> jnp.ndarray:
+    return ste_quant_act(x, bits=7)
+
+
+def compute_w6_rate_bpp(
+    params,
+    step_mult: float = 0.30,
+    emb_step_mult: float = 0.0,
+    qmax: float = 31.0,
+    use_fwht: bool = True,
+) -> jnp.ndarray:
+    """Smooth deadzone-aware rate surrogate (bits/param) over all quantized Hadamard-rotated 2D kernels.
+    Charbonnier u = sqrt((w/s)^2 + 0.25^2) - 0.25 (half the [-0.5,+0.5] rounding deadzone) has ZERO L1
+    cusp gradient at w=0 while keeping 89.4% full sparsity push at the |w|=0.5s quantization boundary."""
     total_bits = jnp.array(0.0, dtype=jnp.float32)
     total_elems = 0
-    for leaf in jax.tree_util.tree_leaves(params):
+    eps = 0.25
+    for kp, leaf in jax.tree_util.tree_flatten_with_path(params)[0]:
         if leaf.ndim == 2 and leaf.shape[0] >= 64 and leaf.shape[1] >= 64:
+            path_str = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+            is_emb = ("tok_emb_kernel" in path_str) or ("ram_emb_kernel" in path_str)
+            sm = emb_step_mult if (is_emb and emb_step_mult > 0.0) else step_mult
             w = leaf.astype(jnp.float32)
-            if w.shape[0] % 64 == 0:
+            if use_fwht and (w.shape[0] % 64 == 0):
                 w = fwht64_last_axis(w.T).T
-            scale = jax.lax.stop_gradient(w6_active_sigma_scale(w, step_mult=step_mult))
-            u = jnp.abs(w) / scale
+            scale = jax.lax.stop_gradient(w6_active_sigma_scale(w, step_mult=sm, qmax=qmax))
+            r = w / scale
+            u = jnp.sqrt(r * r + eps * eps) - eps
             total_bits = total_bits + jnp.sum(jnp.log2(1.0 + 2.0 * u))
             total_elems += leaf.size
     return total_bits / max(1, total_elems)
@@ -162,7 +221,10 @@ class QLinear(nn.Module):
     use_w6a7_qat: bool = False
     dtype: jnp.dtype = jnp.bfloat16
     init_scale: float = 1.0
-    w6_step_mult: float = 0.48
+    w6_step_mult: float = 0.30
+    quant_w_bits: int = -1
+    quant_act_bits: int = -1
+    use_fwht: bool = True
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -173,14 +235,17 @@ class QLinear(nn.Module):
             (in_dim, self.features),
             jnp.float32,
         )
-        if self.use_w6a7_qat:
-            if in_dim % 64 == 0:
+        w_bits = self.quant_w_bits if self.quant_w_bits >= 0 else (6 if self.use_w6a7_qat else 0)
+        a_bits = self.quant_act_bits if self.quant_act_bits >= 0 else (7 if self.use_w6a7_qat else 0)
+        if w_bits > 0 or a_bits > 0:
+            if self.use_fwht and (in_dim % 64 == 0):
                 x = fwht64_last_axis(x)
                 w_rot = fwht64_last_axis(w.T).T
             else:
                 w_rot = w
-            x = ste_quant_a7(x)
-            w_eff = ste_quant_w6(w_rot, step_mult=self.w6_step_mult)
+            if a_bits > 0:
+                x = ste_quant_act(x, bits=a_bits)
+            w_eff = ste_quant_w(w_rot, step_mult=self.w6_step_mult, bits=w_bits) if w_bits > 0 else w_rot
         else:
             w_eff = w
         out_f32 = jnp.matmul(
@@ -189,6 +254,20 @@ class QLinear(nn.Module):
             preferred_element_type=jnp.float32,
         )
         return out_f32.astype(self.dtype)
+
+
+def _mk_qlinear(cfg: SolomonV6Config, features: int, name: str, init_scale: float = 1.0) -> QLinear:
+    return QLinear(
+        features=features,
+        use_w6a7_qat=cfg.use_w6a7_qat,
+        dtype=cfg.dtype,
+        init_scale=init_scale,
+        w6_step_mult=cfg.w6_step_mult,
+        quant_w_bits=cfg.eff_w_bits,
+        quant_act_bits=cfg.eff_act_bits,
+        use_fwht=cfg.use_fwht,
+        name=name,
+    )
 
 
 class GatedLinearAttentionSSD(nn.Module):
@@ -209,9 +288,9 @@ class GatedLinearAttentionSSD(nn.Module):
         DH = self.cfg.d_head
         dt_c = self.cfg.dtype
 
-        q = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wq")(x).reshape(B, T, H, DH)
-        k = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wk")(x).reshape(B, T, H, DH)
-        v = QLinear(H * DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wv")(x).reshape(B, T, H, DH)
+        q = _mk_qlinear(self.cfg, H * DH, "wq")(x).reshape(B, T, H, DH)
+        k = _mk_qlinear(self.cfg, H * DH, "wk")(x).reshape(B, T, H, DH)
+        v = _mk_qlinear(self.cfg, H * DH, "wv")(x).reshape(B, T, H, DH)
 
         def _gate_bias_init(key, shape, dtype=jnp.float32):
             return jnp.linspace(1.0, 5.0, shape[0], dtype=dtype)
@@ -264,7 +343,7 @@ class GatedLinearAttentionSSD(nn.Module):
 
         M_final, y_ch = jax.lax.scan(chunk_step, M0, (q_ch, k_ch, v_ch, la_ch))
         y = jnp.transpose(y_ch, (1, 0, 3, 2, 4)).reshape(B, T, H * DH)
-        out = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(y)
+        out = _mk_qlinear(self.cfg, D, "wo", init_scale=self.res_init_scale)(y)
         if return_state:
             return out, M_final
         return out
@@ -289,13 +368,13 @@ class CausalSWAMQA(nn.Module):
         dt_c = self.cfg.dtype
         swa_win = self.cfg.swa_window
 
-        q = QLinear(NH * DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wq")(x).reshape(B, T, NH, DH)
-        k = QLinear(DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wk")(x)
-        v = QLinear(DH, self.cfg.use_w6a7_qat, dt_c, w6_step_mult=self.cfg.w6_step_mult, name="wv")(x)
+        q = _mk_qlinear(self.cfg, NH * DH, "wq")(x).reshape(B, T, NH, DH)
+        k = _mk_qlinear(self.cfg, DH, "wk")(x)
+        v = _mk_qlinear(self.cfg, DH, "wv")(x)
 
-        if self.cfg.use_w6a7_qat:
-            k = ste_quant_a7(k)
-            v = ste_quant_a7(v)
+        if self.cfg.eff_kv_bits > 0:
+            k = ste_quant_act(k, bits=self.cfg.eff_kv_bits)
+            v = ste_quant_act(v, bits=self.cfg.eff_kv_bits)
 
         inv_freq = 1.0 / (10000.0 ** (jnp.arange(0, DH, 2, dtype=jnp.float32) / DH))
 
@@ -322,7 +401,7 @@ class CausalSWAMQA(nn.Module):
                 return jnp.einsum("bhts,bsd->bthd", probs, v_in, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
 
             out = jax.checkpoint(_attn_nocache)(q, k, v) if self.cfg.use_swa_remat else _attn_nocache(q, k, v)
-            proj = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(out)
+            proj = _mk_qlinear(self.cfg, D, "wo", init_scale=self.res_init_scale)(out)
             if return_state:
                 w_cache = self.cfg.swa_cache_len
                 if T >= w_cache:
@@ -358,7 +437,7 @@ class CausalSWAMQA(nn.Module):
             return jnp.einsum("bhts,bsd->bthd", probs, vc_in, preferred_element_type=jnp.float32).reshape(B, T, D).astype(dt_c)
 
         out = jax.checkpoint(_attn_cached)(q, k_cat, v_cat, valid_prev) if self.cfg.use_swa_remat else _attn_cached(q, k_cat, v_cat, valid_prev)
-        proj = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="wo")(out)
+        proj = _mk_qlinear(self.cfg, D, "wo", init_scale=self.res_init_scale)(out)
         if return_state:
             new_valid = jnp.minimum(w_prev, valid_prev + T).astype(jnp.int32)
             return proj, (k_cat[:, -w_prev:, :], v_cat[:, -w_prev:, :], new_valid)
@@ -371,15 +450,12 @@ class ReluSqMLP(nn.Module):
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        h = QLinear(self.cfg.d_mlp, self.cfg.use_w6a7_qat, self.cfg.dtype, w6_step_mult=self.cfg.w6_step_mult, name="up")(x)
+        h = _mk_qlinear(self.cfg, self.cfg.d_mlp, "up")(x)
         h_f32 = jax.nn.relu(h.astype(jnp.float32))
         if self.cfg.dtype == jnp.float16:
             h_f32 = jnp.minimum(h_f32, 128.0)
         h_sq = rms_norm(h_f32 * h_f32).astype(self.cfg.dtype)
-        return QLinear(
-            self.cfg.d_model, self.cfg.use_w6a7_qat, self.cfg.dtype,
-            init_scale=self.res_init_scale, w6_step_mult=self.cfg.w6_step_mult, name="down",
-        )(h_sq)
+        return _mk_qlinear(self.cfg, self.cfg.d_model, "down", init_scale=self.res_init_scale)(h_sq)
 
 
 class TokenBayesRamEnricher(nn.Module):
@@ -422,10 +498,11 @@ class TokenBayesRamEnricher(nn.Module):
             (self.cfg.ram_emb_dim, V),
             jnp.float32,
         )
-        if self.cfg.use_w6a7_qat:
-            w_rot = fwht64_last_axis(emb_w.T).T
-            w_q = ste_quant_w6(w_rot, step_mult=self.cfg.w6_step_mult)
-            emb_tab = fwht64_last_axis(w_q.T)  # [4096, 64]
+        w_bits = self.cfg.eff_w_bits
+        if w_bits > 0:
+            w_rot = fwht64_last_axis(emb_w.T).T if self.cfg.use_fwht else emb_w
+            w_q = ste_quant_w(w_rot, step_mult=self.cfg.eff_emb_step_mult, bits=w_bits)
+            emb_tab = fwht64_last_axis(w_q.T) if self.cfg.use_fwht else w_q.T  # [4096, 64]
         else:
             emb_tab = emb_w.T                  # [4096, 64]
 
@@ -453,8 +530,8 @@ class EngramContextGate(nn.Module):
 
     @nn.compact
     def __call__(self, h: jnp.ndarray, mem_256: jnp.ndarray) -> jnp.ndarray:
-        k_mem = QLinear(self.cfg.d_model, self.cfg.use_w6a7_qat, self.cfg.dtype, init_scale=0.5, w6_step_mult=self.cfg.w6_step_mult, name="wk")(mem_256)
-        v_mem = QLinear(self.cfg.d_model, self.cfg.use_w6a7_qat, self.cfg.dtype, init_scale=0.05, w6_step_mult=self.cfg.w6_step_mult, name="wv")(mem_256)
+        k_mem = _mk_qlinear(self.cfg, self.cfg.d_model, "wk", init_scale=0.5)(mem_256)
+        v_mem = _mk_qlinear(self.cfg, self.cfg.d_model, "wv", init_scale=0.05)(mem_256)
         h_f32, k_f32 = h.astype(jnp.float32), k_mem.astype(jnp.float32)
         hn = h_f32 * jax.lax.rsqrt(jnp.mean(h_f32 * h_f32, axis=-1, keepdims=True) + 1e-6)
         kn = k_f32 * jax.lax.rsqrt(jnp.mean(k_f32 * k_f32, axis=-1, keepdims=True) + 1e-6)
@@ -510,14 +587,11 @@ class PFNBayesianTokenHead(nn.Module):
     @nn.compact
     def __call__(self, h_out: jnp.ndarray, mem_256: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
         z = jnp.concatenate([h_out, mem_256.astype(h_out.dtype)], axis=-1)  # [B, T, 640] (10 * 64!)
-        h1 = QLinear(self.cfg.pfn_dim, self.cfg.use_w6a7_qat, self.cfg.dtype, w6_step_mult=self.cfg.w6_step_mult, name="fc1")(z)
+        h1 = _mk_qlinear(self.cfg, self.cfg.pfn_dim, "fc1")(z)
         h1 = jax.nn.gelu(h1.astype(jnp.float32)).astype(self.cfg.dtype)
-        h2 = QLinear(self.cfg.pfn_dim, self.cfg.use_w6a7_qat, self.cfg.dtype, w6_step_mult=self.cfg.w6_step_mult, name="fc2")(h1)
+        h2 = _mk_qlinear(self.cfg, self.cfg.pfn_dim, "fc2")(h1)
         h2 = jax.nn.gelu(h2.astype(jnp.float32)).astype(self.cfg.dtype)
-        h_delta = QLinear(
-            self.cfg.d_model, self.cfg.use_w6a7_qat, self.cfg.dtype,
-            init_scale=0.02, w6_step_mult=self.cfg.w6_step_mult, name="h_delta",
-        )(h2)
+        h_delta = _mk_qlinear(self.cfg, self.cfg.d_model, "h_delta", init_scale=0.02)(h2)
         raw_gates = nn.Dense(
             5, dtype=self.cfg.dtype, param_dtype=jnp.float32,
             kernel_init=nn.initializers.normal(0.02),
@@ -529,7 +603,7 @@ class PFNBayesianTokenHead(nn.Module):
 
 
 class SolomonV6Model(nn.Module):
-    """Complete SOLOMON-HYBRID v6.1 Deep Non-Looped Streaming BPE-4096 Model (~15.88M unique params)."""
+    """Complete SOLOMON-HYBRID v6.2 Deep Non-Looped Streaming BPE-4096 Model (~15.88M unique params)."""
     cfg: SolomonV6Config
 
     @nn.compact
@@ -552,7 +626,7 @@ class SolomonV6Model(nn.Module):
         res_scale = 1.0 / math.sqrt(2.0 * n_layers)
         BlockCls = nn.remat(SolomonV6Block) if self.cfg.use_remat else SolomonV6Block
 
-        # 0. Tied FWHT-64 W6-quantizable Token Embedding / LM Head (stored as (D=384, V=4096)!)
+        # 0. Tied FWHT-64 W6/W8-quantizable Token Embedding / LM Head (stored as (D=384, V=4096)!)
         tok_w = self.param(
             "tok_emb_kernel",
             nn.initializers.normal(stddev=1.0 / math.sqrt(D)),
@@ -560,10 +634,12 @@ class SolomonV6Model(nn.Module):
             jnp.float32,
         )
         lm_bias = self.param("lm_bias", nn.initializers.zeros, (V,), jnp.float32)
-        if self.cfg.use_w6a7_qat:
-            tok_w_rot = fwht64_last_axis(tok_w.T).T
-            tok_w_q = ste_quant_w6(tok_w_rot, step_mult=self.cfg.w6_step_mult)
-            emb_table = fwht64_last_axis(tok_w_q.T)  # [V, D] unrotated for lookup
+        w_bits = self.cfg.eff_w_bits
+        a_bits = self.cfg.eff_act_bits
+        if w_bits > 0 or a_bits > 0:
+            tok_w_rot = fwht64_last_axis(tok_w.T).T if self.cfg.use_fwht else tok_w
+            tok_w_q = ste_quant_w(tok_w_rot, step_mult=self.cfg.eff_emb_step_mult, bits=w_bits) if w_bits > 0 else tok_w_rot
+            emb_table = fwht64_last_axis(tok_w_q.T) if self.cfg.use_fwht else tok_w_q.T  # [V, D] unrotated for lookup
         else:
             tok_w_q = tok_w
             emb_table = tok_w.T                      # [V, D]
@@ -573,7 +649,7 @@ class SolomonV6Model(nn.Module):
 
         # 2. Input Token Embedding + Small-Init RAM Conditioning (RMS-normalized cleanly!)
         x_tok = emb_table[tok_ids].astype(dt_c)
-        mem_in = QLinear(D, self.cfg.use_w6a7_qat, dt_c, init_scale=0.1, w6_step_mult=self.cfg.w6_step_mult, name="mem_in_proj")(mem_256)
+        mem_in = _mk_qlinear(self.cfg, D, "mem_in_proj", init_scale=0.1)(mem_256)
         s_in = self.param("rms_in", nn.initializers.ones, (D,), jnp.float32)
         x = rms_norm((x_tok.astype(jnp.float32) + mem_in.astype(jnp.float32)).astype(dt_c), s_in)
 
@@ -596,11 +672,12 @@ class SolomonV6Model(nn.Module):
         s_out = self.param("rms_out", nn.initializers.ones, (D,), jnp.float32)
         h_out = rms_norm(x, s_out)
 
-        # 4. PFN Dense Pre-Logit Refinement + Tied W6A7 LM Head
+        # 4. PFN Dense Pre-Logit Refinement + Tied Quantizable LM Head
         h_delta, gates = PFNBayesianTokenHead(self.cfg, name="pfn_head")(h_out, mem_256)
         h_final = (h_out.astype(jnp.float32) + h_delta.astype(jnp.float32)).astype(dt_c)
-        if self.cfg.use_w6a7_qat:
-            h_for_head = ste_quant_a7(fwht64_last_axis(h_final))
+        if w_bits > 0 or a_bits > 0:
+            h_rot = fwht64_last_axis(h_final) if self.cfg.use_fwht else h_final
+            h_for_head = ste_quant_act(h_rot, bits=a_bits) if a_bits > 0 else h_rot
         else:
             h_for_head = h_final
         logits_f32 = jnp.matmul(

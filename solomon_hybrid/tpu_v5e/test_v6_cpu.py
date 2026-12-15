@@ -261,7 +261,39 @@ def main():
         f"DynLR ratio={lr_ratio:.3f} (2.000x!) | Plateau Controller 8/8 edge cases PASS!",
         flush=True,
     )
-    print("\nALL 8 SOLOMON-HYBRID v6.1 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
+
+    # T9: Dead-Column 1/scale Gradient Fix + Smooth Charbonnier Zero-Grad + Granular W0/W6/W8 & A0/A7/A8 Proof!
+    from solomon_v6_model import w6_active_sigma_scale
+    rng_t9 = jax.random.PRNGKey(99)
+    w_live = jax.random.normal(rng_t9, (128, 64), dtype=jnp.float32) * 0.05
+    w_dead = jax.random.normal(jax.random.PRNGKey(100), (128, 64), dtype=jnp.float32) * 1e-5
+    w_mix = jnp.concatenate([w_live, w_dead], axis=1)
+    s_mix = w6_active_sigma_scale(w_mix, step_mult=0.30, qmax=31.0)
+    assert float(jnp.min(s_mix)) >= 1e-3, f"Dead-column scale collapsed! min={float(jnp.min(s_mix))}"
+    g_rate_fn = jax.grad(lambda prm: compute_w6_rate_bpp(prm, step_mult=0.30, qmax=31.0, use_fwht=False))
+    g_mix = g_rate_fn({"k": w_mix})["k"]
+    dead_grad_norm = float(jnp.linalg.norm(g_mix[:, 64:]))
+    live_grad_norm = float(jnp.linalg.norm(g_mix[:, :64]))
+    assert dead_grad_norm < 0.02, f"Dead-column rate gradient too large! dead_gn={dead_grad_norm}"
+    assert live_grad_norm > dead_grad_norm * 20.0, f"Live columns should strongly dominate rate grad: live={live_grad_norm}, dead={dead_grad_norm}"
+
+    # Verify granular quantization configs produce finite logits on the exact same float checkpoint!
+    for qlabel, qkw in (
+        ("A7_only", dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=7)),
+        ("A7_noKV", dict(quant_w_bits=0, quant_act_bits=7, quant_kv_bits=0)),
+        ("W6_only", dict(quant_w_bits=6, quant_act_bits=0, quant_kv_bits=0, w6_step_mult=0.28, w6_emb_step_mult=0.18)),
+        ("W8A8",    dict(quant_w_bits=8, quant_act_bits=8, quant_kv_bits=8, w6_step_mult=0.12)),
+    ):
+        cfg_g = SolomonV6Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, **qkw)
+        lg_g = SolomonV6Model(cfg_g).apply({"params": cp}, x_c, hf_c)
+        assert bool(jnp.all(jnp.isfinite(lg_g))), f"Non-finite logits in {qlabel}!"
+
+    print(
+        f"[T9] Dead-Column Fix: min_scale={float(jnp.min(s_mix)):.5f} | dead_col_gn={dead_grad_norm:.5f} "
+        f"(vs live={live_grad_norm:.4f}) | Granular A7/W6/W8A8 PASS!",
+        flush=True,
+    )
+    print("\nALL 9 SOLOMON-HYBRID v6.2 PRE-FLIGHT PROOFS: 100% PASS!", flush=True)
 
 
 if __name__ == "__main__":
