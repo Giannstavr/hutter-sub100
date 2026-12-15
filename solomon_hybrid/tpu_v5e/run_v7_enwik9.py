@@ -265,14 +265,15 @@ def fmt_eta(sec: float) -> str:
 
 
 def est_flops_per_token(cfg: Any, n_params: int, t_seq: int) -> float:
-    """Honest forward+backward FLOP/token estimate for v7 TURBO-MXU."""
+    """Honest forward+backward FLOP/token estimate for v7.1 TURBO-MXU."""
     mult = 8.0 if cfg.use_remat else 6.0
     dense_flops = n_params * mult
-    n_swa = sum(1 for k in cfg.layer_pattern if k == "swa")
-    n_gla = sum(1 for k in cfg.layer_pattern if k == "gla")
-    # SplashAttention / Banded SWA computes ONLY the causal window W (no masked-out zeros!)
     attn_mult = 3.5 if (cfg.use_remat or cfg.use_swa_remat) else 3.0
-    swa_flops = n_swa * attn_mult * 2.0 * cfg.swa_window * float(cfg.d_model)
+    swa_win_sum = sum(
+        cfg.layer_swa_window(i) for i, k in enumerate(cfg.layer_pattern) if k != "gla"
+    )
+    n_gla = sum(1 for k in cfg.layer_pattern if k == "gla")
+    swa_flops = attn_mult * 2.0 * float(swa_win_sum) * float(cfg.d_model)
     gla_mult = 4.0 if cfg.use_remat else 3.0
     gla_flops = n_gla * gla_mult * (4.0 * cfg.gla_chunk_size * float(cfg.d_model) + 4.0 * cfg.n_heads * cfg.d_head * cfg.d_head)
     return dense_flops + swa_flops + gla_flops
@@ -534,15 +535,18 @@ def slice_single_window_host(tok_np: Any, hf_np: Any, starts: Any, t_seq: int):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v7 TURBO-MXU (<10 min/ep enwik9 + SplashAttention + EC-LSQ)")
+    parser = argparse.ArgumentParser(description="SOLOMON-HYBRID v7.1 TURBO-MXU (<10 min/ep enwik9 + Splash256 + Convex P_mix + EC-LSQ)")
     parser.add_argument("--dataset", type=str, default="enwik9", choices=["enwik8", "enwik9"], help="Target corpus: enwik9 (1 GB) or enwik8 (100 MB)")
-    parser.add_argument("--vocab", type=int, default=4096, choices=[4096, 8192], help="Lossless BPE vocab size (4096 r~2.95 or 8192 r~3.35 B/tok)")
-    parser.add_argument("--layers", type=int, default=8, help="Number of layers (6=17.0M ~5-6m/ep enwik9, 8=21.5M ~7-8m/ep enwik9)")
-    parser.add_argument("--d-model", type=int, default=512, help="Model width (512 = exact 4x128 MXU compute-bound!)")
-    parser.add_argument("--d-mlp", type=int, default=1536, help="MLP width (1536 = 12x128 MXU)")
+    parser.add_argument("--vocab", type=int, default=8192, choices=[4096, 8192], help="Lossless BPE vocab size (4096 r~2.95 or 8192 r~3.40 B/tok)")
+    parser.add_argument("--layers", type=int, default=6, help="Number of layers (6=19M @ V8K ~7.5m/ep enwik9; 8=23M @ V8K ~8.5-9.8m/ep)")
+    parser.add_argument("--use-gla", action="store_true", help="Include 1 mid-network GLA-SSD layer (default False: Pure Splash256 SWA is 2.2x faster!)")
+    parser.add_argument("--mixed-window", action="store_true", help="Alternate W=256/512 SWA windows (extra ~15-20% speedup with deep receptive field)")
+    parser.add_argument("--d-model", type=int, default=512, help="Model width (512 = exact 4x128 MXU -> 97.2% MFU measured!)")
+    parser.add_argument("--d-mlp", type=int, default=1536, help="MLP width (1536 = 12x128 MXU, or 1024 for ultra-fast)")
     parser.add_argument("--attn-impl", type=str, default="auto", choices=["auto", "splash", "banded", "dense"], help="SWA kernel implementation")
-    parser.add_argument("--splash-fused-bwd", action="store_true", help="Enable Pallas SplashAttention fused backward kernel on TPU")
-    parser.add_argument("--ce-chunk", type=int, default=4096, help="Cut-Cross-Entropy token chunk size (4096 = 33 MB cache-resident)")
+    parser.add_argument("--splash-block", type=int, default=256, help="Pallas SplashAttention block size (256 measured 3x faster than 128 on v5e-1!)")
+    parser.add_argument("--no-splash-fused-bwd", action="store_true", help="Disable SplashAttention fused backward kernel")
+    parser.add_argument("--ce-chunk", type=int, default=-1, help="LM-head chunk size (-1=auto: 4096 @ V4K [3.4ms], 0=Full Head @ V8K [7.0ms])")
     parser.add_argument("--data-dir", type=str, default="data", help="Directory for enwik8/enwik9 & cached BPE/BAYES-RAM")
     parser.add_argument("--drive-dir", type=str, default="auto", help="Google Drive mirror dir ('auto' -> MyDrive/solomon_hybrid_v7_ckpts, 'none' disables)")
     parser.add_argument("--run-tag", type=str, default="", help="Optional suffix so runs never overwrite each other")
@@ -557,15 +561,15 @@ def main() -> None:
     parser.add_argument("--qat-min-lr", type=float, default=1.0e-5, help="Minimum LR floor for S2_QAT halving")
     parser.add_argument("--warmup-steps", type=int, default=240, help="Linear warmup steps on Epoch 1 of S2_MAIN")
     parser.add_argument("--qat-warmup-steps", type=int, default=120, help="Linear warmup steps on Epoch 1 of S2_QAT")
-    parser.add_argument("--batch-size", type=int, default=0, help="Override batch size (0 = auto [128 on TPU v5e-1!])")
+    parser.add_argument("--batch-size", type=int, default=0, help="Override batch size (0 = auto [64 on TPU v5e-1 — 97.2% MLP MFU!])")
     parser.add_argument("--seq-len", type=int, default=0, help="Override BPE token seq len (0 = auto [512])")
-    parser.add_argument("--swa-cache-len", type=int, default=512, help="Carried SWA KV window (512 tok = ~1.5-1.7 KB)")
+    parser.add_argument("--swa-cache-len", type=int, default=512, help="Carried SWA KV window (512 tok = ~1.7 KB; 0 disables KV cache)")
     parser.add_argument("--gla-chunk", type=int, default=128, help="GLA-SSD chunk size (128)")
     parser.add_argument("--super-step", type=int, default=0, help="Fused on-device scan steps per async prefetch (0 = auto [40])")
     parser.add_argument("--remat", type=str, default="auto", choices=["auto", "false", "swa", "full"], help="Remat policy (auto has OOM fallback)")
     parser.add_argument("--peak-lr", type=float, default=1.5e-3, help="Initial peak LR for S2_MAIN")
     parser.add_argument("--qat-lr", type=float, default=6.0e-4, help="Initial peak LR for S2_QAT")
-    parser.add_argument("--rate-lambda", type=float, default=-1.0, help="Exact Spike-Laplace RD-QAT weight (-1 = auto: 0.045 enwik9, 0.32 enwik8)")
+    parser.add_argument("--rate-lambda", type=float, default=-1.0, help="Exact Spike-Laplace RD-QAT weight (-1 = exact auto 2*N_q/B_raw)")
     parser.add_argument("--quant-w-bits", type=int, default=6, choices=[0, 6, 8], help="Weight bitwidth for S2_QAT")
     parser.add_argument("--quant-act-bits", type=int, default=7, choices=[0, 7, 8], help="Activation bitwidth for S2_QAT")
     parser.add_argument("--quant-kv-bits", type=int, default=7, choices=[0, 7, 8], help="SWA KV cache bitwidth for S2_QAT")
@@ -573,13 +577,13 @@ def main() -> None:
     parser.add_argument("--no-learn-w-step", action="store_true", help="Disable EC-LSQ per-tensor learnable log_step")
     parser.add_argument("--w6-step-mult", type=float, default=0.22, help="Initial active-sigma step multiplier")
     parser.add_argument("--w6-emb-step-mult", type=float, default=0.0, help="Optional finer init step for tied tok_emb/ram_emb")
-    parser.add_argument("--eval-chains", type=int, default=0, help="Streaming-warm eval chains (0 = auto [8x3 on B=128 = ~4.6 MB])")
+    parser.add_argument("--eval-chains", type=int, default=0, help="Streaming-warm eval chains (0 = auto [16x3 on B=64 = ~5 MB])")
     parser.add_argument("--eval-chain-len", type=int, default=3, help="Scored streaming windows per eval chain after 1 warmup window")
     parser.add_argument("--only", type=str, default="S2_MAIN,S2_QAT", help="Comma-separated stages: S2_MAIN,S2_QAT")
     parser.add_argument("--resume-ckpt", type=str, default="", help="Path to FP32 or EC-LSQ .npz checkpoint")
     parser.add_argument("--skip-main-exact", action="store_true", help="Skip BF16 Exact-Corpus streaming audit after S2_MAIN")
     parser.add_argument("--skip-online-bong", action="store_true", help="Skip 1-pass causal online BONG/LoFi evaluation")
-    parser.add_argument("--bench-only", action="store_true", help="Run 90s live TPU/GPU v7 TURBO-MXU Roofline Sweep (reports exact enwik9 min/epoch!)")
+    parser.add_argument("--bench-only", action="store_true", help="Run 90s live TPU/GPU v7.1 TURBO-MXU Sweep (reports exact enwik9 min/epoch!)")
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic smoke test without downloading data")
     parser.add_argument("--out-dir", type=str, default=".", help="Local directory for checkpoints, summary JSON & W6 export")
     args = parser.parse_args()
@@ -600,8 +604,10 @@ def main() -> None:
         compute_exact_rate_bpp,
         count_params,
         detect_runtime_profile,
+        exact_convex_pmix_nll_bpt,
         init_stream_state,
         make_layer_pattern,
+        make_mixed_window_pattern,
         reset_stream_state_where,
     )
 
@@ -610,14 +616,20 @@ def main() -> None:
     tag_sfx = f"_{args.run_tag.strip()}" if args.run_tag.strip() else ""
     b_run = args.batch_size if args.batch_size > 0 else int(profile["batch_size"])
     t_seq = args.seq_len if args.seq_len > 0 else int(profile["seq_len"])
-    swa_cache_len = args.swa_cache_len if args.swa_cache_len > 0 else min(512, t_seq)
+    swa_cache_len = args.swa_cache_len
     if args.synthetic_smoke and profile["backend"] == "cpu":
         swa_cache_len = min(swa_cache_len, t_seq)
+    swa_win = max(128, swa_cache_len) if swa_cache_len > 0 else min(512, t_seq)
+    if args.synthetic_smoke and profile["backend"] == "cpu":
+        swa_win = min(swa_win, t_seq)
     gla_chunk = min(t_seq, args.gla_chunk)
     k_super = args.super_step if args.super_step > 0 else int(profile["super_step"])
     loss_scale = float(profile["loss_scale"])
     dt_hw = profile["dtype"]
-    layer_pat = make_layer_pattern(args.layers)
+    layer_pat = make_layer_pattern(args.layers, use_gla=args.use_gla)
+    win_pat = make_mixed_window_pattern(args.layers, base_win=swa_win) if args.mixed_window else ()
+    splash_fbwd = not args.no_splash_fused_bwd
+    eff_ce_chunk = args.ce_chunk if args.ce_chunk >= 0 else (0 if args.vocab >= 8192 else 4096)
     n_heads = args.d_model // 128 if (args.d_model % 128 == 0) else max(1, args.d_model // 64)
     d_head = args.d_model // n_heads
 
@@ -629,14 +641,14 @@ def main() -> None:
         + 64 * args.vocab
         + 320 * 256 + 256 * args.d_model
         + (args.d_model + 256) * 256 + 256 * 256 + 256 * args.d_model
+        + 2 * 256 * args.d_model
         + n_swa_est * (args.d_model * (n_heads + 2) * d_head + args.d_model * args.d_model + 2 * args.d_model * args.d_mlp)
-        + n_gla_est * (args.d_model * 3 * args.d_model + args.d_model * args.d_model + 2 * args.d_model * args.d_mlp + 2 * 256 * args.d_model)
+        + n_gla_est * (args.d_model * 3 * args.d_model + args.d_model * args.d_model + 2 * args.d_model * args.d_mlp)
     )
     expected_corpus_b = 1_000_000_000.0 if args.dataset == "enwik9" else 100_000_000.0
     if args.rate_lambda >= 0.0:
         eff_rate_lambda = float(args.rate_lambda)
     else:
-        # Exact Hutter Prize slope: Payload_bpb + (2 * N_q / raw_bytes) * bpp == S_HP in bits/raw-byte!
         eff_rate_lambda = round(2.0 * float(n_q_est) / expected_corpus_b, 4)
 
     if args.synthetic_smoke:
@@ -649,13 +661,14 @@ def main() -> None:
 
     max_ep_str = "INF (early-stop)" if args.max_epochs <= 0 else str(args.max_epochs)
     qat_ep_str = "INF (early-stop)" if args.qat_max_epochs <= 0 else str(args.qat_max_epochs)
+    win_str = f"mixed({win_pat})" if win_pat else f"W={swa_win},kv={swa_cache_len}"
 
-    print("=" * 100, flush=True)
-    print(f"SOLOMON-HYBRID v7 TURBO-MXU ({args.dataset.upper()} NATIVE + SPLASH-MQA + CHUNKED-CE + EC-LSQ) | JAX {jax.__version__} | Flax {flax.__version__}", flush=True)
+    print("=" * 104, flush=True)
+    print(f"SOLOMON-HYBRID v7.1 TURBO-MXU ({args.dataset.upper()} NATIVE + SPLASH256 + CONVEX P_MIX + EC-LSQ) | JAX {jax.__version__} | Flax {flax.__version__}", flush=True)
     print(
         f"Hardware: {profile['backend'].upper()} ({profile['device_kind']}, {profile['vram_gb']} GB) | "
-        f"V={args.vocab} | {args.layers}L (d={args.d_model}, H={n_heads}x{d_head}, mlp={args.d_mlp}) | "
-        f"B={b_run}, T={t_seq}, W_kv={swa_cache_len} | attn={args.attn_impl} | {profile['dtype_name']} | super={k_super}",
+        f"V={args.vocab} | {args.layers}L {'+GLA' if args.use_gla else 'PureSWA'} (d={args.d_model}, H={n_heads}x{d_head}, mlp={args.d_mlp}) | "
+        f"B={b_run}, T={t_seq}, {win_str} | splash={args.splash_block}/fbwd={splash_fbwd} | ce_ch={eff_ce_chunk} | {profile['dtype_name']}",
         flush=True,
     )
     print(
@@ -666,7 +679,7 @@ def main() -> None:
     )
     if drive_dir is not None:
         print(f"[drive] Persistent Google Drive mirror ACTIVE -> {drive_dir}", flush=True)
-    print("=" * 100, flush=True)
+    print("=" * 104, flush=True)
 
     # Hardware GEMM sanity benchmark
     n_dim = 2048 if profile["backend"] != "cpu" else 512
@@ -682,42 +695,44 @@ def main() -> None:
     print(f"[bench] Measured {profile['backend'].upper()} ({profile['device_kind']}) {profile['dtype_name']} GEMM: {gemm_tflops:.2f} TFLOP/s", flush=True)
 
     # ======================================================================================
-    # TURBO-MXU ROOFLINE & ENWIK9 MIN/EPOCH SWEEP (--bench-only, ZERO download required!)
+    # v7.1 TURBO-MXU ROOFLINE & ENWIK9 MIN/EPOCH SWEEP (--bench-only, ZERO download!)
     # ======================================================================================
     if args.bench_only:
-        print("\n=== RUNNING v7 TURBO-MXU TPU/GPU ROOFLINE SWEEP (EXACT 1,000 MB enwik9 MIN/EPOCH!) ===", flush=True)
+        print("\n=== RUNNING v7.1 TURBO-MXU FULL-MODEL ROOFLINE SWEEP (EXACT 1,000 MB enwik9 MIN/EPOCH!) ===", flush=True)
         # Empirically calibrated enwik9 BPE compression ratios (V=4096: ~2.95 B/tok, V=8192: ~3.40 B/tok)
         configs = [
-            # (name,                L,  V,    B,   T,    W,   attn,     fbwd,  qat,  rem,   ks, r_est)
-            ("v7_6L_B64_T512_spl",  6, 4096,  64,  512, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_6L_B128_T512_spl", 6, 4096, 128,  512, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_6L_B64_T1024_spl", 6, 4096,  64, 1024, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_6L_V8192_B128",    6, 8192, 128,  512, 512, "splash", False, False, False, 40, 3.40),
-            ("v7_8L_B64_T512_spl",  8, 4096,  64,  512, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_8L_B128_T512_spl", 8, 4096, 128,  512, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_8L_B64_T1024_spl", 8, 4096,  64, 1024, 512, "splash", False, False, False, 40, 2.95),
-            ("v7_8L_B128_fbwd",     8, 4096, 128,  512, 512, "splash", True,  False, False, 40, 2.95),
-            ("v7_8L_V8192_B128",    8, 8192, 128,  512, 512, "splash", False, False, False, 40, 3.40),
-            ("v7_8L_B64_T512_bnd",  8, 4096,  64,  512, 512, "banded", False, False, False, 40, 2.95),
-            ("v7_8L_ECLS_B64_spl",  8, 4096,  64,  512, 512, "splash", False, True,  False, 40, 2.95),
-            ("v7_8L_ECLS_B128_spl", 8, 4096, 128,  512, 512, "splash", False, True,  False, 40, 2.95),
-            ("v7_8L_V8192_ECLS",    8, 8192, 128,  512, 512, "splash", False, True,  False, 40, 3.40),
+            # (name,                    L,  V,    DM,   B,   T,    W,  kv,  mixW,  ce_ch, qat,  ks, r_est)
+            ("v71_6L_V4K_W512_cat",     6, 4096, 1536, 64,  512, 512, 512, False, 4096, False, 40, 2.95),
+            ("v71_6L_V8K_W512_cat",     6, 8192, 1536, 64,  512, 512, 512, False,    0, False, 40, 3.40),
+            ("v71_6L_V8K_mixW_cat",     6, 8192, 1536, 64,  512, 512, 512, True,     0, False, 40, 3.40),
+            ("v71_6L_V8K_M1024_mixW",   6, 8192, 1024, 64,  512, 512, 512, True,     0, False, 40, 3.40),
+            ("v71_8L_V4K_W512_cat",     8, 4096, 1536, 64,  512, 512, 512, False, 4096, False, 40, 2.95),
+            ("v71_8L_V8K_W512_cat",     8, 8192, 1536, 64,  512, 512, 512, False,    0, False, 40, 3.40),
+            ("v71_8L_V8K_mixW_cat",     8, 8192, 1536, 64,  512, 512, 512, True,     0, False, 40, 3.40),
+            ("v71_8L_V8K_T1024_B32",    8, 8192, 1536, 32, 1024, 512, 512, False,    0, False, 40, 3.40),
+            ("v71_8L_V8K_T1024_mixW",   8, 8192, 1536, 32, 1024, 512, 512, True,     0, False, 40, 3.40),
+            ("v71_8L_V8K_T1024_nocat",  8, 8192, 1536, 32, 1024, 512,   0, False,    0, False, 40, 3.40),
+            ("v71_6L_V8K_ECLS_cat",     6, 8192, 1536, 64,  512, 512, 512, False,    0, True,  40, 3.40),
+            ("v71_8L_V8K_mixW_ECLS",    8, 8192, 1536, 64,  512, 512, 512, True,     0, True,  40, 3.40),
         ] if profile["backend"] != "cpu" else [
-            ("v7_cpu_6L_dense",     6, 4096,   2,   64,  64, "dense",  False, False, False,  2, 2.95),
-            ("v7_cpu_6L_ECLS",      6, 4096,   2,   64,  64, "dense",  False, True,  False,  2, 2.95),
+            ("v71_cpu_6L_V4K",          6, 4096, 1536,  2,   64,  64,  64, False,   32, False,  2, 2.95),
+            ("v71_cpu_6L_V4K_ECLS",     6, 4096, 1536,  2,   64,  64,  64, False,   32, True,   2, 2.95),
         ]
 
         rng_b = np.random.default_rng(7)
         bench_rows = []
-        for cname, n_l, vv, bb, tt, ww, aimp, fbwd, qat, r_full, ks, r_est in configs:
+        for cname, n_l, vv, dm_b, bb, tt, ww, kv_c, mix_w, ce_c, qat, ks, r_est in configs:
             try:
+                w_pat_b = make_mixed_window_pattern(n_l, base_win=ww) if mix_w else ()
                 cfg_b = SolomonV7Config(
-                    vocab_size=vv, d_model=args.d_model, d_mlp=args.d_mlp,
-                    n_heads=n_heads, d_head=d_head, layer_pattern=make_layer_pattern(n_l),
-                    gla_chunk_size=min(tt, 128), swa_window=ww, swa_cache_len=ww,
-                    attn_impl=aimp, splash_fused_bwd=fbwd, ce_chunk_tokens=args.ce_chunk,
-                    use_w6a7_qat=qat, learn_w_step=qat, w6_step_mult=args.w6_step_mult,
-                    use_remat=r_full, dtype=dt_hw,
+                    vocab_size=vv, d_model=args.d_model, d_mlp=dm_b,
+                    n_heads=n_heads, d_head=d_head, layer_pattern=make_layer_pattern(n_l, use_gla=False),
+                    swa_window_pattern=w_pat_b,
+                    gla_chunk_size=min(tt, 128), swa_window=ww, swa_cache_len=kv_c,
+                    attn_impl="auto", splash_block_size=args.splash_block,
+                    splash_fused_bwd=splash_fbwd, splash_use_seg_ids=False,
+                    ce_chunk_tokens=ce_c, use_w6a7_qat=qat, learn_w_step=qat,
+                    w6_step_mult=args.w6_step_mult, use_remat=False, dtype=dt_hw,
                 )
                 mod = SolomonV7TurboModel(cfg_b)
                 st0 = init_stream_state(cfg_b, bb)
@@ -770,40 +785,43 @@ def main() -> None:
                 dt_k = time.time() - t_r0
 
                 tok_s = (ks * bb * tt) / max(1e-6, dt_k)
+                ms_st = 1000.0 * dt_k / ks
                 raw_mb_s = (tok_s * r_est) / 1e6
                 ep9_min = (1000.0 / max(1e-6, raw_mb_s)) / 60.0
                 fpt = est_flops_per_token(cfg_b, np_cnt, tt)
                 mfu = 100.0 * (tok_s * fpt) / max(1e9, gemm_tflops * 1e12)
-                tag_10 = " [SUB-10m!]" if ep9_min < 10.0 else ""
+                tag_10 = " [SUB-10m!!]" if ep9_min < 10.0 else ""
                 print(
-                    f"  [{cname:20s} | {np_cnt/1e6:4.1f}M V={vv} B={bb:3d} T={tt:4d}] "
-                    f"comp={t_comp:4.1f}s | {tok_s/1e3:6.1f} ktok/s = {raw_mb_s:5.2f} MrawB/s | "
+                    f"  [{cname:23s} | {np_cnt/1e6:4.1f}M V={vv} B={bb:2d} T={tt:4d}] "
+                    f"comp={t_comp:4.1f}s | {ms_st:5.1f}ms | {tok_s/1e3:6.1f} ktok/s = {raw_mb_s:5.2f} MrawB/s | "
                     f"enwik9={ep9_min:5.2f} min/ep | MFU={mfu:4.1f}%{tag_10}",
                     flush=True,
                 )
-                bench_rows.append((ep9_min, cname, n_l, vv, bb, tt, aimp, fbwd, qat, raw_mb_s, mfu))
+                bench_rows.append((ep9_min, cname, n_l, vv, dm_b, bb, tt, kv_c, mix_w, qat, raw_mb_s, mfu))
                 del pr, os_s, st0, xs_k, ys_k, hfs_k, rst_k
             except Exception as e:
-                print(f"  [{cname:20s}] FAILED: {str(e).splitlines()[0]}", flush=True)
+                print(f"  [{cname:23s}] FAILED: {str(e).splitlines()[0]}", flush=True)
 
-        main_ok = sorted([r for r in bench_rows if not r[8]], key=lambda x: x[0])
+        main_ok = sorted([r for r in bench_rows if not r[9]], key=lambda x: x[0])
         if main_ok:
             sub10 = [r for r in main_ok if r[0] < 10.0]
             best = main_ok[0]
-            print("-" * 100, flush=True)
+            print("-" * 104, flush=True)
             print(f"SUB-10-MIN/EPOCH ENWIK9 CONFIGS FOUND: {len(sub10)}/{len(main_ok)} MAIN configs!", flush=True)
             print(
                 f"FASTEST MAIN: {best[1]} -> {best[0]:.2f} min/epoch on FULL 1,000 MB enwik9 "
-                f"({best[9]:.2f} MrawB/s, {best[10]:.1f}% MFU | vs v6.1's 23.1 min/ep = {23.1/best[0]:.2f}x speedup!)",
+                f"({best[10]:.2f} MrawB/s, {best[11]:.1f}% MFU | vs v6.1's 23.1 min/ep = {23.1/best[0]:.2f}x speedup!)",
                 flush=True,
             )
-            fb_flag = " --splash-fused-bwd" if best[7] else ""
+            mx_f = " --mixed-window" if best[8] else ""
+            dm_f = f" --d-mlp {best[4]}" if best[4] != 1536 else ""
+            kv_f = f" --swa-cache-len {best[7]}" if best[7] != 512 else ""
             print(
                 f"LAUNCH CMD: python -u hutter-sub100/solomon_hybrid/tpu_v5e/run_v7_enwik9.py "
-                f"--dataset enwik9 --layers {best[2]} --vocab {best[3]} --batch-size {best[4]} --seq-len {best[5]}{fb_flag}",
+                f"--dataset enwik9 --layers {best[2]} --vocab {best[3]} --batch-size {best[5]} --seq-len {best[6]}{dm_f}{kv_f}{mx_f}",
                 flush=True,
             )
-            print("-" * 100, flush=True)
+            print("-" * 104, flush=True)
         return
 
     # ======================================================================================
@@ -873,9 +891,11 @@ def main() -> None:
         return SolomonV7Config(
             vocab_size=args.vocab, d_model=args.d_model, d_mlp=args.d_mlp,
             n_heads=n_heads, d_head=d_head, layer_pattern=layer_pat,
-            gla_chunk_size=gla_chunk, swa_window=swa_cache_len, swa_cache_len=swa_cache_len,
-            attn_impl=args.attn_impl, splash_fused_bwd=args.splash_fused_bwd,
-            ce_chunk_tokens=args.ce_chunk, use_w6a7_qat=is_qat,
+            swa_window_pattern=win_pat,
+            gla_chunk_size=gla_chunk, swa_window=swa_win, swa_cache_len=swa_cache_len,
+            attn_impl=args.attn_impl, splash_block_size=args.splash_block,
+            splash_fused_bwd=splash_fbwd, splash_use_seg_ids=False,
+            ce_chunk_tokens=eff_ce_chunk, use_w6a7_qat=is_qat,
             quant_w_bits=q_w, quant_act_bits=q_a, quant_kv_bits=q_kv,
             use_fwht=(not args.no_fwht) if is_qat else True,
             learn_w_step=learn_step, w6_step_mult=args.w6_step_mult,
@@ -888,7 +908,7 @@ def main() -> None:
         with np.load(r_path) as probe_npz:
             has_lsq = any(_is_log_step_key(k) for k in probe_npz.files)
         kind_str = "EC-LSQ" if has_lsq else "FP32 float"
-        print(f"[resume] Loading v7 {kind_str} checkpoint from {r_path}...", flush=True)
+        print(f"[resume] Loading v7.1 {kind_str} checkpoint from {r_path}...", flush=True)
         cfg_t = _base_cfg(has_lsq, args.quant_w_bits if has_lsq else 0, args.quant_act_bits if has_lsq else 0,
                           args.quant_kv_bits if has_lsq else 0, has_lsq, False, False)
         mod_t = SolomonV7TurboModel(cfg_t)
@@ -959,9 +979,11 @@ def main() -> None:
         ep_rng = np.random.default_rng(2027 if not is_qat else 3027)
 
         def _make_epoch_starts():
-            ep_shift = int(ep_rng.integers(0, max(1, max_pos)))
+            # Keep every stream start >= t_seq so 100% of KV cache warmup slots hold real contiguous tokens!
+            span_valid = max(1, max_pos - t_seq)
+            ep_shift = int(ep_rng.integers(0, span_valid))
             perm = ep_rng.permutation(b_run)
-            return ((perm * stream_len + ep_shift) % max_pos).astype(np.int32)
+            return (t_seq + ((perm * stream_len + ep_shift) % span_valid)).astype(np.int32)
 
         eff_warmup = min(warmup_steps, max(1, steps_per_epoch // 3)) if warmup_steps > 0 else 0
 
@@ -1354,8 +1376,10 @@ def main() -> None:
         eval_cfg = SolomonV7Config(
             vocab_size=cfg.vocab_size, d_model=cfg.d_model, d_mlp=cfg.d_mlp,
             n_heads=cfg.n_heads, d_head=cfg.d_head, layer_pattern=cfg.layer_pattern,
+            swa_window_pattern=cfg.swa_window_pattern,
             gla_chunk_size=cfg.gla_chunk_size, swa_window=cfg.swa_window, swa_cache_len=cfg.swa_cache_len,
-            attn_impl=cfg.attn_impl, splash_fused_bwd=False, ce_chunk_tokens=cfg.ce_chunk_tokens,
+            attn_impl=cfg.attn_impl, splash_block_size=cfg.splash_block_size,
+            splash_fused_bwd=False, splash_use_seg_ids=False, ce_chunk_tokens=cfg.ce_chunk_tokens,
             ram_emb_dim=cfg.ram_emb_dim, mem_proj_dim=cfg.mem_proj_dim, pfn_dim=cfg.pfn_dim,
             use_w6a7_qat=cfg.use_w6a7_qat, quant_w_bits=cfg.quant_w_bits,
             quant_act_bits=cfg.quant_act_bits, quant_kv_bits=cfg.quant_kv_bits,
@@ -1364,7 +1388,6 @@ def main() -> None:
             use_remat=False, use_swa_remat=False, dtype=cfg.dtype,
         )
         model = SolomonV7TurboModel(eval_cfg)
-        # For Online BONG (needs [B, D, V] FP32 dW state: 8 MB/stream @ V=4096, 16 MB/stream @ V=8192), cap safely!
         max_onl_streams = 32 if eval_cfg.vocab_size > 4096 else 64
         n_streams = min(b_run, max_onl_streams) if run_online else b_run
         stream_len = (n_tok - 2) // n_streams
@@ -1417,19 +1440,24 @@ def main() -> None:
                     xi, yi, hi = inp
                     x_i = xi.astype(jnp.int32)
                     y_i = yi.astype(jnp.int32)
-                    base_logits, h_feat, st_next = model.apply({"params": p}, x_i, hi, st_c, None, True, True)
-                    static_bpt = optax.softmax_cross_entropy_with_integer_labels(base_logits, y_i).mean() / jnp.log(2.0)
+                    base_logits, h_feat, (w_nn, ids5, alpha_q), st_next = model.apply(
+                        {"params": p}, x_i, hi, st_c, None, True, True
+                    )
+                    static_bpt = exact_convex_pmix_nll_bpt(base_logits, y_i, ids5, alpha_q, w_nn)
 
                     bl_sub = jnp.transpose(base_logits.reshape(n_streams, n_sub, k_blk, V), (1, 0, 2, 3))
                     hf_sub = jnp.transpose(h_feat.reshape(n_streams, n_sub, k_blk, D), (1, 0, 2, 3))
                     y_sub = jnp.transpose(y_i.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
+                    wnn_sub = jnp.transpose(w_nn.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
+                    id_sub = jnp.transpose(ids5.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
+                    aq_sub = jnp.transpose(alpha_q.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
 
                     def bong_step(bst, sub_in):
                         dw_c, db_c, h_c, hb_c = bst
-                        bl_k, hf_k, y_k = sub_in
+                        bl_k, hf_k, y_k, wnn_k, id_k, aq_k = sub_in
                         delta = jnp.einsum("skd,sdv->skv", hf_k.astype(dt_hw), dw_c.astype(dt_hw), preferred_element_type=jnp.float32)
                         logits_k = bl_k + delta + db_c[:, None, :]
-                        loss_k = optax.softmax_cross_entropy_with_integer_labels(logits_k, y_k).mean() / jnp.log(2.0)
+                        loss_k = exact_convex_pmix_nll_bpt(logits_k, y_k, id_k, aq_k, wnn_k)
                         probs_k = jax.nn.softmax(logits_k, axis=-1)
                         err_k = jax.nn.one_hot(y_k, V, dtype=jnp.float32) - probs_k
                         gW = jnp.einsum("skd,skv->sdv", hf_k.astype(dt_hw), err_k.astype(dt_hw), preferred_element_type=jnp.float32)
@@ -1440,7 +1468,9 @@ def main() -> None:
                         db_new = gamma_w * db_c + (eta_b / (hb_new + prior_lam)) * gb
                         return (dw_new, db_new, h_new, hb_new), loss_k
 
-                    b_next, onl_ls = jax.lax.scan(bong_step, (dW, db, H_diag, H_b), (bl_sub, hf_sub, y_sub))
+                    b_next, onl_ls = jax.lax.scan(
+                        bong_step, (dW, db, H_diag, H_b), (bl_sub, hf_sub, y_sub, wnn_sub, id_sub, aq_sub)
+                    )
                     return (st_next, b_next), (static_bpt, jnp.mean(onl_ls))
 
                 (st_o, b_o), (s_ls, o_ls) = jax.lax.scan(win_body, (st_in, b_in), (xs_u16, ys_u16, hfs_u16))

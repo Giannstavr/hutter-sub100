@@ -52,11 +52,11 @@ def main():
     print(f"[T1] B=64 FWHT exact_f32 err={fwht_err:.9f} | FNV-1a=0x{h:016x} | BF16-MXU err={v_bf16_err:.4f} (PASS!)", flush=True)
     assert fwht_err == 0.0 and h == 0x09a2b284aa11d00d and v_bf16_err < 0.05
 
-    # T2: 3-Way SWA Attention Parity (SplashAttention MQA + SegmentIds vs Banded-128 vs Dense Reference!)
+    # T2: 3-Way SWA Attention Parity (SplashAttention-256 MQA + SegmentIds vs Banded-128 vs Dense Reference!)
     T_a, W_a = 256, 128
     cfg_d = SolomonV7Config(dtype=jnp.float32, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="dense")
     cfg_b = SolomonV7Config(dtype=jnp.float32, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="banded")
-    cfg_s = SolomonV7Config(dtype=jnp.bfloat16, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="splash")
+    cfg_s = SolomonV7Config(dtype=jnp.bfloat16, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="splash", splash_fused_bwd=False, splash_use_seg_ids=True)
     swa_d, swa_b, swa_s = CausalSWAMQA(cfg_d), CausalSWAMQA(cfg_b), CausalSWAMQA(cfg_s)
     xa = jax.random.normal(jax.random.PRNGKey(10), (2, T_a, 512), dtype=jnp.float32)
     kp_a = jax.random.normal(jax.random.PRNGKey(11), (2, W_a, 128), dtype=jnp.float32)
@@ -66,7 +66,7 @@ def main():
     cache_bf16 = (kp_a.astype(jnp.bfloat16), vp_a.astype(jnp.bfloat16), jnp.array([0, W_a], dtype=jnp.int32))
     sp = swa_d.init(jax.random.PRNGKey(13), xa, cache_f32, True)["params"]
 
-    cfg_sf = SolomonV7Config(dtype=jnp.bfloat16, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="splash", splash_fused_bwd=True)
+    cfg_sf = SolomonV7Config(dtype=jnp.bfloat16, d_model=512, n_heads=4, d_head=128, swa_window=W_a, swa_cache_len=W_a, attn_impl="splash", splash_fused_bwd=True, splash_use_seg_ids=True)
     swa_sf = CausalSWAMQA(cfg_sf)
     out_d, _ = swa_d.apply({"params": sp}, xa, cache_f32, True)
     out_b, _ = swa_b.apply({"params": sp}, xa, cache_f32, True)
@@ -83,10 +83,10 @@ def main():
     gn_s = float(optax.global_norm(g_s))
     gn_sf = float(optax.global_norm(g_sf))
     g_fbwd_diff = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree_util.tree_leaves(g_s), jax.tree_util.tree_leaves(g_sf)))
-    print(f"[T2] 3-Way SWA Parity (2xJIT + fused_bwd): Banded={diff_bd:.2e} | Splash(BF16)={diff_sd:.4f} | gn={gn_s:.3f} | fbwd_diff={g_fbwd_diff:.2e} (PASS!)", flush=True)
+    print(f"[T2] 3-Way SWA Parity (2xJIT + Splash256 + fused_bwd + NeoX): Banded={diff_bd:.2e} | Splash(BF16)={diff_sd:.4f} | gn={gn_s:.3f} | fbwd_diff={g_fbwd_diff:.2e} (PASS!)", flush=True)
     assert diff_bd < 1e-5 and diff_sd < 0.03 and np.isfinite(gn_s) and gn_s > 0.0 and np.isfinite(gn_sf) and g_fbwd_diff < 1e-2
 
-    # T3: FULL 21.5M v7 MODEL STRICT CAUSALITY (mutates tok_ids + compact 8x u16 BAYES-RAM!)
+    # T3: FULL 20.9M v7.1 PURE-SWA MODEL STRICT CAUSALITY (mutates tok_ids + compact 8x u16 BAYES-RAM!)
     cfg_c = SolomonV7Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, attn_impl="dense")
     mod_c = SolomonV7TurboModel(cfg_c)
     x_c = jax.random.randint(jax.random.PRNGKey(21), (2, 64), 0, 4096, dtype=jnp.int32)
@@ -95,6 +95,9 @@ def main():
     cp = mod_c.init(jax.random.PRNGKey(24), x_c, hf_c)["params"]
     n_p = count_params(cp)
     lg_base = mod_c.apply({"params": cp}, x_c, hf_c)
+    # Verify exact probability normalization: sum_v exp(log_p_mix[v]) == 1.000000 everywhere!
+    prob_sum_err = float(jnp.max(jnp.abs(jnp.sum(jnp.exp(lg_base), axis=-1) - 1.0)))
+    assert prob_sum_err < 1e-5, f"Convex P_mix not normalized: err={prob_sum_err}"
 
     max_leak = 0.0
     for t_mut in (15, 32, 47):
@@ -105,29 +108,34 @@ def main():
         dep = float(jnp.max(jnp.abs(lg_m[:, t_mut, :] - lg_base[:, t_mut, :])))
         max_leak = max(max_leak, leak)
         assert leak < 1e-6 and dep > 1e-4
-    print(f"[T3] FULL {n_p:,}-param (8L v7) STRICT CAUSALITY (t=15,32,47): max_leak={max_leak:.1e} (100% PASS!)", flush=True)
-    assert 20_500_000 <= n_p <= 22_500_000
+    print(f"[T3] FULL {n_p:,}-param (8L v7.1) STRICT CAUSALITY + SUM(P_mix)==1 (err={prob_sum_err:.1e}): max_leak={max_leak:.1e} (100% PASS!)", flush=True)
+    assert 20_000_000 <= n_p <= 22_500_000
 
-    # T4: Cut-Cross-Entropy Chunked LM Head vs Full-Logits Exact Loss + Gradient Parity!
+    # T4: Zero-Scatter Convex P_mix (Chunked AND FullHead) vs Explicit Full-Probs Exact Loss + Gradient Parity!
     cfg_ch = SolomonV7Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, attn_impl="dense", ce_chunk_tokens=32)
-    mod_ch = SolomonV7TurboModel(cfg_ch)
+    cfg_fh = SolomonV7Config(dtype=jnp.float32, gla_chunk_size=16, swa_window=64, swa_cache_len=64, attn_impl="dense", ce_chunk_tokens=0)
+    mod_ch, mod_fh = SolomonV7TurboModel(cfg_ch), SolomonV7TurboModel(cfg_fh)
 
     def _loss_chunked(pr):
         return mod_ch.apply({"params": pr}, x_c, hf_c, None, y_c, False, False)
 
-    def _loss_full(pr):
-        lg = mod_ch.apply({"params": pr}, x_c, hf_c, None, None, False, False)
-        return optax.softmax_cross_entropy_with_integer_labels(lg, y_c).mean() / jnp.log(2.0)
+    def _loss_fullhead(pr):
+        return mod_fh.apply({"params": pr}, x_c, hf_c, None, y_c, False, False)
+
+    def _loss_explicit_pmix(pr):
+        log_pmix = mod_ch.apply({"params": pr}, x_c, hf_c, None, None, False, False)
+        return -jnp.mean(jnp.take_along_axis(log_pmix, y_c[..., None], axis=-1)[..., 0]) / jnp.log(2.0)
 
     lc_val, gc_val = jax.value_and_grad(_loss_chunked)(cp)
-    lf_val, gf_val = jax.value_and_grad(_loss_full)(cp)
-    loss_diff = abs(float(lc_val) - float(lf_val))
+    lfh_val, gfh_val = jax.value_and_grad(_loss_fullhead)(cp)
+    lf_val, gf_val = jax.value_and_grad(_loss_explicit_pmix)(cp)
+    loss_diff = max(abs(float(lc_val) - float(lf_val)), abs(float(lfh_val) - float(lf_val)))
     grad_max_diff = max(
-        float(jnp.max(jnp.abs(a - b)))
-        for a, b in zip(jax.tree_util.tree_leaves(gc_val), jax.tree_util.tree_leaves(gf_val))
+        max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree_util.tree_leaves(gc_val), jax.tree_util.tree_leaves(gf_val))),
+        max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree_util.tree_leaves(gfh_val), jax.tree_util.tree_leaves(gf_val))),
     )
     gate_gn = float(optax.global_norm(gc_val["pfn_head"]["bayes_gates"]))
-    print(f"[T4] Cut-CE Chunked vs Full-Logits Parity: loss_diff={loss_diff:.2e} | max_grad_diff={grad_max_diff:.2e} | bayes_gates_gn={gate_gn:.4f} (EXACT PASS!)", flush=True)
+    print(f"[T4] Zero-Scatter Convex P_mix (Chunk+Full vs Explicit): loss_diff={loss_diff:.2e} | max_grad_diff={grad_max_diff:.2e} | gates_gn={gate_gn:.4f} (EXACT PASS!)", flush=True)
     assert loss_diff < 1e-5 and grad_max_diff < 1e-5 and gate_gn > 0.0
 
     # T5: Exact Full-Model Streaming Carry Parity (2x64 & 4x32 vs single 128-tok window + lane-0 reset!)
