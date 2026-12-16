@@ -104,7 +104,33 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
      - **LM-Head Scatter Smoking Gun (`51.90 ms → 6.99 ms` @ `V=8192` [`7.4×`!], `17.36 ms → 3.43 ms` @ `V=4096` [`5.1×`!]):** Replacing `[M, V]` random scatter-add + FP32 `tanh` with **Exact Log-Space Convex Bayesian Mixture $P_{\text{mix}}$** (`sum_v P_mix == 1.0`, zero scatter, `67–68%` MFU, and strictly stronger on verbatim `BAYES-RAM` matches!) eliminated the LM-head bottleneck completely.
      - **Measured 6L Component Sum:** `11.3 ms` (MLP+Adam) + `31.1 ms` (6L Splash256 w/ `W_kv=512` cache) + `3.4–7.0 ms` (Convex `P_mix` Head) + `~3.0 ms` (RAM/PFN) = **`~49–53 ms/step` → `~7.7–8.4 min/epoch` on FULL `1,000 MB enwik9` (`~6.0–7.0 min/ep` with mixed `256/512` windows!)**.
 
+---
 
+## 6. Live Full `1,000,000,000`-Byte `enwik9` `v7.1` Breakthrough & `v7.2` Move-1 Upgrade
 
+### Live `v7.1` TPU `v5e-1` Full-Model Roofline Sweep (`177.61 TFLOP/s` GEMM peak)
+5 full-`enwik9` configs smashed `< 10 min/epoch` at **`38.2%–42.6%` MFU** (`3.07×` faster than `v6.1`'s `23.1 min/ep`):
+- `v71_6L_V8K_M1024_mixW` (`15.8M`): **`7.53 min/ep`** (`2.21 MrawB/s`, `37.4%` MFU)
+- `v71_6L_V8K_mixW_cat` (`19.0M`): **`8.08 min/ep`** (`2.06 MrawB/s`, `41.3%` MFU)
+- `v71_6L_V8K_W512_cat` (`19.0M`): **`8.51 min/ep`** (`1.96 MrawB/s`, `40.0%` MFU; `ECLS` `10.92 min/ep`, `31.2%` MFU)
+- `v71_6L_V4K_W512_cat` (`16.6M`): **`9.08 min/ep`** (`1.83 MrawB/s`, `38.2%` MFU)
+- `v71_8L_V8K_T1024_nocat` (`23.4M`): **`9.92 min/ep`** (`1.68 MrawB/s`, `42.6%` MFU)
 
+### Live Full `1,000,000,000`-Byte `enwik9` Run (`v71_6L_V8K`, 6L Pure-SWA `18.98M`, `V=8192`, `W=512`, `0` NaN!)
+- **Bit-Exact Lossless Data Pipeline:** `MiniPhy + 2-Wave ONION` (`15.28 s`, `243,427` docs, **`95.7%` strong topical links**, `BIT-EXACT=PASS`), `BPE-8192` (`20.19 s`, `288,262,853` tokens, `r = 3.469 B/tok`, `31.7 KB` merges, `BIT-EXACT=PASS`), `extract_hpyp_tok_v7` (`221.3 s`, `4.61 GB` compact u16, `1.4 GiB` RAM, standalone `1.9969 bpb = 249.61 MB`).
+- **`S2_MAIN` (`37` epochs, `8m21s/ep`, `2.00 MrawB/s`, `40.7%` MFU, `7` LR halvings, `0` skips):**
+  - Streaming grid: `0.78243 raw_bpb` (`97.80 MB`).
+  - **`EXACT-ENWIK9` (`100.00%` coverage, `175.4 s`):** **`0.77533 raw_bpb` = `96.917 MB` BF16 payload!!** (Saved persistently on Drive: `solomon_v7_enwik9_main_best_v71_6L_V8K.npz`.) Beats `cmix` (`109.7 MB`), `nncp` (`109.6 MB`), and `starlit` (`105.7 MB`) by `8.8–12.8 MB` on payload with a single tiny 6-layer `19M` model!
+- **`S2_QAT` (`29` epochs, best ep `25`, `10m46s/ep`, `31.6%` MFU, `λ = 0.0379`):**
+  - **Caught & Diagnosed the `4.5%`-Zero Spike-Laplace Repulsion Bug!** In `v7.1`'s 2-piece Spike-and-Laplace surrogate, when `p_0 ≈ 0.15`, the zero bin cost $-\log_2(0.15) = 2.74\text{ bits}$ exceeded the non-zero cost at $|r|=1$ (`~2.05 bits`), inverting $\partial L / \partial |r|$ around $|r|=0.5$ and actively repelling weights OUT of `0` into `±1` (`zero_pct` collapsed `16.4% → 4.5%`), inflating payload to `102.020 MB` (`+Online BONG`: `101.794 MB`, `-0.226 MB`) and weights to `6.261 MB` (`2.579 bpp`).
 
+### `v7.2` Move-1 Engineering Upgrades (ZERO Float Retraining — `9/9` CPU Proofs + 5-Gate E2E `100% PASS`!)
+1. **Exact Unimodal Discrete Laplace RD-QAT (`compute_discrete_laplace_rate_bpp`):**
+   - Envelope-Theorem exact MLE $a(\mu) = \mu / (\sqrt{1+\mu^2}+1)$, $L(r_i) = -\log_2\frac{1-a}{1+a} + (\sqrt{r_i^2+0.04}-0.20)(-\log_2 a)$.
+   - **`T6` Proof:** Matches real `PerTensor-rANS` on the `21.1M` model to **`+0.000 bpp` (`4.193 == 4.193`)**, with **`wrong_sign = 0`** across `8%..88%` sparsity (repulsion mathematically IMPOSSIBLE!), `41/41` `EC-LSQ` `log_step` rate gradients strictly `< 0`, `step_max` raised to `2.50`.
+2. **Halving QAT Wall-Clock Time (`10m46s` → `~4.1–4.5 min` per 500 MB QAT cycle):**
+   - **Direct Hadamard-Basis Weight Parameterization ($\widetilde{W} = H_{64} W$):** Pre-rotates all `2D` quantized matrices ONCE in exact FP32 before `S2_QAT`, eliminating all `~66` weight `FWHT-64` calls per step (`T8`: `H^2 err = 2.09e-07`, QAT loss diff = `0.00e+00`, rate diff = `0.00e+00`, `rANS = 11.158 == 11.158 MB`, zero double-rotation on export/resume!).
+   - **`128×128` Block-Diagonal MXU `diag(H64, H64)` FWHT** (`T1`: `0.0e+00` diff vs `64×64`, 100% TPU MXU occupancy!) + **Pure-BF16 `@jax.custom_vjp` `ste_quant_act`** (`0` FP32 activation copies, `0` saved residuals, `0` backward ops, `grad_err = 0.0e+00`) + configurable `--splash-bkv-compute` (`128`/`256`) + **continuous half-epoch `500 MB` QAT cycling (`--qat-epoch-frac 0.5`)**.
+3. **Giant-RAM (`c=0`) `K`-Expert Voronoi+RBF Topic-Routed `Online BONG/LoFi` (`--bong-experts K`, `--only EVAL`):**
+   - Dual-timescale (`dW_fast` + `K` persistent `int16` topic experts @ `1/4096` quantum, `2 B/elem`, `0 B` archive tax), exact Bayesian responsibility $r_{\text{nn}} = w_{\text{nn}} P_{\text{NN}}(y)/P_{\text{mix}}(y)$, zero-lag causal Voronoi nearest-centroid routing (`h_dc`-invariant!) with RBF novelty gating.
+   - **`T9` Proof (anisotropic `raw_cos = 0.89`):** `strict_causality leak = 0.0e+00`, `used = 4.0/4.0` experts, Topic-A return loss drops **`4.0368 → 2.8842` (`-1.1526 bpt`!)** with zero transition penalty.
