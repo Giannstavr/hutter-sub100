@@ -314,7 +314,46 @@ def main():
     )
     assert bong_leak == 0.0 and used_k4 >= 2.0 and ret_k4 < ret_k1 - 0.10
 
-    print("\nALL 9 SOLOMON-HYBRID v7.2 PRE-FLIGHT MATHEMATICAL PROOFS: 100% PASS!", flush=True)
+    # Also verify v7.2.1 window-level in-place dynamic_update_slice bong_causal_window_step (bfloat16 fast adapter!)
+    from run_v7_enwik9 import bong_causal_window_step
+    n_win_b = n_blks // 4  # 20 windows of 4 sub-blocks each (T_win = 4 * blk_b = 16)
+    bl_w = bl_seq.reshape(n_win_b, 4, S_b, blk_b, V_b).transpose(0, 2, 1, 3, 4).reshape(n_win_b, S_b, 4 * blk_b, V_b)
+    hf_w = hf_seq.reshape(n_win_b, 4, S_b, blk_b, D_b).transpose(0, 2, 1, 3, 4).reshape(n_win_b, S_b, 4 * blk_b, D_b)
+    y_w = y_seq.reshape(n_win_b, 4, S_b, blk_b).transpose(0, 2, 1, 3).reshape(n_win_b, S_b, 4 * blk_b)
+    wnn_w = wnn_seq.reshape(n_win_b, 4, S_b, blk_b).transpose(0, 2, 1, 3).reshape(n_win_b, S_b, 4 * blk_b)
+    id_w = id_seq.reshape(n_win_b, 4, S_b, blk_b, 5).transpose(0, 2, 1, 3, 4).reshape(n_win_b, S_b, 4 * blk_b, 5)
+    aq_w = aq_seq.reshape(n_win_b, 4, S_b, blk_b, 5).transpose(0, 2, 1, 3, 4).reshape(n_win_b, S_b, 4 * blk_b, 5)
+
+    def _run_bong_win(k_exp, y_in):
+        bst = init_online_bong_state(S_b, D_b, V_b, n_experts=k_exp, dt_fast=jnp.bfloat16)
+        def _wstep(st_c, inp):
+            bl_i, hf_i, y_i, w_i, id_i, aq_i = inp
+            return bong_causal_window_step(
+                st_c, bl_i, hf_i, y_i, w_i, id_i, aq_i,
+                vocab_size=V_b, n_experts=k_exp, k_blk=blk_b, dt_matmul=jnp.bfloat16, sim_thresh=1.6,
+            )
+        bst_end, (ls, _) = jax.lax.scan(
+            _wstep, bst, (jnp.array(bl_w), jnp.array(hf_w), jnp.array(y_in), jnp.array(wnn_w), jnp.array(id_w), jnp.array(aq_w))
+        )
+        return np.asarray(ls), bst_end
+
+    lw_k1, _ = _run_bong_win(1, y_w)
+    lw_k4, bstw_k4 = _run_bong_win(K_b, y_w)
+    y_w_mut = y_w.copy()
+    y_w_mut[5:] = (y_w_mut[5:] + 11) % V_b
+    lw_k4_mut, _ = _run_bong_win(K_b, y_w_mut)
+    win_leak = float(np.max(np.abs(lw_k4_mut[:5] - lw_k4[:5])))
+    retw_k1 = float(np.mean(lw_k1[16:]))
+    retw_k4 = float(np.mean(lw_k4[16:]))
+    usedw_k4 = float(np.mean(np.asarray(bstw_k4[1][6])))
+    print(
+        f"[T9b] Window-InPlace K-Expert BONG (BF16 fast + DUS bank): leak={win_leak:.1e} | "
+        f"Topic-A return: K=1 {retw_k1:.4f} -> K=4 {retw_k4:.4f} (gain={retw_k4-retw_k1:+.4f} bpt, used={usedw_k4:.1f}/{K_b}) (PASS!)",
+        flush=True,
+    )
+    assert win_leak == 0.0 and usedw_k4 >= 2.0 and retw_k4 < retw_k1 - 0.10
+
+    print("\nALL 9 SOLOMON-HYBRID v7.2.1 PRE-FLIGHT MATHEMATICAL PROOFS: 100% PASS!", flush=True)
 
 
 if __name__ == "__main__":

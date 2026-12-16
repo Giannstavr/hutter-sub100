@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import hashlib
 import importlib.metadata as md
 import json
@@ -473,15 +474,16 @@ _BONG_I16_SCALE = 4096.0
 _BONG_I16_INV = 1.0 / _BONG_I16_SCALE
 
 
-def init_online_bong_state(n_streams: int, d_model: int, vocab_size: int, n_experts: int = 1):
+def init_online_bong_state(n_streams: int, d_model: int, vocab_size: int, n_experts: int = 1, dt_fast=None):
     """Allocate strictly causal online BONG/LoFi state (0 B archive tax — lives 100% in free c=0 RAM!).
     - n_experts == 1: fast local diagonal-Newton adapter (`dW_fast`, half-life ~6 KB).
     - n_experts > 1: Dual-Timescale (`dW_fast` + `K` persistent topic-routed `int16` experts @ 1/4096 quantum,
       2 B/elem -> K=32 @ S=16 uses 4.29 GB TPU HBM; K=256 @ S=1 uses 2.0 GiB / 10 GiB CPU RAM!)."""
     import jax.numpy as jnp
 
+    dw_f_dt = jnp.float32 if dt_fast is None else dt_fast
     fast = (
-        jnp.zeros((n_streams, d_model, vocab_size), dtype=jnp.float32),
+        jnp.zeros((n_streams, d_model, vocab_size), dtype=dw_f_dt),
         jnp.zeros((n_streams, vocab_size), dtype=jnp.float32),
         jnp.zeros((n_streams, d_model), dtype=jnp.float32),
         jnp.zeros((n_streams, 1), dtype=jnp.float32),
@@ -620,6 +622,175 @@ def bong_causal_subblock_step(
         bank_next = None
 
     return (fast_next, bank_next), (loss_k, jnp.mean(switched))
+
+
+def _bank_update_inplace_4d(bank, e_t, val):
+    """Guaranteed XLA in-place HBM update of `bank[i, e_t[i], :, :] = val[i]` via `dynamic_update_slice`
+    (ZERO full-buffer 4.29 GB scatter copies on TPU HBM!)."""
+    import jax
+    def _body(i, b):
+        vi = jax.lax.dynamic_slice_in_dim(val, i, 1, axis=0)[:, None, :, :]
+        return jax.lax.dynamic_update_slice(b, vi, (i, e_t[i], 0, 0))
+    return jax.lax.fori_loop(0, bank.shape[0], _body, bank)
+
+
+def _bank_update_inplace_3d(bank, e_t, val):
+    import jax
+    def _body(i, b):
+        vi = jax.lax.dynamic_slice_in_dim(val, i, 1, axis=0)[:, None, :]
+        return jax.lax.dynamic_update_slice(b, vi, (i, e_t[i], 0))
+    return jax.lax.fori_loop(0, bank.shape[0], _body, bank)
+
+
+def bong_causal_window_step(
+    bong_state,
+    base_logits,
+    h_feat,
+    y_i,
+    w_nn,
+    ids5,
+    alpha_q,
+    vocab_size: int,
+    n_experts: int,
+    k_blk: int,
+    dt_matmul,
+    sim_thresh: float = 1.6,
+):
+    """Ultra-fast 100% strictly causal window-level K-expert + 32-token fast-local Online BONG/LoFi:
+      - Fast local adapter `dW_fast` still adapts every `k_blk=32` tokens (~110 B) for instant article adaptation.
+      - Persistent topic expert `dW_bank[e_t]` routes ONCE per T=512 window (using ONLY `ema_h_past` + `h_feat[:,0]` ->
+        ZERO future leakage!), applies via ONE high-AI MXU GEMM `[S, 512, D] @ [S, D, V]`, and writes back ONCE
+        in-place via `dynamic_update_slice` -> 16x less bank HBM traffic & ZERO 4.29 GB scatter copies!"""
+    import jax
+    import jax.numpy as jnp
+    from solomon_v7_turbo import exact_convex_pmix_nll_bpt
+
+    fast, bank = bong_state
+    dw_f, db_f, h_f, hb_f = fast
+    n_streams, t_seq, d_model = h_feat.shape
+    n_sub = t_seq // k_blk
+    s_idx = jnp.arange(n_streams, dtype=jnp.int32)
+
+    if n_experts > 1 and bank is not None:
+        dw_b_i16, db_b, h_b, hb_b, centroids, ema_h, n_used, prev_e, ema_d2 = bank
+        has_hist = jnp.linalg.norm(ema_h, axis=-1) > 1e-5
+        h_t0 = h_feat[:, 0, :]
+        sigma2 = jnp.maximum(ema_d2, 1e-4)
+        thresh_d2 = (sim_thresh * sim_thresh) * sigma2
+        # Scale-matched Bayesian change-point gate: instant reset on topic/article jump (0 midpoint pollution!),
+        # low-variance EMA smoothing within the same article, 100% strictly causal (h_t0 uses only tokens <= t_0!).
+        jump_d2 = jnp.sum((h_t0 - ema_h) ** 2, axis=-1)
+        is_jump = has_hist & (ema_d2 > 1e-6) & (jump_d2 > thresh_d2)
+        q_route = jnp.where((~has_hist | is_jump)[:, None], h_t0, 0.70 * ema_h + 0.30 * h_t0)
+
+        diff = centroids - q_route[:, None, :]
+        d2 = jnp.sum(diff * diff, axis=-1)
+        slot_idx = jnp.arange(n_experts, dtype=jnp.int32)[None, :]
+        d2_masked = jnp.where(slot_idx < n_used[:, None], d2, 1e30)
+        best_e = jnp.argmin(d2_masked, axis=-1).astype(jnp.int32)
+        min_d2 = jnp.min(d2_masked, axis=-1)
+
+        alloc_new = (n_used == 0) | ((n_used < n_experts) & (min_d2 > thresh_d2) & (ema_d2 > 1e-6))
+        e_t = jnp.where(alloc_new, jnp.minimum(n_used, n_experts - 1), best_e)
+        n_used_next = jnp.where(alloc_new, n_used + 1, n_used)
+        switched = (e_t != prev_e).astype(jnp.float32)
+
+        w_rbf = jnp.where(alloc_new, 0.0, jnp.exp(-min_d2 / (4.0 * thresh_d2 + 1e-6)))
+        old_c = centroids[s_idx, e_t]
+        new_c = jnp.where(alloc_new[:, None], q_route, 0.92 * old_c + 0.08 * q_route)
+        centroids_next = _bank_update_inplace_3d(centroids, e_t, new_c)
+
+        dw_e = jax.vmap(lambda b, e: jax.lax.dynamic_slice_in_dim(b, e, 1, axis=0)[0])(dw_b_i16, e_t).astype(jnp.float32) * _BONG_I16_INV
+        db_e = db_b[s_idx, e_t]
+        topic_delta = (
+            jnp.einsum("std,sdv->stv", h_feat.astype(dt_matmul), (w_rbf[:, None, None] * dw_e).astype(dt_matmul), preferred_element_type=jnp.float32)
+            + (w_rbf[:, None] * db_e)[:, None, :]
+        )
+        bl_eff = (base_logits + topic_delta).astype(dt_matmul)
+    else:
+        bl_eff = base_logits.astype(dt_matmul)
+        switched = jnp.zeros((n_streams,), dtype=jnp.float32)
+
+    bl_sub = jnp.transpose(bl_eff.reshape(n_streams, n_sub, k_blk, vocab_size), (1, 0, 2, 3))
+    hf_sub = jnp.transpose(h_feat.reshape(n_streams, n_sub, k_blk, d_model), (1, 0, 2, 3))
+    y_sub = jnp.transpose(y_i.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
+    wnn_sub = jnp.transpose(w_nn.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
+    id_sub = jnp.transpose(ids5.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
+    aq_sub = jnp.transpose(alpha_q.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
+    dw_f_dt = dw_f.dtype
+
+    def _fast_step(carry, sub_in):
+        dw_c, db_c, h_c, hb_c = carry
+        bl_k, hf_k, y_k, wnn_k, id_k, aq_k = sub_in
+        delta_f = jnp.einsum(
+            "skd,sdv->skv", hf_k.astype(dt_matmul), dw_c.astype(dt_matmul), preferred_element_type=jnp.float32
+        )
+        logits_k = bl_k.astype(jnp.float32) + delta_f + db_c[:, None, :]
+        loss_k = exact_convex_pmix_nll_bpt(logits_k, y_k, id_k, aq_k, wnn_k)
+
+        probs_k = jax.nn.softmax(logits_k, axis=-1)
+        p_nn_y = jnp.take_along_axis(probs_k, y_k[..., None], axis=-1)[..., 0]
+        p_ram_y = jnp.sum((id_k == y_k[..., None]).astype(jnp.float32) * aq_k, axis=-1)
+        r_nn = (wnn_k * p_nn_y) / (wnn_k * p_nn_y + p_ram_y + 1e-12)
+        err_k = r_nn[..., None] * (jax.nn.one_hot(y_k, vocab_size, dtype=jnp.float32) - probs_k)
+
+        curv_k = r_nn * jnp.maximum(1.0 - p_nn_y, 0.05)
+        h_curv = jnp.sum(curv_k[..., None] * (hf_k * hf_k), axis=1)
+        hb_curv = jnp.sum(curv_k, axis=1, keepdims=True)
+        gW = jnp.einsum(
+            "skd,skv->sdv", hf_k.astype(dt_matmul), err_k.astype(dt_matmul), preferred_element_type=jnp.float32
+        )
+        gb = jnp.sum(err_k, axis=1)
+
+        h_f_n = 0.985 * h_c + h_curv
+        hb_f_n = 0.985 * hb_c + hb_curv
+        dw_f_n = jnp.clip(
+            0.988 * dw_c.astype(jnp.float32) + (0.45 / (h_f_n + 24.0))[:, :, None] * gW, -6.0, 6.0
+        ).astype(dw_f_dt)
+        db_f_n = jnp.clip(0.988 * db_c + (0.65 / (hb_f_n + 24.0)) * gb, -6.0, 6.0)
+        if n_experts > 1 and bank is not None:
+            return (dw_f_n, db_f_n, h_f_n, hb_f_n), (loss_k, err_k.astype(dt_matmul), h_curv, hb_curv)
+        return (dw_f_n, db_f_n, h_f_n, hb_f_n), loss_k
+
+    if n_experts > 1 and bank is not None:
+        fast_next, (onl_ls, err_sub, hc_sub, hbc_sub) = jax.lax.scan(
+            _fast_step, (dw_f, db_f, h_f, hb_f), (bl_sub, hf_sub, y_sub, wnn_sub, id_sub, aq_sub)
+        )
+        # Reconstruct [S, T, V] error tensor and compute ONE high-AI MXU GEMM for gW_win (zero 8.6 GB/win gW_a carry!)
+        err_win = jnp.transpose(err_sub, (1, 0, 2, 3)).reshape(n_streams, t_seq, vocab_size)
+        gW_win = jnp.einsum("std,stv->sdv", h_feat.astype(dt_matmul), err_win, preferred_element_type=jnp.float32)
+        gb_win = jnp.sum(err_win.astype(jnp.float32), axis=1)
+        hc_win = jnp.sum(hc_sub, axis=0)
+        hbc_win = jnp.sum(hbc_sub, axis=0)
+
+        # Single in-place update per T=512 window for active persistent topic expert `e_t` (half-life ~120 KB!)
+        h_e_new = 0.985 * h_b[s_idx, e_t] + hc_win
+        hb_e_new = 0.985 * hb_b[s_idx, e_t] + hbc_win
+        dw_e_new = jnp.clip(0.990 * dw_e + (0.35 / (h_e_new + 64.0))[:, :, None] * gW_win, -6.0, 6.0)
+        db_e_new = jnp.clip(0.990 * db_e + (0.50 / (hb_e_new + 64.0)) * gb_win, -6.0, 6.0)
+        dw_e_i16 = jnp.clip(jnp.round(dw_e_new * _BONG_I16_SCALE), -32767.0, 32767.0).astype(jnp.int16)
+
+        dw_b_next = _bank_update_inplace_4d(dw_b_i16, e_t, dw_e_i16)
+        db_b_next = _bank_update_inplace_3d(db_b, e_t, db_e_new)
+        h_b_next = _bank_update_inplace_3d(h_b, e_t, h_e_new)
+        hb_b_next = _bank_update_inplace_3d(hb_b, e_t, hb_e_new)
+
+        blk_h = jnp.mean(h_feat, axis=1)
+        reset_ema = (~has_hist) | is_jump | (e_t != prev_e)
+        ema_d2_next = jnp.where(
+            has_hist & (~is_jump),
+            jnp.where(ema_d2 > 1e-6, 0.96 * ema_d2 + 0.04 * jnp.minimum(jump_d2, 4.0 * ema_d2), jump_d2),
+            ema_d2,
+        )
+        ema_h_next = jnp.where(reset_ema[:, None], blk_h, 0.65 * ema_h + 0.35 * blk_h)
+        bank_next = (dw_b_next, db_b_next, h_b_next, hb_b_next, centroids_next, ema_h_next, n_used_next, e_t, ema_d2_next)
+    else:
+        fast_next, onl_ls = jax.lax.scan(
+            _fast_step, (dw_f, db_f, h_f, hb_f), (bl_sub, hf_sub, y_sub, wnn_sub, id_sub, aq_sub)
+        )
+        bank_next = None
+
+    return (fast_next, bank_next), (jnp.mean(onl_ls), jnp.mean(switched))
 
 
 def _is_oom_error(exc: Exception) -> bool:
@@ -832,7 +1003,7 @@ def main() -> None:
     win_str = f"mixed({win_pat})" if win_pat else f"W={swa_win},kv={swa_cache_len}"
 
     print("=" * 108, flush=True)
-    print(f"SOLOMON-HYBRID v7.2 TURBO-MXU ({args.dataset.upper()} + HADAMARD-BASIS DISCRETE-LAPLACE QAT + K-EXPERT BONG) | JAX {jax.__version__} | Flax {flax.__version__}", flush=True)
+    print(f"SOLOMON-HYBRID v7.2.1 TURBO-MXU ({args.dataset.upper()} + HADAMARD-BASIS DISCRETE-LAPLACE QAT + IN-PLACE K-EXPERT BONG) | JAX {jax.__version__} | Flax {flax.__version__}", flush=True)
     print(
         f"Hardware: {profile['backend'].upper()} ({profile['device_kind']}, {profile['vram_gb']} GB) | "
         f"V={args.vocab} | {args.layers}L {'+GLA' if args.use_gla else 'PureSWA'} (d={args.d_model}, H={n_heads}x{d_head}, mlp={args.d_mlp}) | "
@@ -1634,18 +1805,18 @@ def main() -> None:
         n_win = max(1, stream_len // t_seq)
         total_tok_scored = n_streams * n_win * t_seq
         stream_bases = np.asarray([s * stream_len for s in range(n_streams)], dtype=np.int32)
-        k_eval = min(n_win, 40 if not run_online else (16 if k_exp <= 1 else 8))
+        k_eval = min(n_win, 128 if not run_online else 64)
         per_stream_mb = (stream_len * bytes_per_tok) / 1e6
         bank_hbm_gb = (n_streams * k_exp * D * V * 2) / 1e9 if (run_online and k_exp > 1) else 0.0
 
         bong_desc = f"online_bong=False" if not run_online else (
-            f"online_bong=True (K={k_exp} experts, k_blk={bong_k_blk}, ~{per_stream_mb:.1f} MB/stream"
+            f"online_bong=True (K={k_exp} experts, k_blk={bong_k_blk}, in-place DUS+BF16-fast, ~{per_stream_mb:.1f} MB/stream"
             + (f", bank={bank_hbm_gb:.2f} GB HBM)" if k_exp > 1 else ")")
         )
         print(
             f"\n>>> [EXACT-{args.dataset.upper()} STREAMING | {label}] Sweeping {total_tok_scored:,} / {n_tok:,} tokens "
             f"({100.0*total_tok_scored/n_tok:.2f}% of {raw_bytes_total:,} raw B | {n_streams} streams x {n_win} win x {t_seq} tok, "
-            f"ZERO cold start, {bong_desc})...",
+            f"k_eval={k_eval}, ZERO cold start, {bong_desc})...",
             flush=True,
         )
 
@@ -1667,13 +1838,61 @@ def main() -> None:
         sw_rates_all = []
         pos_ev = stream_bases.copy()
         mean_used_experts = 1.0
+        total_chunks = (n_win + k_eval - 1) // k_eval
+        raw_mb_tot = raw_bytes_total / 1e6
+
+        def _fmt_mmss(sec: float) -> str:
+            sec = max(0.0, float(sec))
+            return f"{int(sec)//60}m{int(sec)%60:02d}s"
+
+        def _maybe_log_progress(chunk_idx: int, done_w: int, t_first_done: float, w_first: int, last_pct_logged: int) -> int:
+            pct_f = 100.0 * done_w / max(1, n_win)
+            pct_bucket = int(pct_f // 5) * 5
+            should_log = (chunk_idx == 1) or (chunk_idx == 2 and total_chunks > 2) or (pct_bucket > last_pct_logged and pct_bucket < 100)
+            if not should_log:
+                return last_pct_logged
+            w_sum = max(1, sum(w for w, _ in s_losses_all))
+            s_cur_bpb = (sum(w * v for w, v in s_losses_all) / w_sum) * bpt_to_raw_bpb
+            o_cur_bpb = (sum(w * v for w, v in o_losses_all) / w_sum) * bpt_to_raw_bpb
+            sw_cur = 100.0 * sum(w * v for w, v in sw_rates_all) / w_sum if sw_rates_all else 0.0
+            s_mb = s_cur_bpb * (raw_bytes_total / 8e6)
+            o_mb = o_cur_bpb * (raw_bytes_total / 8e6)
+            done_mb = raw_mb_tot * (done_w / max(1, n_win))
+            elap = time.time() - t_ev0
+            if chunk_idx == 1:
+                eta_str = "calibrating..."
+                rate_str = ""
+            else:
+                steady_dt = max(1e-6, time.time() - t_first_done)
+                steady_w = max(1, done_w - w_first)
+                win_per_s = steady_w / steady_dt
+                eta_s = (n_win - done_w) / win_per_s
+                raw_mb_s = (win_per_s * n_streams * t_seq * bytes_per_tok) / 1e6
+                eta_str = _fmt_mmss(eta_s)
+                rate_str = f" | {raw_mb_s:.2f} MrawB/s"
+            if run_online:
+                exp_s = f", used={mean_used_experts:.1f}/{k_exp}, sw={sw_cur:.1f}%" if k_exp > 1 else ""
+                print(
+                    f"    [exact-eval {pct_f:5.1f}% | {done_mb:6.1f}/{raw_mb_tot:.0f} MB] "
+                    f"Static={s_cur_bpb:.5f} ({s_mb:.2f} MB) | +BONG(K={k_exp})={o_cur_bpb:.5f} ({o_mb:.2f} MB, {o_mb - s_mb:+.2f} MB{exp_s})"
+                    f"{rate_str} | elap={_fmt_mmss(elap)} | ETA={eta_str}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"    [exact-eval {pct_f:5.1f}% | {done_mb:6.1f}/{raw_mb_tot:.0f} MB] "
+                    f"Static={s_cur_bpb:.5f} ({s_mb:.2f} MB){rate_str} | elap={_fmt_mmss(elap)} | ETA={eta_str}",
+                    flush=True,
+                )
+            return max(last_pct_logged, pct_bucket)
+
+        from concurrent.futures import ThreadPoolExecutor
 
         if run_online:
             k_blk = bong_k_blk if (bong_k_blk > 0 and t_seq % bong_k_blk == 0) else (32 if t_seq % 32 == 0 else t_seq)
-            n_sub = t_seq // k_blk
-            bong_st = init_online_bong_state(n_streams, D, V, n_experts=k_exp)
+            bong_st = init_online_bong_state(n_streams, D, V, n_experts=k_exp, dt_fast=dt_hw)
 
-            @jax.jit
+            @functools.partial(jax.jit, donate_argnums=(1, 2))
             def _eval_chunk_online(p, st_in, b_in, xs_u16, ys_u16, hfs_u16):
                 def win_body(carry, inp):
                     st_c, b_c = carry
@@ -1684,43 +1903,48 @@ def main() -> None:
                         {"params": p}, x_i, hi, st_c, None, True, True
                     )
                     static_bpt = exact_convex_pmix_nll_bpt(base_logits, y_i, ids5, alpha_q, w_nn)
-
-                    bl_sub = jnp.transpose(base_logits.reshape(n_streams, n_sub, k_blk, V), (1, 0, 2, 3))
-                    hf_sub = jnp.transpose(h_feat.reshape(n_streams, n_sub, k_blk, D), (1, 0, 2, 3))
-                    y_sub = jnp.transpose(y_i.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
-                    wnn_sub = jnp.transpose(w_nn.reshape(n_streams, n_sub, k_blk), (1, 0, 2))
-                    id_sub = jnp.transpose(ids5.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
-                    aq_sub = jnp.transpose(alpha_q.reshape(n_streams, n_sub, k_blk, 5), (1, 0, 2, 3))
-
-                    def _step(bst, sub_in):
-                        return bong_causal_subblock_step(
-                            bst, sub_in, vocab_size=V, n_experts=k_exp,
-                            dt_matmul=dt_hw, sim_thresh=bong_sim_thresh,
-                        )
-
-                    b_next, (onl_ls, sw_ls) = jax.lax.scan(
-                        _step, b_c, (bl_sub, hf_sub, y_sub, wnn_sub, id_sub, aq_sub)
+                    b_next, (onl_bpt, sw_rate) = bong_causal_window_step(
+                        b_c, base_logits, h_feat, y_i, w_nn, ids5, alpha_q,
+                        vocab_size=V, n_experts=k_exp, k_blk=k_blk, dt_matmul=dt_hw, sim_thresh=bong_sim_thresh,
                     )
-                    return (st_next, b_next), (static_bpt, jnp.mean(onl_ls), jnp.mean(sw_ls))
+                    return (st_next, b_next), (static_bpt, onl_bpt, sw_rate)
 
                 (st_o, b_o), (s_ls, o_ls, sws) = jax.lax.scan(win_body, (st_in, b_in), (xs_u16, ys_u16, hfs_u16))
-                return st_o, b_o, jnp.mean(s_ls), jnp.mean(o_ls), jnp.mean(sws)
+                used_m = jnp.mean(b_o[1][6].astype(jnp.float32)) if (k_exp > 1 and b_o[1] is not None) else jnp.asarray(1.0, dtype=jnp.float32)
+                return st_o, b_o, jnp.mean(s_ls), jnp.mean(o_ls), jnp.mean(sws), used_m
 
             done_w = 0
-            while done_w < n_win:
-                kw = min(k_eval, n_win - done_w)
-                xs_h, ys_h, hfs_h, _, pos_ev = slice_super_batch_host(tok_np, hf_np, pos_ev, kw, t_seq)
-                st_cur, bong_st, sb, ob, sw = _eval_chunk_online(
-                    params, st_cur, bong_st, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
-                )
-                s_losses_all.append((kw, float(sb)))
-                o_losses_all.append((kw, float(ob)))
-                sw_rates_all.append((kw, float(sw)))
-                done_w += kw
-            if k_exp > 1 and bong_st[1] is not None:
-                mean_used_experts = float(np.mean(np.asarray(bong_st[1][6])))
+            chunk_idx = 0
+            t_first_done = t_ev0
+            w_first = 0
+            last_pct_logged = -1
+            with ThreadPoolExecutor(max_workers=1) as ev_pool:
+                kw0 = min(k_eval, n_win)
+                fut = ev_pool.submit(slice_super_batch_host, tok_np, hf_np, pos_ev, kw0, t_seq)
+                while done_w < n_win:
+                    kw = min(k_eval, n_win - done_w)
+                    xs_h, ys_h, hfs_h, _, pos_ev = fut.result()
+                    next_done = done_w + kw
+                    if next_done < n_win:
+                        kw_next = min(k_eval, n_win - next_done)
+                        fut = ev_pool.submit(slice_super_batch_host, tok_np, hf_np, pos_ev, kw_next, t_seq)
+                    if chunk_idx > 0 and kw < k_eval:
+                        print(f"    [exact-eval] compiling final remainder chunk ({kw} win)...", flush=True)
+                    st_cur, bong_st, sb, ob, sw, u_m = _eval_chunk_online(
+                        params, st_cur, bong_st, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
+                    )
+                    s_losses_all.append((kw, float(sb)))
+                    o_losses_all.append((kw, float(ob)))
+                    sw_rates_all.append((kw, float(sw)))
+                    mean_used_experts = float(u_m)
+                    done_w = next_done
+                    chunk_idx += 1
+                    if chunk_idx == 1:
+                        t_first_done = time.time()
+                        w_first = done_w
+                    last_pct_logged = _maybe_log_progress(chunk_idx, done_w, t_first_done, w_first, last_pct_logged)
         else:
-            @jax.jit
+            @functools.partial(jax.jit, donate_argnums=(1,))
             def _eval_chunk_static(p, st_in, xs_u16, ys_u16, hfs_u16):
                 def win_body(st_c, inp):
                     xi, yi, hi = inp
@@ -1730,15 +1954,33 @@ def main() -> None:
                 return st_o, jnp.mean(s_ls)
 
             done_w = 0
-            while done_w < n_win:
-                kw = min(k_eval, n_win - done_w)
-                xs_h, ys_h, hfs_h, _, pos_ev = slice_super_batch_host(tok_np, hf_np, pos_ev, kw, t_seq)
-                st_cur, sb = _eval_chunk_static(
-                    params, st_cur, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
-                )
-                s_losses_all.append((kw, float(sb)))
-                o_losses_all.append((kw, float(sb)))
-                done_w += kw
+            chunk_idx = 0
+            t_first_done = t_ev0
+            w_first = 0
+            last_pct_logged = -1
+            with ThreadPoolExecutor(max_workers=1) as ev_pool:
+                kw0 = min(k_eval, n_win)
+                fut = ev_pool.submit(slice_super_batch_host, tok_np, hf_np, pos_ev, kw0, t_seq)
+                while done_w < n_win:
+                    kw = min(k_eval, n_win - done_w)
+                    xs_h, ys_h, hfs_h, _, pos_ev = fut.result()
+                    next_done = done_w + kw
+                    if next_done < n_win:
+                        kw_next = min(k_eval, n_win - next_done)
+                        fut = ev_pool.submit(slice_super_batch_host, tok_np, hf_np, pos_ev, kw_next, t_seq)
+                    if chunk_idx > 0 and kw < k_eval:
+                        print(f"    [exact-eval] compiling final remainder chunk ({kw} win)...", flush=True)
+                    st_cur, sb = _eval_chunk_static(
+                        params, st_cur, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
+                    )
+                    s_losses_all.append((kw, float(sb)))
+                    o_losses_all.append((kw, float(sb)))
+                    done_w = next_done
+                    chunk_idx += 1
+                    if chunk_idx == 1:
+                        t_first_done = time.time()
+                        w_first = done_w
+                    last_pct_logged = _maybe_log_progress(chunk_idx, done_w, t_first_done, w_first, last_pct_logged)
 
         s_bpt = sum(w * v for w, v in s_losses_all) / max(1, sum(w for w, _ in s_losses_all))
         o_bpt = sum(w * v for w, v in o_losses_all) / max(1, sum(w for w, _ in o_losses_all))
