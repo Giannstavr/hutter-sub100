@@ -134,3 +134,31 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
 3. **Giant-RAM (`c=0`) `K`-Expert Voronoi+RBF Topic-Routed `Online BONG/LoFi` (`--bong-experts K`, `--only EVAL`):**
    - Dual-timescale (`dW_fast` + `K` persistent `int16` topic experts @ `1/4096` quantum, `2 B/elem`, `0 B` archive tax), exact Bayesian responsibility $r_{\text{nn}} = w_{\text{nn}} P_{\text{NN}}(y)/P_{\text{mix}}(y)$, zero-lag causal Voronoi nearest-centroid routing (`h_dc`-invariant!) with RBF novelty gating.
    - **`T9` Proof (anisotropic `raw_cos = 0.89`):** `strict_causality leak = 0.0e+00`, `used = 4.0/4.0` experts, Topic-A return loss drops **`4.0368 → 2.8842` (`-1.1526 bpt`!)** with zero transition penalty.
+
+---
+
+## 7. Live `enwik9` Zero-Retrain Probes (Move 2A & Move 2C) & `SOLOMON-HYBRID v8` Deep Narrow `FastMuon` Architecture
+
+### Live `v7.2.1` `enwik9` Baseline Scorecard (`100.00%` of `1,000,000,000` B)
+- **`v7.1` BF16 Float (`6L d=512 mlp=1536 W=512`, `18.98M`):** Exact payload **`96.917 MB`** (`+BONG(K=32)`: `96.825 MB`).
+- **`v7.2` QAT (`W6A7KV7`, Hadamard-Basis Discrete-Laplace, `cyc 21/25`, `35.0%` zeros, `0` NaN):** Exact payload **`101.969 MB`**, weights **`6.723 MB`** (`2.774 bpp`) → **`S_LTCB = 108.872 MB`** *(beats `cmix` `109.7` & `nncp` `109.6`)*, **`S_HP = 115.595 MB`** *(best valid `S_HP` so far: `v7.1` QAT `114.496 MB`)*.
+
+### Move 2A (`v8.1` Exact Full-`8192` BF16 Byte-Level `SuffixTreeHPYP-o12 + 4WayMatch` — KILLED)
+- **Measured (`27.97 MB` `enwik9` slice, `delta_vs_fp32 = +0.000 MB`, `max_kraft_err = 4.44e-16`, `forbid_hits = 0`, `roundtrip_errs = 0`):**
+  - `SuffixTreeHPYP-o12 + 4WayMatch` SOLO: **`1.2797 bpb` (`159.96 MB` solo)** (`-89.6 MB` stronger than `v7` Token `BAYES-RAM`).
+  - Free Greedy Longest-Match Mask (`0 B`, `0` FLOPs): **`-0.042 MB`** (`W6A7`) / **`-0.028 MB`** (`BF16`).
+  - Post-mixing byte-HPYP on top of `v7` (which already includes full-history `ExactSuffix` inside `P_mix`): **`+0.007 MB` (`W6A7`) / `+0.025 MB` (`BF16`) vs Mask** → **KILLED** cleanly by kill-switch.
+
+### Move 2C (`neural_ram_v8.cpp` + `probe_v8_move2c_neural_ram.py` — VERIFIED ADDITIVE `0 B`-WEIGHT GAIN!)
+- **Measured on real `enwik9` (`159.9 MB` causal warmup across `8` streams → `25.18 MB` strictly causal scoring; `Kraft8192_err = 1.31e-13`, `fw_future_leak = 0.00e+00`, `max_kraft_err = 6.66e-16`):**
+  - **`v7.2` QAT (`W6A7KV7`, `101.460 MB` static):**
+    - `+ Online Dual-Timescale Sparse ReLU² MLP Fast-Weights (fw_dW, Top-64, 12.6 MB/str)`: **`-0.324 MB`** (`101.137 MB`)
+    - `+ Dual-Layer Neural Semantic Cache (L6+L3 kNN-LM + G=4 Followers, 20 MB/str warmup)`: **`-0.434 MB`** (`101.026 MB`, `92.1%` hit rate, `68.6%` follower hits)
+    - **`+ JOINT (fw_dW + Dual-Layer kNN-LM)`**: **`-0.681 MB`** (`100.780 MB`, `90%` additive, `0 B` archive cost — repairs ~`15%` of QAT loss even at 1/50th single-stream history!)
+  - **`v7.1` BF16 (`96.207 MB` static):** `+fw_dW = -0.158 MB`, `+Dual-kNN = -0.220 MB`, **`+JOINT = -0.337 MB`** (`95.870 MB`).
+
+### `SOLOMON-HYBRID v8` Deep Narrow `FastMuon` + Zero-Tax Per-Column QAT + Frozen-`q` Polish (`7/7` CPU Proofs + Full E2E `100% PASS`!)
+- **Architecture (`solomon_v8_model.py`, `run_v8_enwik9.py`, `test_v8_cpu.py`):**
+  - `12L d=256 mlp=1024` (`11.54M` → `~3.82 MB W`, `2W ≈ 7.63 MB`) / `12L mlp=768` (`9.97M` → `~3.32 MB W`, `2W ≈ 6.63 MB`) / `16L mlp=768` (`12.34M` → `~4.08 MB W`), `W=2048` (`7.1 KB` context, `4×` `v7`), `Causal Conv-4`, `AttnRes`, `FastMuon` (5-step BF16 Newton-Schulz, Moonlight `RMS=0.20`), **Unsigned `U8 [0..254]` `ReLU²` (`mlp/down` excluded from FWHT -> `15.6×` lower MSE & preserves `85–95%` CPU sparsity!)**, `wd=0` Per-Column Learnable-Scale Discrete-Laplace QAT, Stage 3 **Frozen-`q` `Brainfreeze` Polish** (0-bit integer checksum lock!), and **2-Stream Mag/Sign + Lehmer Bits-Back** archive audit.
+  - **All 7 CPU Proofs (`test_v8_cpu.py`):** `sum(P_mix)-1 = 3.58e-07`, `max_leak = 0.00e+00`, streaming parity `2×64 = 3.34e-06` / `4×32 = 3.81e-06`, `FastMuon RMS = 0.173–0.181`, **`U8 ReLU² = 15.6×` lower MSE** (`STE grad_err = 0.0`), Hadamard `H^2 = 1.49e-07` (`loss_diff = 0.0`, `rate_diff = 0.0`), Frozen-`q` Polish `12.28 → 5.48` with `q_checksum LOCKED = True` (`0.000 MB` drift), plus full `MAIN → QAT → POLISH → EVAL` E2E `100% PASS`.
+
