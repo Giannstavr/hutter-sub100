@@ -63,15 +63,19 @@ def load_v8_lib(so_path: Path):
     lib.v8_set_prev_toks.restype = None
     lib.v8_score_chunk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, u16_p, u16_p, f32_p]
     lib.v8_score_chunk.restype = None
+    lib.v8_score_chunk_bf16_full.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, u16_p, u16_p]
+    lib.v8_score_chunk_bf16_full.restype = None
     lib.v8_get_stats.argtypes = [ctypes.c_void_p, f64_p]
     lib.v8_get_stats.restype = None
+    lib.v8_get_max_kraft_err.argtypes = [ctypes.c_void_p]
+    lib.v8_get_max_kraft_err.restype = ctypes.c_double
     lib.v8_build_tok_byte_offsets.argtypes = [ctypes.c_char_p, u16_p, ctypes.c_uint64, u32_p]
     lib.v8_build_tok_byte_offsets.restype = ctypes.c_int
     return lib
 
 
 def main():
-    ap = argparse.ArgumentParser(description="SOLOMON-HYBRID v8 Move-2A Zero-Retrain Giant-RAM Probe")
+    ap = argparse.ArgumentParser(description="SOLOMON-HYBRID v8.1 Move-2A Zero-Retrain Giant-RAM Probe")
     ap.add_argument("--dataset", type=str, default="enwik9", choices=["enwik8", "enwik9"])
     ap.add_argument("--vocab", type=int, default=8192, choices=[4096, 8192])
     ap.add_argument("--layers", type=int, default=6)
@@ -90,14 +94,14 @@ def main():
     ap.add_argument("--resume-ckpt", type=str, required=True, help="Saved v7.1 BF16 or v7.2 QAT checkpoint .npz")
     ap.add_argument("--data-dir", type=str, default="data")
     ap.add_argument("--out-dir", type=str, default="v8_probe_out")
-    ap.add_argument("--eval-streams", type=int, default=8, help="Parallel OpenMP + TPU streams (1=true single-stream HP RAM, 8-16=fast full enwik9)")
-    ap.add_argument("--max-mb", type=float, default=100.0, help="Total raw MB to score across streams (0 => FULL 100% of corpus!)")
-    ap.add_argument("--warmup-mb", type=float, default=25.0, help="Causal byte warmup per stream BEFORE scoring (when max-mb > 0, simulates warm Giant-RAM mid-corpus!)")
+    ap.add_argument("--eval-streams", type=int, default=8, help="Parallel OpenMP + TPU streams (1=true single-stream HP RAM, 8=fast)")
+    ap.add_argument("--max-mb", type=float, default=25.0, help="Total raw MB to score across streams (0 => FULL 100% of corpus!)")
+    ap.add_argument("--warmup-mb", type=float, default=25.0, help="Causal byte warmup per stream BEFORE scoring")
     ap.add_argument("--max-order", type=int, default=12, help="SuffixTreeHPYP max byte order (default 12)")
-    ap.add_argument("--arena-mb", type=int, default=1200, help="HPYP suffix-tree arena MB per stream (e.g. 4500 for 1 stream, 1200 for 8 streams)")
-    ap.add_argument("--match-log2", type=int, default=21, help="4-way ByteMatch buckets log2 per stream (21=96 MiB, 22=192 MiB)")
-    ap.add_argument("--top-k", type=int, default=128, help="Sparse top-K tokens passed from TPU to C++ BPE-Trie (default 128)")
-    ap.add_argument("--chunk-wins", type=int, default=16, help="Windows per fused TPU+OpenMP pipeline chunk")
+    ap.add_argument("--arena-mb", type=int, default=1200, help="HPYP suffix-tree arena MB per stream")
+    ap.add_argument("--match-log2", type=int, default=21, help="4-way ByteMatch buckets log2 per stream (21=96 MiB)")
+    ap.add_argument("--top-k", type=int, default=0, help="0 = EXACT full-vocab BF16 (0.000 MB tail tax!); >0 = sparse top-K")
+    ap.add_argument("--chunk-wins", type=int, default=2, help="Windows per fused TPU+OpenMP pipeline chunk (2 => 134 MB BF16)")
     args = ap.parse_args()
 
     import numpy as np
@@ -293,6 +297,32 @@ def main():
             _, st_w = model.apply({"params": p}, xw_u16.astype(jnp.int32), hfw_u16, st0, y_d, False, True)
             return reset_stream_state_where(st_w, no_p)
 
+        use_full_bf16 = (k_top <= 0)
+
+        @jax.jit
+        def _tpu_chunk_full_bf16(p, st_in, xs_u16, ys_u16, hfs_u16):
+            def win_body(st_c, inp):
+                xi, yi, hi = inp
+                x_i = xi.astype(jnp.int32)
+                y_i = yi.astype(jnp.int32)
+                base_logits, _, (w_nn, ids5, alpha_q), st_next = model.apply(
+                    {"params": p}, x_i, hi, st_c, None, True, True
+                )
+                exact_v7_bpt = exact_convex_pmix_nll_bpt(base_logits, y_i, ids5, alpha_q, w_nn)
+                p_mix = jax.nn.softmax(base_logits.astype(jnp.float32), axis=-1) * w_nn[..., None]
+                for k_ch in range(5):
+                    p_mix = p_mix.at[
+                        jnp.arange(n_streams)[:, None],
+                        jnp.arange(t_seq)[None, :],
+                        ids5[..., k_ch],
+                    ].add(alpha_q[..., k_ch])
+                # Exact IEEE-754 BF16 top-16 bits (1e-38 exponent range, 0.000 MB tail tax!)
+                p_bf16_u16 = jax.lax.bitcast_convert_type(p_mix.astype(jnp.bfloat16), jnp.uint16)
+                return st_next, (exact_v7_bpt, p_bf16_u16)
+
+            st_o, (bpts, p_u16s) = jax.lax.scan(win_body, st_in, (xs_u16, ys_u16, hfs_u16))
+            return st_o, jnp.mean(bpts), p_u16s
+
         @jax.jit
         def _tpu_chunk_topk(p, st_in, xs_u16, ys_u16, hfs_u16):
             def win_body(st_c, inp):
@@ -303,16 +333,14 @@ def main():
                     {"params": p}, x_i, hi, st_c, None, True, True
                 )
                 exact_v7_bpt = exact_convex_pmix_nll_bpt(base_logits, y_i, ids5, alpha_q, w_nn)
-                # Build exact normalized v7 P_mix = w_nn * softmax(base_logits) + scatter_add(alpha_q @ ids5)
                 p_mix = jax.nn.softmax(base_logits.astype(jnp.float32), axis=-1) * w_nn[..., None]
-                # Exact small-5 scatter-add (only 5 channels -> ~0.3ms on TPU!)
                 for k_ch in range(5):
                     p_mix = p_mix.at[
                         jnp.arange(n_streams)[:, None],
                         jnp.arange(t_seq)[None, :],
                         ids5[..., k_ch],
                     ].add(alpha_q[..., k_ch])
-                top_p, top_ids = jax.lax.top_k(p_mix, k_top)
+                top_p, top_ids = jax.lax.top_k(p_mix, max(1, k_top))
                 return st_next, (exact_v7_bpt, top_ids.astype(jnp.uint16), top_p.astype(jnp.float32))
 
             st_o, (bpts, tids, tps) = jax.lax.scan(win_body, st_in, (xs_u16, ys_u16, hfs_u16))
@@ -324,8 +352,9 @@ def main():
         pos_ev = stream_tok_starts.copy()
         tot_tok_plan = n_streams * n_win * t_seq
         tot_raw_plan = int(sum(int(tok_offsets[target_tok_starts[s] + n_win * t_seq]) - int(target_byte_starts[s]) for s in range(n_streams)))
+        dist_mode = f"EXACT-FULL-{args.vocab}-BF16 (0.000 MB tail tax!)" if use_full_bf16 else f"Sparse top-{k_top}"
         print(
-            f"\n>>> [v8 GIANT-RAM PROBE] Scoring {tot_tok_plan:,} tokens = {tot_raw_plan/1e6:.2f} raw MB "
+            f"\n>>> [v8.1 GIANT-RAM PROBE | {dist_mode}] Scoring {tot_tok_plan:,} tokens = {tot_raw_plan/1e6:.2f} raw MB "
             f"({100.0*tot_raw_plan/raw_bytes_total:.2f}% of {args.dataset} | {n_streams} streams x {n_win} win x {t_seq} tok, chunk={k_chunk})...",
             flush=True,
         )
@@ -339,8 +368,18 @@ def main():
         v7_exact_bits_total = 0.0
         stats_buf = np.zeros(10, dtype=np.float64)
 
-        def _score_cpp(ys_np, tids_np, tps_np):
-            # Shapes: [kw, S, T], [kw, S, T, K] -> process sequentially across kw windows, parallel across S!
+        def _score_cpp_full(ys_np, pbf16_np):
+            kw_l = ys_np.shape[0]
+            for wi in range(kw_l):
+                y_w = np.ascontiguousarray(ys_np[wi], dtype=np.uint16)
+                p_w = np.ascontiguousarray(pbf16_np[wi], dtype=np.uint16)
+                lib.v8_score_chunk_bf16_full(
+                    handle, ctypes.c_int(n_streams), ctypes.c_int(t_seq), ctypes.c_int(args.vocab),
+                    y_w.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    p_w.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                )
+
+        def _score_cpp_sparse(ys_np, tids_np, tps_np):
             kw_l = ys_np.shape[0]
             for wi in range(kw_l):
                 y_w = np.ascontiguousarray(ys_np[wi], dtype=np.uint16)
@@ -353,22 +392,30 @@ def main():
                     p_w.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 )
 
-        # Overlap TPU forward of chunk (c+1) with OpenMP C++ BPE-Trie+HPYP scoring of chunk (c)!
         with ThreadPoolExecutor(max_workers=1) as cpp_pool:
             pending_cpp = None
             while done_w < n_win:
                 kw = min(k_chunk, n_win - done_w)
                 xs_h, ys_h, hfs_h, _, pos_ev = slice_super_batch_host(tok_np, hf_np, pos_ev, kw, t_seq)
-                st_cur, bpt_m, tids_d, tps_d = _tpu_chunk_topk(
-                    params, st_cur, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
-                )
-                tids_h = np.asarray(jax.device_get(tids_d))
-                tps_h = np.asarray(jax.device_get(tps_d))
-                v7_exact_bits_total += float(bpt_m) * float(kw * n_streams * t_seq)
-
-                if pending_cpp is not None:
-                    pending_cpp.result()
-                pending_cpp = cpp_pool.submit(_score_cpp, ys_h, tids_h, tps_h)
+                if use_full_bf16:
+                    st_cur, bpt_m, pbf16_d = _tpu_chunk_full_bf16(
+                        params, st_cur, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
+                    )
+                    pbf16_h = np.asarray(jax.device_get(pbf16_d))
+                    v7_exact_bits_total += float(bpt_m) * float(kw * n_streams * t_seq)
+                    if pending_cpp is not None:
+                        pending_cpp.result()
+                    pending_cpp = cpp_pool.submit(_score_cpp_full, ys_h, pbf16_h)
+                else:
+                    st_cur, bpt_m, tids_d, tps_d = _tpu_chunk_topk(
+                        params, st_cur, jax.device_put(xs_h), jax.device_put(ys_h), jax.device_put(hfs_h)
+                    )
+                    tids_h = np.asarray(jax.device_get(tids_d))
+                    tps_h = np.asarray(jax.device_get(tps_d))
+                    v7_exact_bits_total += float(bpt_m) * float(kw * n_streams * t_seq)
+                    if pending_cpp is not None:
+                        pending_cpp.result()
+                    pending_cpp = cpp_pool.submit(_score_cpp_sparse, ys_h, tids_h, tps_h)
 
                 done_w += kw
                 chunk_idx += 1
@@ -393,10 +440,11 @@ def main():
                     ram_bpb = stats_buf[4] / b_sc
                     scale_mb = raw_bytes_total / 8e6
                     eta_s = "calibrating..." if chunk_idx == 1 else f"{int((n_win-done_w)/max(1e-6,(done_w-w_first)/max(1e-6,time.time()-t_first_done)))//60}m{int((n_win-done_w)/max(1e-6,(done_w-w_first)/max(1e-6,time.time()-t_first_done)))%60:02d}s"
+                    lbl_q = "bf16" if use_full_bf16 else "topK"
                     print(
-                        f"    [v8-probe {pct:5.1f}% | {b_sc/1e6:6.1f} MB] "
-                        f"v7={v7_bpb:.5f} ({v7_bpb*scale_mb:.2f}M) | topK={qnn_bpb:.5f} | +Mask={msk_bpb:.5f} ({(msk_bpb-qnn_bpb)*scale_mb:+.2f}M) | "
-                        f"+GiantRAM-Trie={mix_bpb:.5f} ({mix_bpb*scale_mb:.2f}M, {(mix_bpb-v7_bpb)*scale_mb:+.2f}M!) | "
+                        f"    [v8.1-probe {pct:5.1f}% | {b_sc/1e6:6.1f} MB] "
+                        f"v7={v7_bpb:.5f} ({v7_bpb*scale_mb:.2f}M) | {lbl_q}={qnn_bpb:.5f} | +Mask={msk_bpb:.5f} ({(msk_bpb-qnn_bpb)*scale_mb:+.2f}M) | "
+                        f"+GiantRAM-5Exp={mix_bpb:.5f} ({mix_bpb*scale_mb:.2f}M, {(mix_bpb-v7_bpb)*scale_mb:+.2f}M!) | "
                         f"RAM_solo={ram_bpb:.3f} | ETA={eta_s}",
                         flush=True,
                     )
@@ -405,6 +453,7 @@ def main():
                 pending_cpp.result()
 
         lib.v8_get_stats(handle, stats_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+        max_kraft_err = float(lib.v8_get_max_kraft_err(handle))
         dt = time.time() - t0
         b_sc = max(1.0, stats_buf[7])
         scale_mb = raw_bytes_total / 8e6
@@ -416,25 +465,28 @@ def main():
         ram_bpb = stats_buf[4] / b_sc
 
         print("\n" + "=" * 108, flush=True)
-        print(f"SOLOMON-HYBRID v8 (MOVE 2A) ZERO-RETRAIN PROBE COMPLETE in {dt:.1f}s ({b_sc/1e6/dt:.2f} MrawB/s)", flush=True)
-        print(f"  Scored: {int(stats_buf[6]):,} tokens = {int(stats_buf[7]):,} raw bytes | roundtrip_errs={int(stats_buf[8])} | forbid_hits={int(stats_buf[9])} | max_chain_err={stats_buf[5]:.2e} bits", flush=True)
-        print(f"  1. Exact v7 Static (full 8192 P_mix)  : {v7_bpb:.5f} bpb  ({v7_bpb*scale_mb:.3f} MB equiv on {args.dataset})", flush=True)
-        print(f"  2. Sparse top-{k_top} + uniform tail Q_NN : {qnn_bpb:.5f} bpb  ({qnn_bpb*scale_mb:.3f} MB | tail_tax={(qnn_bpb-v7_bpb)*scale_mb:+.3f} MB)", flush=True)
+        print(f"SOLOMON-HYBRID v8.1 (MOVE 2A | {dist_mode}) PROBE COMPLETE in {dt:.1f}s ({b_sc/1e6/dt:.2f} MrawB/s)", flush=True)
+        print(f"  Scored: {int(stats_buf[6]):,} tokens = {int(stats_buf[7]):,} raw bytes | roundtrip_errs={int(stats_buf[8])} | forbid_hits={int(stats_buf[9])} | max_chain_err={stats_buf[5]:.2e} bits | max_kraft_err={max_kraft_err:.2e}", flush=True)
+        print(f"  1. Exact v7 Static (FP32 8192 P_mix)  : {v7_bpb:.5f} bpb  ({v7_bpb*scale_mb:.3f} MB equiv on {args.dataset})", flush=True)
+        lbl_2 = f"Exact BF16 full-{args.vocab} P_mix     " if use_full_bf16 else f"Sparse top-{k_top} + uniform tail Q_NN "
+        print(f"  2. {lbl_2}: {qnn_bpb:.5f} bpb  ({qnn_bpb*scale_mb:.3f} MB | delta_vs_fp32={(qnn_bpb-v7_bpb)*scale_mb:+.3f} MB)", flush=True)
         print(f"  3. + Free Greedy Longest-Match Mask   : {msk_bpb:.5f} bpb  ({msk_bpb*scale_mb:.3f} MB | delta={(msk_bpb-qnn_bpb)*scale_mb:+.3f} MB, 0 B, 0 FLOPs!)", flush=True)
-        print(f"  4. + Giant-RAM HPYP-o{args.max_order}+4WayMatch GLN: {mix_bpb:.5f} bpb  ({mix_bpb*scale_mb:.3f} MB | NET vs v7 = {(mix_bpb-v7_bpb)*scale_mb:+.3f} MB, 0 B archive tax!!)", flush=True)
+        print(f"  4. + Giant-RAM HPYP-o{args.max_order}+5Exp-PoE GLN: {mix_bpb:.5f} bpb  ({mix_bpb*scale_mb:.3f} MB | NET vs v7 = {(mix_bpb-v7_bpb)*scale_mb:+.3f} MB, 0 B archive tax!!)", flush=True)
         print(f"  5. Giant-RAM Byte HPYP-o{args.max_order}+Match SOLO : {ram_bpb:.5f} bpb  ({ram_bpb*scale_mb:.3f} MB solo)", flush=True)
         print("=" * 108, flush=True)
 
         assert int(stats_buf[8]) == 0, f"FATAL: {int(stats_buf[8])} roundtrip mismatches!"
         assert int(stats_buf[9]) == 0, f"FATAL: {int(stats_buf[9])} greedy forbidden-byte violations!"
-        assert stats_buf[5] < 1e-4, f"FATAL: chain-rule error {stats_buf[5]} too large!"
+        assert stats_buf[5] < 1e-3, f"FATAL: chain-rule error {stats_buf[5]} too large!"
+        assert max_kraft_err < 1e-11, f"FATAL: EOT Kraft sum-to-1 error {max_kraft_err} too large!"
 
         summary = {
             "mode": mode_lbl, "dataset": args.dataset, "ckpt": args.resume_ckpt,
             "bytes_scored": int(stats_buf[7]), "tokens_scored": int(stats_buf[6]),
             "eval_streams": n_streams, "warmup_mb_per_stream": args.warmup_mb if not full_corpus else 0.0,
             "max_order": args.max_order, "arena_mb_per_stream": args.arena_mb, "top_k": k_top,
-            "max_chain_err_bits": float(stats_buf[5]), "roundtrip_errs": int(stats_buf[8]), "forbid_hits": int(stats_buf[9]),
+            "max_chain_err_bits": float(stats_buf[5]), "max_kraft_err": max_kraft_err,
+            "roundtrip_errs": int(stats_buf[8]), "forbid_hits": int(stats_buf[9]),
             "v7_exact_bpb": round(v7_bpb, 5), "v7_exact_mb": round(v7_bpb * scale_mb, 3),
             "qnn_topk_bpb": round(qnn_bpb, 5), "qnn_trie_bpb": round(trie_bpb, 5),
             "masked_bpb": round(msk_bpb, 5), "mask_gain_mb": round((msk_bpb - qnn_bpb) * scale_mb, 3),

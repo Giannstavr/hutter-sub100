@@ -90,7 +90,8 @@ class SuffixTreeHPYP {
   uint32_t o0_tot = 0;
 
   uint32_t min_ctx = 1;
-  uint8_t last_max_hit_order = 0;
+  uint8_t last_max_hit_order = 0;  // diagnostic only (depends on y; NEVER use in causal routing!)
+  uint8_t last_causal_order = 0;   // 100% STRICTLY CAUSAL deepest active order on suffix path (ZERO y dependence!)
 
   // Scratch path from min_ctx down to o1 (zero heap alloc per byte!)
   uint32_t path_cid[MAX_ORDER_CAP + 2];
@@ -146,6 +147,7 @@ class SuffixTreeHPYP {
     o0_tot = 256;
     min_ctx = 1;
     last_max_hit_order = 0;
+    last_causal_order = 0;
   }
 
   inline uint32_t alloc_ctx(uint32_t suf, uint8_t ord) {
@@ -187,6 +189,45 @@ class SuffixTreeHPYP {
     return (c.num_stats == 0) ? c.one.order : c.multi.order;
   }
 
+  // 100% STRICTLY CAUSAL 256-way prediction (NO `y` parameter at all!).
+  // Fills `last_dist[0..255]` (sum == 1.000000 identically) and `last_causal_order`.
+  void predict_dist_causal() {
+    path_len = 0;
+    uint32_t cid = min_ctx;
+    while (cid > 1) {
+      path_cid[path_len++] = cid;
+      cid = ctx[cid].suffix;
+    }
+    last_causal_order = 0;
+    std::memset(last_dist, 0, sizeof(last_dist));
+    float mass = 1.0f;
+    for (int idx = 0; idx < path_len; ++idx) {
+      const Context& c = ctx[path_cid[idx]];
+      const uint8_t ord = ctx_order(c);
+      const float d = d_ord[ord];
+      const float th = th_ord[ord];
+      if (c.num_stats == 0) {
+        if (c.one.freq > 0) {
+          if (last_causal_order == 0) last_causal_order = ord;
+          float inv_den = mass / (th + float(c.one.freq));
+          last_dist[c.one.sym] += (float(c.one.freq) - d * float(c.one.tab)) * inv_den;
+          mass = (th + d * float(c.one.tab)) * inv_den;
+        }
+      } else {
+        if (last_causal_order == 0) last_causal_order = ord;
+        const int ns = int(c.num_stats) + 1;
+        const State* st = &st_pool[c.multi.stats_off];
+        float inv_den = mass / (th + float(c.summ_freq));
+        for (int k = 0; k < ns; ++k) {
+          last_dist[st[k].sym] += (float(st[k].freq) - d * float(st[k].tab)) * inv_den;
+        }
+        mass = (th + d * float(c.multi.summ_tab)) * inv_den;
+      }
+    }
+    float inv0 = mass / float(o0_tot);
+    for (int s = 0; s < 256; ++s) last_dist[s] += float(o0_freq[s]) * inv0;
+  }
+
   // Exact O(max_order) Hierarchical Pitman-Yor prediction (sum_{s=0..255} P(s) == 1.000000 identically!).
   // When `fill_dist == true`, fills full 256-way `last_dist` in O(nnz) (~25 ops!) via top-down mass propagation!
   float predict(uint8_t y, bool fill_dist = false) {
@@ -200,6 +241,7 @@ class SuffixTreeHPYP {
     // Bottom-up exact Pitman-Yor interpolation for P(y): o0 -> o1 -> ... -> min_ctx
     float p = float(o0_freq[y]) / float(o0_tot);
     last_max_hit_order = 0;
+    last_causal_order = 0;
     for (int idx = path_len - 1; idx >= 0; --idx) {
       path_p_above[idx] = p;  // strictly parent P(y | suffix(c)) for exact CRP seating!
       const Context& c = ctx[path_cid[idx]];
@@ -208,6 +250,7 @@ class SuffixTreeHPYP {
       const float th = th_ord[ord];
       if (c.num_stats == 0) {
         if (c.one.freq > 0) {
+          last_causal_order = ord;
           float den = th + float(c.one.freq);
           float bm = (th + d * float(c.one.tab)) / den;
           if (c.one.sym == y) {
@@ -222,6 +265,7 @@ class SuffixTreeHPYP {
           path_st_idx[idx] = -2;
         }
       } else {
+        last_causal_order = ord;
         const int ns = int(c.num_stats) + 1;
         const State* st = &st_pool[c.multi.stats_off];
         float den = th + float(c.summ_freq);
@@ -786,12 +830,14 @@ class BpeByteTrie {
         }
       }
 
-      // 2. If node `u` is ALSO a valid token, score binary `not EOT` using BOTH P_NN and RAM `cont_mass_ram`!
+      // 2. If node `u` is ALSO a valid token, score binary `not EOT` using strictly causal P_NN + HPYP!
       if (nodes[u].tok_id >= 0 && ne > 0) {
         double p_eot_nn = std::clamp(double(p_nn[nodes[u].tok_id]) / m_u, 1e-9, 1.0 - 1e-9);
         double p_cont_nn = 1.0 - p_eot_nn;
-        double p_cont_ram = std::clamp(cont_mass_ram, 0.02, 0.98);
-        int eb = (cur_ml >= 10) ? 3 : (hpyp.last_max_hit_order >= 6 ? 2 : (hpyp.last_max_hit_order >= 3 ? 1 : 0));
+        double hpyp_in = 0.0;
+        for (int e = 0; e < ne; ++e) hpyp_in += double(hpyp.last_dist[edges[start + e].byte_val]);
+        double p_cont_ram = std::clamp(hpyp_in, 0.02, 0.98);
+        int eb = (hpyp.last_causal_order >= 6 ? 2 : (hpyp.last_causal_order >= 3 ? 1 : 0));
         double p_cont_mix = (mixer.w_eot[eb][0] * p_cont_nn + mixer.w_eot[eb][1] * p_cont_ram) /
                             (mixer.w_eot[eb][0] + mixer.w_eot[eb][1]);
         st.bits_nn_trie += -std::log2(p_cont_nn);
@@ -818,7 +864,7 @@ class BpeByteTrie {
         }
         double p_geo_c = std::clamp(std::sqrt(p_nn_c * p_ram_c) / std::max(geo_norm, 1e-30), 1e-12, 1.0);
 
-        int ram_bkt = (cur_ml >= 12) ? 3 : (hpyp.last_max_hit_order >= 7 ? 2 : (hpyp.last_max_hit_order >= 4 ? 1 : 0));
+        int ram_bkt = (cur_ml >= 12) ? 3 : (hpyp.last_causal_order >= 7 ? 2 : (hpyp.last_causal_order >= 4 ? 1 : 0));
         double top_nn = max_nn_c * inv_nn;
         int nn_bkt = (top_nn >= 0.90) ? 3 : (top_nn >= 0.60 ? 2 : (top_nn >= 0.25 ? 1 : 0));
         int bkt = ram_bkt * 4 + nn_bkt;
@@ -841,17 +887,17 @@ class BpeByteTrie {
       u = next_u;
     }
 
-    // 5. Final EOT=1 bit (if `u` has deeper children in trie, mix P_NN(EOT=1) with causal RAM out-of-trie mass!)
+    // 5. Final EOT=1 bit (if `u` has deeper children in trie, strictly symmetric with EOT=0 above!)
     if (nodes[u].n_edges > 0) {
       double p_eot_nn = std::clamp(double(p_nn[tok_id]) / std::max(sub_mass[u], 1e-30), 1e-9, 1.0 - 1e-9);
-      // Query strictly causal HPYP distribution at current `byte_pos` (without updating!) to check if next byte leaves trie!
-      (void)hpyp.predict(0, /*fill_dist=*/true);
+      hpyp.predict_dist_causal();
       double ram_in = 0.0;
       const int start = nodes[u].first_edge;
       const int ne = nodes[u].n_edges;
       for (int e = 0; e < ne; ++e) ram_in += double(hpyp.last_dist[edges[start + e].byte_val]);
-      double p_eot_ram = std::clamp(1.0 - ram_in, 0.02, 0.98);
-      int eb = (hpyp.last_max_hit_order >= 6 ? 2 : (hpyp.last_max_hit_order >= 3 ? 1 : 0));
+      double p_cont_ram = std::clamp(ram_in, 0.02, 0.98);
+      double p_eot_ram = 1.0 - p_cont_ram;
+      int eb = (hpyp.last_causal_order >= 6 ? 2 : (hpyp.last_causal_order >= 3 ? 1 : 0));
       double p_eot_mix = (mixer.w_eot[eb][0] * p_eot_nn + mixer.w_eot[eb][1] * p_eot_ram) /
                          (mixer.w_eot[eb][0] + mixer.w_eot[eb][1]);
       st.bits_nn_trie += -std::log2(p_eot_nn);
