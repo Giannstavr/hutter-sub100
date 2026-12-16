@@ -729,15 +729,19 @@ class ReluSqMLP(nn.Module):
     """Zero-Overhead BF16-Native ReLU^2 MLP (drops the 1536-wide FP32 rms_norm -> saves ~10 GB/step HBM!)."""
     cfg: SolomonV7Config
     res_init_scale: float = 0.25
+    return_act: bool = False
 
     @nn.compact
-    def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+    def __call__(self, x: jnp.ndarray):
         h = _mk_qlinear(self.cfg, self.cfg.d_mlp, "up")(x)
         h = jax.nn.relu(h)
         if self.cfg.dtype == jnp.float16:
             h = jnp.minimum(h, 64.0)
         h_sq = h * h
-        return _mk_qlinear(self.cfg, self.cfg.d_model, "down", init_scale=self.res_init_scale)(h_sq)
+        out = _mk_qlinear(self.cfg, self.cfg.d_model, "down", init_scale=self.res_init_scale)(h_sq)
+        if self.return_act:
+            return out, h_sq
+        return out
 
 
 class TokenBayesRamEnricherV7(nn.Module):
@@ -841,6 +845,7 @@ class SolomonV7Block(nn.Module):
     use_engram_gate: bool = False
     res_init_scale: float = 0.25
     return_state: bool = False
+    return_mlp_act: bool = False
     swa_window_override: int = 0
     swa_cache_override: int = -1
 
@@ -873,10 +878,19 @@ class SolomonV7Block(nn.Module):
         x = x + delta
         if self.use_engram_gate and mem_256 is not None:
             x = EngramContextGate(self.cfg, name="engram")(x, mem_256)
-        mlp_delta = ReluSqMLP(self.cfg, res_init_scale=self.res_init_scale, name="mlp")(rms_norm(x, s2))
+        mlp_mod = ReluSqMLP(self.cfg, res_init_scale=self.res_init_scale, return_act=self.return_mlp_act, name="mlp")
+        mlp_out = mlp_mod(rms_norm(x, s2))
+        if self.return_mlp_act:
+            mlp_delta, mlp_act = mlp_out
+        else:
+            mlp_delta, mlp_act = mlp_out, None
         x = x + mlp_delta
+        if self.return_state and self.return_mlp_act:
+            return x, new_state, mlp_act
         if self.return_state:
             return x, new_state
+        if self.return_mlp_act:
+            return x, mlp_act
         return x
 
 
@@ -945,6 +959,7 @@ class SolomonV7TurboModel(nn.Module):
         targets: Optional[jnp.ndarray] = None,
         return_features: bool = False,
         return_state: bool = False,
+        return_move2c: bool = False,
     ):
         B, T = tok_ids.shape
         V = self.cfg.vocab_size
@@ -957,6 +972,8 @@ class SolomonV7TurboModel(nn.Module):
         res_scale = 1.0 / math.sqrt(2.0 * n_layers)
         BlockCls = nn.remat(SolomonV7Block) if self.cfg.use_remat else SolomonV7Block
         engram_layer_idx = max(0, n_layers // 2 - 1)
+        mid_layer_idx = max(0, n_layers // 2 - 1)
+        fw_start_idx = max(0, n_layers - 2)
 
         # 0. Tied FWHT-64 W6/W8-quantizable Token Embedding / LM Head (D=512 x V=4096/8192)
         tok_w = self.param(
@@ -1004,8 +1021,11 @@ class SolomonV7TurboModel(nn.Module):
 
         # 3. Pure-SWA / Optional-GLA Streaming Backbone
         new_states = []
+        h_mid = None
+        mlp_acts_list = []
         for idx, kind in enumerate(self.cfg.layer_pattern):
             use_eng = (idx == engram_layer_idx)
+            want_act = bool(return_move2c and (idx >= fw_start_idx))
             l_st = None if stream_state is None else stream_state[idx]
             blk = BlockCls(
                 self.cfg,
@@ -1013,15 +1033,27 @@ class SolomonV7TurboModel(nn.Module):
                 use_engram_gate=use_eng,
                 res_init_scale=res_scale,
                 return_state=return_state,
+                return_mlp_act=want_act,
                 swa_window_override=self.cfg.layer_swa_window(idx),
                 swa_cache_override=self.cfg.layer_swa_cache(idx),
                 name=f"layer_{idx}_{kind}",
             )
-            if return_state:
-                x, n_st = blk(x, mem_256 if use_eng else None, l_st)
+            out_b = blk(x, mem_256 if use_eng else None, l_st)
+            if return_state and want_act:
+                x, n_st, m_act = out_b
                 new_states.append(n_st)
+                mlp_acts_list.append(m_act)
+            elif return_state:
+                x, n_st = out_b
+                new_states.append(n_st)
+            elif want_act:
+                x, m_act = out_b
+                mlp_acts_list.append(m_act)
             else:
-                x = blk(x, mem_256 if use_eng else None, l_st)
+                x = out_b
+            if return_move2c and idx == mid_layer_idx:
+                xf = x.astype(jnp.float32)
+                h_mid = (xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + 1e-6)).astype(dt_c)
 
         s_out = self.param("rms_out", nn.initializers.ones, (D,), jnp.float32)
         h_out = rms_norm(x, s_out)
@@ -1071,12 +1103,29 @@ class SolomonV7TurboModel(nn.Module):
                 return ce_bpt, tuple(new_states)
             return ce_bpt
 
-        # 5B. FULL-DISTRIBUTION PATH (Online BONG/LoFi eval & exact mathematical parity / causality proofs!)
+        # 5B. FULL-DISTRIBUTION PATH (Online BONG/LoFi, Move 2C probe & exact parity proofs!)
         logits_nn = jnp.matmul(
             h_for_head.astype(dt_c),
             tok_w_q.astype(dt_c),
             preferred_element_type=jnp.float32,
         ) + lm_bias[None, None, :]
+
+        if return_move2c:
+            mix_aux = (w_nn, ids5, alpha_q)
+            mlp_acts = jnp.stack(mlp_acts_list, axis=2) if mlp_acts_list else jnp.zeros((B, T, 1, self.cfg.d_mlp), dtype=dt_c)
+            if h_mid is None:
+                h_mid = h_out
+            return (
+                logits_nn,
+                h_for_head.astype(dt_c),
+                h_final.astype(dt_c),
+                h_mid.astype(dt_c),
+                mlp_acts.astype(dt_c),
+                tok_w_q.astype(dt_c),
+                lm_bias.astype(jnp.float32),
+                mix_aux,
+                tuple(new_states) if return_state else None,
+            )
 
         if return_features:
             mix_aux = (w_nn, ids5, alpha_q)
