@@ -53,7 +53,10 @@ def main():
     args = ap.parse_args()
 
     profile = detect_runtime_profile()
-    dt_c = jnp.bfloat16 if (profile["dtype_name"] == "bfloat16" or profile["backend"] == "cpu") else jnp.float16
+    if profile["backend"] == "cpu":
+        dt_c = jnp.float32  # XLA CPU DotThunk does not support BF16 x BF16 -> F32
+    else:
+        dt_c = jnp.bfloat16 if profile["dtype_name"] == "bfloat16" else jnp.float16
     tok_path, hf_path, merges_path, raw_bytes_total = prepare_v7_data(
         SCRIPT_DIR, Path(args.data_dir), args.dataset, args.vocab
     )
@@ -85,18 +88,25 @@ def main():
     p_main = load_params_ckpt(Path(args.ckpt), tmpl0)
     print(f"=== v8 FORENSIC X-RAY: {args.ckpt} ({count_params_v8(p_main):,} params) | {profile['backend']} {dt_c} ===", flush=True)
 
-    # 1. Weight spectrum & outlier audit
-    print("\n--- 1. WEIGHT NORM / OUTLIER AUDIT (Top 12 by max|W| and RMS) ---", flush=True)
+    # 1. Weight spectrum & outlier audit (all params + dedicated 2D quantized matrices)
+    print("\n--- 1. WEIGHT NORM / OUTLIER AUDIT (Top 10 ALL + Top 12 2D Quantized) ---", flush=True)
     w_stats = []
+    w2d_stats = []
     for kp, leaf in jax.tree_util.tree_flatten_with_path(p_main)[0]:
         ps = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
         a = np.asarray(leaf, dtype=np.float32)
         rms = float(np.sqrt(np.mean(a * a)))
         mx = float(np.max(np.abs(a)))
-        w_stats.append((mx, rms, mx / max(rms, 1e-8), ps, a.shape))
+        row = (mx, rms, mx / max(rms, 1e-8), ps, a.shape)
+        w_stats.append(row)
+        if is_quant_matrix_v8(kp, leaf):
+            w2d_stats.append(row)
     w_stats.sort(reverse=True)
-    for mx, rms, ratio, ps, sh in w_stats[:15]:
-        print(f"  max={mx:8.3f} | rms={rms:7.4f} | max/rms={ratio:6.1f}x | {ps:38s} {sh}", flush=True)
+    w2d_stats.sort(reverse=True)
+    for mx, rms, ratio, ps, sh in w_stats[:10]:
+        print(f"  [ALL] max={mx:8.3f} | rms={rms:7.4f} | max/rms={ratio:6.1f}x | {ps:38s} {sh}", flush=True)
+    for mx, rms, ratio, ps, sh in w2d_stats[:12]:
+        print(f"  [2D ] max={mx:8.3f} | rms={rms:7.4f} | max/rms={ratio:6.1f}x | {ps:38s} {sh}", flush=True)
 
     # Slice B real windows (after 1 warm window -> zero cold start)
     B = args.batch
