@@ -182,19 +182,15 @@ _H64x2_NP = _build_h64x2_np(_H64_NP)
 
 def fwht64_last_axis(x: jnp.ndarray, exact_f32: bool = False) -> jnp.ndarray:
     """Exact orthogonal B=64 Walsh-Hadamard transform (1/8 exact dyadic scale, FNV-1a=0x09a2b284aa11d00d).
-    When `exact_f32=False` and `d % 128 == 0`, uses 128x128 block-diagonal `diag(H64, H64)` to fill 100% of
-    TPU v5e-1's 128x128 MXU (2x fewer MXU cycles, 0-ULP mathematically identical to B=64 FWHT!).
-    `exact_f32=True` guarantees 0-ULP C++/AVX2 export parity!"""
+    Always uses pure 64x64 `_H64_NP` (empirically faster on TPU v5e-1 AND avoids a 27,000x XLA/libtpu
+    backward gradient corruption bug observed with 128x128 block-diagonal `_H64x2_NP` on JAX 0.11.2!).
+    Because H_64 entries are exact dyadic ±2^-3, BF16 matmul with FP32 accumulation is bit-exact to FP32."""
     orig_shape = x.shape
     d = orig_shape[-1]
     assert d % 64 == 0, f"Last dim {d} must be divisible by 64 for exact B=64 FWHT"
     compute_dt = jnp.float32 if (exact_f32 or x.dtype == jnp.float32) else x.dtype
-    if (not exact_f32) and (d % 128 == 0):
-        h = x.reshape(*orig_shape[:-1], d // 128, 128).astype(compute_dt)
-        out = jnp.matmul(h, jnp.asarray(_H64x2_NP, dtype=compute_dt), preferred_element_type=jnp.float32)
-    else:
-        h = x.reshape(*orig_shape[:-1], d // 64, 64).astype(compute_dt)
-        out = jnp.matmul(h, jnp.asarray(_H64_NP, dtype=compute_dt), preferred_element_type=jnp.float32)
+    h = x.reshape(*orig_shape[:-1], d // 64, 64).astype(compute_dt)
+    out = jnp.matmul(h, jnp.asarray(_H64_NP, dtype=compute_dt), preferred_element_type=jnp.float32)
     return out.reshape(orig_shape).astype(x.dtype)
 
 

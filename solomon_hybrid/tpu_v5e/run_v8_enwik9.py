@@ -220,10 +220,10 @@ def main() -> None:
     ap.add_argument("--quant-w-bits", type=int, default=6, choices=[0, 6, 8])
     ap.add_argument("--quant-act-bits", type=int, default=7, choices=[0, 7, 8])
     ap.add_argument("--quant-kv-bits", type=int, default=7, choices=[0, 7, 8])
-    ap.add_argument("--w6-step-mult", type=float, default=0.22)
+    ap.add_argument("--w6-step-mult", type=float, default=0.12)
     ap.add_argument("--rate-lambda", type=float, default=-1.0, help="-1 => exact auto 2*N_q/B_raw S_HP slope!")
     # Execution & Persistence
-    ap.add_argument("--only", type=str, default="ALL", choices=["ALL", "MAIN", "QAT", "POLISH", "EVAL"])
+    ap.add_argument("--only", type=str, default="ALL", choices=["ALL", "MAIN", "QAT", "POLISH", "QAT_POLISH", "EVAL"])
     ap.add_argument("--resume-ckpt", type=str, default="")
     ap.add_argument("--run-tag", type=str, default="", help="Custom checkpoint tag (auto-generated if empty)")
     ap.add_argument("--data-dir", type=str, default="data")
@@ -688,7 +688,7 @@ def main() -> None:
         eval_exact_full(params_cur, cfg_main, "BF16_MAIN")
 
     # STAGE 2: S2_QAT (wd=0 Per-Column Hadamard-Basis Discrete-Laplace W6A7KV7+U8_ReLU2)
-    if args.only in ("ALL", "QAT"):
+    if args.only in ("ALL", "QAT", "QAT_POLISH"):
         assert params_cur is not None, "Need MAIN checkpoint (via --resume-ckpt or --only ALL) to run QAT!"
         if cur_mode == "MAIN":
             t_r = time.time()
@@ -713,9 +713,13 @@ def main() -> None:
             ckpt_path=ckpt_qat, rate_lambda=lam_eff,
         )
         cur_mode = "QAT"
+        if args.only in ("ALL", "QAT_POLISH"):
+            qat_bpb = eval_exact_full(params_cur, cfg_qat, "QAT_PRE_POLISH")
+            w2_q = aud_qat.get("two_stream_archive_mb", 0.0)
+            print(f"  [QAT PRE-POLISH S_HP] Payload={qat_bpb*scale_mb:.3f} + 2*W_2s={2*w2_q:.3f} + 0.18 = {qat_bpb*scale_mb + 2*w2_q + 0.18:.3f} MB", flush=True)
 
     # STAGE 3: S3_POLISH (Frozen-q Brainfreeze Polish: q_int locked bit-exact, tunes BF16 scales/norms/biases/Conv4/AttnRes!)
-    if args.only in ("ALL", "POLISH"):
+    if args.only in ("ALL", "POLISH", "QAT_POLISH"):
         assert params_cur is not None, "Need QAT checkpoint (via --resume-ckpt or --only ALL) to run POLISH!"
         if cur_mode != "POLISH":
             params_cur, q_cksum = snap_to_frozen_q_v8(params_cur, cfg_qat)
@@ -731,7 +735,7 @@ def main() -> None:
         cur_mode = "POLISH"
 
     # STAGE 4: EXACT 100.00% FINAL AUDIT
-    if args.only in ("ALL", "QAT", "POLISH", "EVAL"):
+    if args.only in ("ALL", "QAT", "POLISH", "QAT_POLISH", "EVAL"):
         assert params_cur is not None, "Pass --resume-ckpt for --only EVAL!"
         eval_cfg = cfg_pol if cur_mode == "POLISH" else (cfg_qat if cur_mode == "QAT" else cfg_main)
         raw_bpb = eval_exact_full(params_cur, eval_cfg, cur_mode)
