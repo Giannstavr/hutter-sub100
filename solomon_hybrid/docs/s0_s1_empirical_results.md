@@ -170,5 +170,37 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
       1. **Root Cause (`27,122×` XLA/libtpu `_H64x2_NP` Backward Corruption):** Even with **ZERO quantization** (`00B_BF16_hadBasis_ZEROQ`, identical forward `0.82196` vs `0.82219`), `fwht64_last_axis`'s `128×128` block-diagonal `_H64x2_NP` exploded `gn` from **`1.01 → 27,122.82`** (`L7 → L0` exponential blowup across all 5 `_H64x2_NP` tests, even on `dense` attention `3,375` and `FP32+Splash` `7,386`!). Switching `fwht64_last_axis` back to pure `64×64` **`_H64_NP`** immediately dropped `gn` from **`27,122.82 → 1.20` (`22,600×` cleaner!)**, improved `bpb` (`0.82183`), and ran **`0.4s` faster (`13.5s` vs `13.9s`)**! *(Note: `_H64x2_NP` had been introduced in `v7.2`, so removing it cures BOTH `v8` and `v7.2` QAT!)*
       2. **Unsigned `U8 [0..254]` `ReLU²` Verified on Real `enwik9`:** Cut zero-shot activation quant loss **`2.85×`** (`+3.73 MB` dense A7 → **`+1.31 MB`** U8+A7!).
       3. **`d=256` W6 Step Calibration:** `03_W8 (s=0.22)` == `05_W6 (s=0.22)` to 5 decimals (`1.34265`), proving `s=0.22` (not `qmax=31`) caused the `+65 MB` zero-shot jump; lowering initial step to **`0.10–0.12`** cut the zero-shot W6 jump **`6×` (`+65.06 MB → +10.71 MB`)**.
-      4. **`FastMuon` Weight-Scale Finding for `v8.1`:** Unconstrained `FastMuon` + zero-WD norms pushed `rms1 → 4.62`, `engram/v_proj → 7.85`, `layer_7/wqkv → 31.7×` outlier, `mlp_ReLU2 max → 832` (explaining `S2_MAIN` `gn` creeping `0.13 → 1.29` and guiding `v8.1`'s QK-Norm + capped norm/muon stability!).
+      4. **`FastMuon` Weight-Scale Finding for `v8.1`:** Unconstrained `FastMuon` + zero-WD norms pushed `rms1 → 4.62`, `engram/v_proj → 7.85`, `layer_7/wqkv → 31.7×` outlier, `mlp_ReLU2 max → 832` (explaining `S2_MAIN` `gn` creeping `0.13 → 1.29` and guiding `v9`'s QK-Norm + Logit Softcap + Centered Norm-WD + Surgical FastMuon!).
+
+---
+
+## 8. `SOLOMON-HYBRID v9 APEX` (Strategy A: `V21.3` + `PPMd O25` + `3:1` Mosaic TPU Pallas `KDA` / `Splash256` SWA + Zero-Tax QAT / Frozen-`q` Polish / Online Full-Vocab KD)
+
+### Primary-Source Ground Truth (`cmix-neif 2.0` vs `cmix-neif-brainfreeze`)
+- **`cmix-neif 2.0` (ZERO Teacher KD!):** `S_HP = 93.39 MB`, `archive9 = 89.35 MB`, `comp9 = 4.04 MB`, `W = 3.745 MB`, **coded payload = `85.42 MB`** (`16L d=192 mlp=1024`, 12 KDA + 4 SWA `W=2048`, AttnRes, ValueEmb, PPMd prior head; transformer alone `81.93 MB` BF16 / `85.59 MB` INT4 on `487.3M` WRT/Census tokens).
+- **`cmix-neif-brainfreeze` (`100.4M` Teacher KD):** `S_HP = 92.38 MB`, `archive9 = 88.87 MB`, `W = 3.224 MB` (`-520.8 KB/copy` = `-1.04 MB` in `S_HP`), **coded payload = `~85.47 MB`** (`+51 KB` larger than 2.0; KD preserved payload while shrinking weights via RD-QAT + Brainfreeze Polish + `U8 ReLU²` + 2-stream `BFSGA002`).
+
+### Strategy A Synthesis (`solomon_hybrid/tpu_v5e/{extract_ppmd_tok_v9.cpp, solomon_v9_apex.py, run_v9_apex_enwik9.py, test_v9_cpu.py}`)
+1. **Frozen Bit-Exact `V21.3` Structural Pre-LM (`397.86 MB` `bodies.bin` + `3.373 MB` sides):** Auto-reuses `/content/drive/MyDrive/hutter_sub100/enwik9_v21_prelm_1gb` (or builds once via `kaggle/build_v21_prelm_1gb.py`). Lossless `BPE-4096` shrinks `enwik9` to ONLY **`~199.19M` tokens** (`r_raw = 5.020 B/tok`, `1.45×` fewer tokens than raw `v8` and `2.45×` fewer than `cmix-neif 2.0`!).
+2. **Strictly Causal C++17 `PPMd O25` + `PPMd`-Byte-Filtered Token-O2/O1 + 64-Token `ExactSuffix` (`extract_ppmd_tok_v9.cpp`):**
+   - Links directly against `src/cpp/ppmd/ppmd.cpp` (`2 GiB PPMd O25`, `~125 MB` standalone on `V21.3 bodies.bin`).
+   - `--self-test`: **`FutureLeak = 0`**, `id_oob = 0`, `max_sumP = 0.9843`, `top1 = 96.8%` → **`PASS!`**.
+   - Real `4 MB` cold-start `enwik8`: `PPMd_O25 = 1.9064 bpb`, `top1 = 28.4%`, `top5 = 45.2%`, `agree = 80.3%` (`BIT-EXACT = PASS`).
+   - Real `2 MB` `enwik8` via `V21.3`: `2,000,000 B → 928,480 B bodies + 31,444 B sides` (`100% SHA-256 BIT-EXACT`), `516,358` BPE-4096 tokens, `PPMd_O25 = 0.46 MB` (`1.84 raw_bpb` cold-start!).
+3. **`3:1` Hybrid Pallas `KDA` (`128×128` continuous state via `src/lm/pallas_kda_tpu.py` `kda_pallas_vmem_packed`, `bm=4` ILP + VMEM L2-norm) + `Splash256` MQA SWA (`W=2048`):**
+   - Presets: `v9_12L_D256` (`11.76M`: 9 KDA + 3 SWA), `v9_16L_D256` (`14.99M`: 12 KDA + 4 SWA), `v9_12L_D384` (`19.28M`: 9 KDA + 3 SWA), `v9_teacher_24L_D640` (`104.49M`: 18 KDA + 6 SWA).
+   - Cures EVERY `v8.0` forensic failure mode: **QK-Norm**, **Shared Value Embeddings (`ve_emb [V, 128]`)**, **Logit Softcap (`20.0 * tanh(lg/20.0)`)**, **Block-2 `AttnRes`**, **Surgical `FastMuon` (`wd=0.03` core-only, aux/emb on calm `AdamW`)**, **Centered RMSNorm WD (`wd*(s-1)`)**, **Outlier-Clipping Per-Col EC-LSQ (`w6_clip_scale_v9`, drops `min_safe=max|W|/31` trap!)**, **Clean `64×64` `_H64_NP` FWHT**, **Unsigned `U8` `ReLU²`**, **Stage 3 Frozen-`q` Polish**, and **Online In-HBM Exact Full-Vocab KL Distillation**.
+4. **All `8/8` Mathematical CPU Proofs (`test_v9_cpu.py`) — `100.00% PASS`:**
+   - `[V9-T1]` Presets & partitions (`11.76M` / `14.99M` / `19.28M` / `104.49M` Teacher; all `mlp/down` excluded from FWHT).
+   - `[V9-T2]` Full-model strict causality (`leak = 0.0e+00`, `simplex = 2.4e-07`).
+   - `[V9-T3]` Exact multi-window streaming parity (`1×256` vs `2×128` carrying KDA `S_t`, KDA `conv4_qkv`, SWA KV, SWA `conv4`: **`diff = 3.81e-06`**).
+   - `[V9-T4]` Surgical `FastMuon` (`16` core on Muon `NS_RMS = 0.176`, `26` aux on AdamW) + Centered Norm-WD (`5.0 → 4.980`, `0.2 → 0.204`).
+   - `[V9-T5]` **Outlier-Clipping W6 (`30×` outlier bulk MSE: `35.2×` better than `v8`!)** + `U8 ReLU²` (`15.5×` better than A7!).
+   - `[V9-T6]` Clean `64×64` Hadamard-Basis `H^2` Parity (`ce_diff = 5.8e-05`, `rt_diff = 0.0e+00`, **`gn_ratio = 0.999782`**).
+   - `[V9-T7]` Stage 3 Frozen-`q` Brainfreeze Polish (`q_hash LOCKED = True`, `W_drift = 0.000 MB`, `11.4627 → 7.2889`).
+   - `[V9-T8]` Online Full-Vocab Exact-KL KD (`6.8282 → 2.8066`, teacher frozen) + Move 2C Neural-RAM hook shapes verified.
+5. **Full Real-Data E2E Smoke Test (`2.0 MB enwik8 → V21.3 SHA-256 bit-exact → BPE-4096 → PPMd O25 → MAIN → Hadamard-64 → QAT → Frozen-q POLISH → EXACT EVAL`):**
+   - `S2_MAIN` `gn = 0.91`, `S2_QAT` `gn = 0.91`, `skip = 0`, `S3_POLISH` step-0 snap parity `0.000 MB` (`q_cksum = 0x7ad787a54d07cdd9` bit-locked!), 4-step Polish dropped loss `2.75518 → 2.69177` (`EXACT-POLISH = 0.603 MB + 0.031 MB V21.3 sides`, beating BF16 MAIN with `0.000 MB` weight drift) → **`100% PASS!`**.
+
+
 
