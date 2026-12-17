@@ -48,11 +48,12 @@ def main():
     ap.add_argument("--swa-window", type=int, default=2048)
     ap.add_argument("--swa-cache-len", type=int, default=1024)
     ap.add_argument("--mixed-window", action="store_true")
+    ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--data-dir", type=str, default="data")
     args = ap.parse_args()
 
     profile = detect_runtime_profile()
-    dt_c = jnp.bfloat16 if profile["dtype_name"] == "bfloat16" else jnp.float16
+    dt_c = jnp.bfloat16 if (profile["dtype_name"] == "bfloat16" or profile["backend"] == "cpu") else jnp.float16
     tok_path, hf_path, merges_path, raw_bytes_total = prepare_v7_data(
         SCRIPT_DIR, Path(args.data_dir), args.dataset, args.vocab
     )
@@ -82,7 +83,7 @@ def main():
     dhf = jnp.zeros((1, args.seq_len, 8), jnp.uint16)
     tmpl0 = m0.init(jax.random.PRNGKey(0), dx, dhf)["params"]
     p_main = load_params_ckpt(Path(args.ckpt), tmpl0)
-    print(f"=== v8 FORENSIC X-RAY: {args.ckpt} ({count_params_v8(p_main):,} params) ===", flush=True)
+    print(f"=== v8 FORENSIC X-RAY: {args.ckpt} ({count_params_v8(p_main):,} params) | {profile['backend']} {dt_c} ===", flush=True)
 
     # 1. Weight spectrum & outlier audit
     print("\n--- 1. WEIGHT NORM / OUTLIER AUDIT (Top 12 by max|W| and RMS) ---", flush=True)
@@ -97,8 +98,8 @@ def main():
     for mx, rms, ratio, ps, sh in w_stats[:15]:
         print(f"  max={mx:8.3f} | rms={rms:7.4f} | max/rms={ratio:6.1f}x | {ps:38s} {sh}", flush=True)
 
-    # Slice 8 real windows (after 1 warm window -> zero cold start)
-    B = 8
+    # Slice B real windows (after 1 warm window -> zero cold start)
+    B = args.batch
     T = args.seq_len
     starts = np.asarray([int((i + 1) * (n_tok // (B + 2))) for i in range(B)], dtype=np.int64)
     xw_h, _, hfw_h = slice_single_window_host(tok_np, hf_np, starts - T, T)
@@ -145,6 +146,7 @@ def main():
 
     base_bpb = None
     for name, c_i, p_src, add_rate in modes:
+        t_m0 = time.time()
         mi = SolomonV8Model(c_i)
         if c_i.learn_col_step:
             ti = mi.init(jax.random.PRNGKey(0), dx, dhf)["params"]
@@ -181,7 +183,7 @@ def main():
         top_s = ", ".join(f"{b}={a:.2f}" for a, b in top3)
         print(
             f"  {name:24s} | bpb={bpb_f:.5f} ({bpb_f*scale_mb:6.2f}M, {(bpb_f-base_bpb)*scale_mb:+6.2f}M) | "
-            f"gn={gn_f:8.2f} | top3=[{top_s}]",
+            f"gn={gn_f:8.2f} | {time.time()-t_m0:4.1f}s | top3=[{top_s}]",
             flush=True,
         )
 
