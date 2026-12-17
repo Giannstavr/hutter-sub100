@@ -134,19 +134,19 @@ def main():
         flush=True,
     )
 
-    # 3. 9-Mode Zero-Shot Quantization & Exact Gradient Norm Audit
-    print("\n--- 3. 9-MODE ZERO-SHOT QUANTIZATION + EXACT GRADIENT NORM (`gn`) AUDIT ---", flush=True)
+    # 3. Surgical Quantization + Exact Gradient Norm (`gn`) Audit
+    print("\n--- 3. SURGICAL QUANTIZATION + EXACT GRADIENT NORM (`gn`) AUDIT ---", flush=True)
     p_had = transform_params_hadamard_v8(p_main)
     modes = [
-        ("00_BF16_baseline",        _cfg(0, 0, 0, True,  True,  False, False), p_main, False),
-        ("01_A7_only_dense",        _cfg(0, 7, 0, False, True,  False, False), p_main, False),
-        ("02_U8_ReLU2_plus_A7",     _cfg(0, 7, 0, True,  True,  False, False), p_main, False),
-        ("03_KV7_only",             _cfg(0, 0, 7, True,  True,  False, False), p_main, False),
-        ("04_W6_only_stdBasis_s22", _cfg(6, 0, 0, True,  True,  False, False, 0.22), p_main, False),
+        ("00A_BF16_baseline",       _cfg(0, 0, 0, True,  False, False, False), p_main, False),
+        ("00B_BF16_hadBasis_ZEROQ", _cfg(0, 0, 0, True,  True,  True,  False), p_had,  False),
+        ("01_A7_only_dense_FIXED",  _cfg(0, 7, 0, False, True,  True,  False), p_had,  False),
+        ("02_U8_ReLU2_A7_FIXED",    _cfg(0, 7, 0, True,  True,  True,  False), p_had,  False),
+        ("03_W8_only_hadBasis_s22", _cfg(8, 0, 0, True,  True,  True,  False, 0.22), p_had,  False),
+        ("04_W6_only_hadBasis_s10", _cfg(6, 0, 0, True,  True,  True,  False, 0.10), p_had,  False),
         ("05_W6_only_hadBasis_s22", _cfg(6, 0, 0, True,  True,  True,  False, 0.22), p_had,  False),
-        ("06_W6A7KV7_U8_had_s22",   _cfg(6, 7, 7, True,  True,  True,  False, 0.22), p_had,  False),
-        ("07_W6A7KV7_U8_had_LCS",   _cfg(6, 7, 7, True,  True,  True,  True,  0.22), p_had,  True),
-        ("08_W6A7KV7_noFWHT_s22",   _cfg(6, 7, 7, True,  False, False, False, 0.22), p_main, False),
+        ("06_W6_only_NO_FWHT_s22",  _cfg(6, 0, 0, True,  False, False, False, 0.22), p_main, False),
+        ("07_W6A7KV7_U8_had_s22",   _cfg(6, 7, 7, True,  True,  True,  False, 0.22), p_had,  False),
     ]
 
     def _merge(t, s):
@@ -154,7 +154,27 @@ def main():
             return {k: (_merge(tv, s[k]) if k in s else tv) for k, tv in t.items()}
         return s
 
+    def _make_eval_fn(mi_f, c_f, add_r):
+        @jax.jit
+        def _fn(prm):
+            s0 = init_stream_state_v8(c_f, B)
+            _, s1 = mi_f.apply({"params": prm}, xw, hfw, s0, jnp.zeros_like(xw), True)
+            s1 = jax.lax.stop_gradient(s1)
+            def lf(p_in):
+                ce, _ = mi_f.apply({"params": p_in}, x, hf, s1, y, True)
+                bpb = ce / bpt_ratio
+                if add_r:
+                    bpb = bpb + 0.023 * compute_discrete_laplace_rate_bpp_v8(
+                        p_in, step_mult=c_f.w6_step_mult, qmax=c_f.eff_w_qmax,
+                        use_fwht=c_f.use_fwht, fast_bf16=True, weights_in_hadamard_basis=c_f.weights_in_hadamard_basis,
+                    )
+                return bpb, ce / bpt_ratio
+            (_, bpb_v), g = jax.value_and_grad(lf, has_aux=True)(prm)
+            return bpb_v, optax.global_norm(g), g
+        return _fn
+
     base_bpb = None
+    eval_base_jit = None
     for name, c_i, p_src, add_rate in modes:
         t_m0 = time.time()
         mi = SolomonV8Model(c_i)
@@ -164,22 +184,9 @@ def main():
         else:
             pi = p_src
 
-        @jax.jit
-        def _eval_and_grad(prm):
-            s0 = init_stream_state_v8(c_i, B)
-            _, s1 = mi.apply({"params": prm}, xw, hfw, s0, jnp.zeros_like(xw), True)
-            s1 = jax.lax.stop_gradient(s1)
-            def lf(p_in):
-                ce, _ = mi.apply({"params": p_in}, x, hf, s1, y, True)
-                bpb = ce / bpt_ratio
-                if add_rate:
-                    bpb = bpb + 0.023 * compute_discrete_laplace_rate_bpp_v8(
-                        p_in, step_mult=c_i.w6_step_mult, qmax=c_i.eff_w_qmax,
-                        use_fwht=c_i.use_fwht, fast_bf16=True, weights_in_hadamard_basis=c_i.weights_in_hadamard_basis,
-                    )
-                return bpb, ce / bpt_ratio
-            (_, bpb_v), g = jax.value_and_grad(lf, has_aux=True)(prm)
-            return bpb_v, optax.global_norm(g), g
+        _eval_and_grad = _make_eval_fn(mi, c_i, add_rate)
+        if eval_base_jit is None:
+            eval_base_jit = _eval_and_grad
 
         bpb_v, gn_v, g_tree = _eval_and_grad(pi)
         bpb_f, gn_f = float(bpb_v), float(gn_v)
@@ -196,6 +203,69 @@ def main():
             f"gn={gn_f:8.2f} | {time.time()-t_m0:4.1f}s | top3=[{top_s}]",
             flush=True,
         )
+
+    # 4. ZERO-RECOMPILE SURGICAL PER-COMPONENT W6 ISOLATION (0.05s each using eval_base_jit!)
+    print("\n--- 4. ZERO-RECOMPILE PER-COMPONENT W6 (HadBasis s=0.22) LEAVE-ONE-IN & LEAVE-ONE-OUT ---", flush=True)
+    from solomon_v8_model import is_fwht_matrix_v8, ste_quant_w_v8
+    from solomon_v7_turbo import fwht64_last_axis
+
+    lwp_main, treedef = jax.tree_util.tree_flatten_with_path(p_main)
+    q_back_leaves = []
+    q_err_rows = []
+    for kp, leaf in lwp_main:
+        ps = "/".join(str(k.key if hasattr(k, "key") else k) for k in kp)
+        if is_quant_matrix_v8(kp, leaf):
+            w_f32 = jnp.asarray(leaf, dtype=jnp.float32)
+            if is_fwht_matrix_v8(kp, leaf):
+                w_rot = fwht64_last_axis(w_f32.T, exact_f32=True).T
+                wq_rot = ste_quant_w_v8(w_rot, step_mult=0.22, bits=6)
+                wq = fwht64_last_axis(wq_rot.T, exact_f32=True).T.astype(leaf.dtype)
+            else:
+                wq = ste_quant_w_v8(w_f32, step_mult=0.22, bits=6).astype(leaf.dtype)
+            rel_err = float(jnp.linalg.norm(wq.astype(jnp.float32) - w_f32) / (jnp.linalg.norm(w_f32) + 1e-8))
+            q_err_rows.append((rel_err, ps, tuple(leaf.shape)))
+            q_back_leaves.append(wq)
+        else:
+            q_back_leaves.append(leaf)
+
+    q_err_rows.sort(reverse=True)
+    print("  Top 8 highest relative W6 quant error ||Wq - W|| / ||W||:", flush=True)
+    for re_v, ps, sh in q_err_rows[:8]:
+        print(f"    rel_err={100*re_v:5.2f}% | {ps:38s} {sh}", flush=True)
+
+    def _run_subset(label: str, pred):
+        leaves_sub = [
+            (ql if pred("/".join(str(k.key if hasattr(k, "key") else k) for k in kp)) else ml)
+            for (kp, ml), ql in zip(lwp_main, q_back_leaves)
+        ]
+        p_sub = treedef.unflatten(leaves_sub)
+        bv, gnv, gt = eval_base_jit(p_sub)
+        bf, gf = float(bv), float(gnv)
+        top1 = max(
+            (float(jnp.linalg.norm(v)), "/".join(str(k.key if hasattr(k, "key") else k) for k in kp))
+            for kp, v in jax.tree_util.tree_flatten_with_path(gt)[0]
+        )
+        print(
+            f"  {label:24s} | bpb={bf:.5f} ({bf*scale_mb:6.2f}M, {(bf-base_bpb)*scale_mb:+6.2f}M) | "
+            f"gn={gf:8.2f} | top1={top1[1]}={top1[0]:.2f}",
+            flush=True,
+        )
+
+    _run_subset("ALL_W6_had_via_base", lambda s: True)
+    _run_subset("ONLY_tok_emb",        lambda s: "tok_emb" in s)
+    _run_subset("ONLY_ram_and_memin",  lambda s: ("ram_enrich" in s) or ("mem_in_proj" in s))
+    _run_subset("ONLY_pfn_head",       lambda s: "pfn_head" in s)
+    _run_subset("ONLY_engram",         lambda s: "engram" in s)
+    _run_subset("ONLY_all_mlp_down",   lambda s: ("mlp" in s) and ("down" in s))
+    _run_subset("ONLY_all_mlp_up",     lambda s: ("mlp" in s) and ("up" in s))
+    _run_subset("ONLY_all_swa_wqkv",   lambda s: "wqkv" in s)
+    _run_subset("ONLY_all_swa_wo",     lambda s: "/wo/" in s)
+    for li in range(args.layers):
+        _run_subset(f"ONLY_layer_{li:02d}", lambda s, idx=li: s.startswith(f"layer_{idx}/"))
+    _run_subset("ALL_EXCEPT_L0",       lambda s: not s.startswith("layer_0/"))
+    _run_subset("ALL_EXCEPT_mlp_down", lambda s: not (("mlp" in s) and ("down" in s)))
+    _run_subset("ALL_EXCEPT_engram",   lambda s: "engram" not in s)
+    _run_subset("ALL_EXCEPT_pfn_head", lambda s: "pfn_head" not in s)
 
 
 if __name__ == "__main__":

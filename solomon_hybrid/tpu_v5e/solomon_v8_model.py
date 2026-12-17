@@ -706,8 +706,7 @@ class TokenBayesRamEnricherV8(nn.Module):
         dt_c = self.cfg.dtype
         ram_w = self.param("ram_emb_kernel", nn.initializers.normal(stddev=1.0 / math.sqrt(R)), (R, V), jnp.float32)
         w_bits = self.cfg.eff_w_bits
-        a_bits = self.cfg.eff_act_bits
-        use_had = self.cfg.use_fwht and (w_bits > 0 or a_bits > 0 or self.cfg.weights_in_hadamard_basis)
+        use_had = self.cfg.use_fwht and (w_bits > 0 or self.cfg.weights_in_hadamard_basis)
 
         if self.cfg.freeze_q and w_bits > 0:
             cs = self.param("ram_emb_col_scale", nn.initializers.constant(0.01), (1, V), jnp.float32)
@@ -884,7 +883,11 @@ class SolomonV8Model(nn.Module):
                 t_sm = self.cfg.eff_emb_step_mult
             tok_w_q = ste_quant_w_v8(tok_w_rot, step_mult=t_sm, bits=w_bits)
         else:
-            tok_w_q = tok_w
+            tok_w_q = (
+                fwht64_last_axis(tok_w.astype(dt_c).T, exact_f32=False).T.astype(jnp.float32)
+                if (use_had_tok and (not self.cfg.weights_in_hadamard_basis))
+                else tok_w
+            )
 
         emb_table = fwht64_last_axis(tok_w_q.astype(dt_c).T, exact_f32=False) if use_had_tok else tok_w_q.astype(dt_c).T
 
