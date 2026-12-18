@@ -201,6 +201,46 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
    - `[V9-T8]` Online Full-Vocab Exact-KL KD (`6.8282 → 2.8066`, teacher frozen) + Move 2C Neural-RAM hook shapes verified.
 5. **Full Real-Data E2E Smoke Test (`2.0 MB enwik8 → V21.3 SHA-256 bit-exact → BPE-4096 → PPMd O25 → MAIN → Hadamard-64 → QAT → Frozen-q POLISH → EXACT EVAL`):**
    - `S2_MAIN` `gn = 0.91`, `S2_QAT` `gn = 0.91`, `skip = 0`, `S3_POLISH` step-0 snap parity `0.000 MB` (`q_cksum = 0x7ad787a54d07cdd9` bit-locked!), 4-step Polish dropped loss `2.75518 → 2.69177` (`EXACT-POLISH = 0.603 MB + 0.031 MB V21.3 sides`, beating BF16 MAIN with `0.000 MB` weight drift) → **`100% PASS!`**.
+6. **Live Colab TPU `v5e-1` `v9 APEX` Roofline & Full `1 GB enwik9` Run:**
+   - Native Mosaic TPU Pallas `KDA` V4 (`bm=4, l2=True`, `grid=(16,8)`) compiled and ran cleanly on first try: `v9_12L_D256` (`11.76M`) `8.57 m/ep` synthetic / `10m32s/ep` on actual `244.4M` V21.3 BPE-4096 tokens, `QAT` `5m37s/500 MB`.
+   - `S2_MAIN` (`29` epochs, zero NaNs, `gn = 0.05 → 0.21`) reached **`99.033 MB` BF16** (`95.661 MB bodies + 3.373 MB V21.3 sides`, `-4.16 MB` better than `v8`'s `103.19 MB`!).
+   - `S2_QAT` (`gn = 0.28 → 0.07`, `skip = 0`) reached `CYC 3: bod = 101.09 MB | W_2str = 5.013 MB (3.28 bpp) | ALL-IN HP = 114.74 MB` (trending toward `~108–110 MB`).
+
+---
+
+## 9. `SOLOMON-HYBRID v9.1 BYTE-NATIVE` (All 3 Forensic Bottlenecks Cured: Direct `V21.3` `V=256` + Full-256 `u4` `PPMd O25` Residual Prior Logit Mixing + `wd=0` Memorization + Bounded `16L` + Fixed `remat`)
+
+### Forensic 3-Bottleneck Autopsy (`v9` `99.03 MB` BF16 vs `cmix-neif 2.0` `81.93 MB` BF16)
+1. **Bottleneck #1 (`-8 to -11 MB` — BPE-4096 on top of `V21.3` + 5-Slot Prior Destruction):**
+   - `V21.3` already dictionary-tokenizes `enwik9` (`1,000 MB → 397.86 MB`, **`18.5%` SHORTER** than `cmix-neif 2.0`'s `488M`-byte WRT stream!). Stacking BPE-4096 on top only achieved `r = 1.628 B/tok`, wasted `1.84M` params on embeddings, and destroyed **`+106.9 MB`** of `PPMd O25`'s signal (`155.94 MB` exact byte `PPMd O25` → `262.82 MB` 5-slot BPE approximation!).
+   - **Empirical Full-256 Prior Compression Sweep on Real `V21.3 bodies.bin` (`928,480 B` cold-start):**
+     - `Exact256 fp32` (`407.4 GB` on 1 GB): `3.9558 bpb` (`+0.00 MB`)
+     - `Full256 u8` (`101.8 GB`): `3.9559 bpb` (`+0.01 MB`)
+     - **`Full256 u4` shifted (`log(p)-log(p_max)`, `128 B/byte`, `50.93 GB`, ZERO scatter on TPU)**: **`3.9695 bpb` (`+0.0137 bpb` = `0.34%` = `~+0.68 MB` on 398 MB, `4×` smaller than `cmix-neif 2.0`'s `203 GB` FP16 priors!)**
+     - Rejected sparse alternatives: `Top-48 u8` (`4.0043 bpb`, `+2.42 MB`), `Top-32 u8` (`4.0642 bpb`, `+5.39 MB`), `Top-16 u8` (`4.2371 bpb`, `+13.99 MB`), `Top-8 u8` (`4.4677 bpb`, `+25.46 MB`).
+   - **Architecture Upgrade (`solomon_v91_byte.py`):** Direct `V=256` Byte-Native stream (`0 B` BPE table!), `prior_emb [256, D]`, dedicated per-SWA-layer `ve_emb [256, 128]` + `prior_ve [256, 128]`, and exact `cmix-neif 2.0` **Residual Product-of-Experts Prior Logit Mixing** (`logits = softcap(unemb(h)) + softplus(w_mix(h) + 0.541325) * center(clamp(log(P_ppmd), -12))` → **Step 0 literally equals exact `PPMd O25`!**), plus direct `priors_exact_f32` hook for `B12v5.4` C++ byte-level mixing.
+2. **Bottleneck #2 (`-4 to -6 MB` — `wd_muon = 0.03` Eraser + Premature `lr_min = 7.5e-5`):**
+   - `v9`'s `wd_muon = 0.03` at `lr_muon = 3e-3` erased `exp(-0.03 * 0.003 * 7480) = 0.51` (`49%`) of memorized weights *every epoch* (evidenced by instant `-3.58 / -2.59 / -1.82 / -1.17 MB` drops on every LR halve!), and `lr_min = 0.05 * lr_init = 7.5e-5` halted annealing prematurely.
+   - **Cure:** `wd_muon = 0.0`, `wd_adam = 0.0`, gentle centered `wd_norm = 0.002`, explicit `--lr-min 1e-5`, `--min-delta-main 0.0005`, and per-epoch deterministic **random circular phase shift** with clean 1-window warmup.
+3. **Bottleneck #3 (`-2 to -3 MB` — Unbounded KDA Long-Stream Drift + `remat` `concrete=` Crash):**
+   - Bounded KDA decay `kda_min_neg_g = 5e-4` (`max_decay = 0.9995`), `16L` (`12 KDA + 4 SWA W=2048`: `v91_16L_D256` `13.37M` & `v91_16L_D256_M768` `11.28M`), and JAX 0.11/0.12-safe `compat_nn_remat` (fixes `v9_TEACHER_103M_B16` `concrete=` error!).
+
+### Verified Pre-Flight Proofs & Real `V21.3` E2E (`100.00% PASS!`)
+- **C++17 Full-256 `u4` `PPMd O25` Extractor (`extract_ppmd_byte_v91.cpp`, L1 `rsqrt_lut` + branchless `thresh[14]`):**
+  - `--self-test`: **`FutureLeak = 0`**, `Exact256 = 0.1709 bpb`, `Full256-u4 = 0.1733 bpb` (`gap = +0.0024 bpb`), `top1 = 98.2%` → **`PASS!`**.
+  - Real `V21.3 bodies.bin` (`928,480 B`): `7.6s` (`0.12 MB/s` devbox), `Exact256 = 3.9558 bpb` vs **`Full256-u4 = 3.9695 bpb` (`+0.0137 bpb` = `0.34%`)**.
+- **All `8/8` Mathematical CPU Proofs (`test_v91_cpu.py`) — `100.00% PASS`:**
+  - `[V91-T1]` Presets & `compat_nn_remat`: `v91_16L_D256` (`13.37M`), `v91_16L_D256_M768` (`11.28M`), `v91_12L_D256` (`10.08M`), **`v91_teacher_24L_D640 (remat=True)` (`101.48M`, `remat_gn = 19.775`) → `PASS`**!
+  - `[V91-T2]` `Full256-u4` unpack (`sum_err = 2.4e-07`) & **Step-0 Exact `PPMd O25` Identity (`diff = 0.0e+00`) → `PASS`**!
+  - `[V91-T3]` Strict causality (Bounded KDA + SWA + Conv4 + AttnRes + VE + PriorVE + LogitMix): **`leak = 0.0e+00` → `PASS`**!
+  - `[V91-T4]` Exact multi-window streaming parity (`1×256` vs `2×128`): **`diff = 1.91e-06` → `PASS`**!
+  - `[V91-T5]` Zero-WD memorization (**`core_drift = 0.0e+00`**, `16` Muon) + Centered Norm-WD (`5.0 → 4.992`, `0.2 → 0.202`) → **`PASS`**!
+  - `[V91-T6]` Clean `64×64` Hadamard-Basis `H^2` Parity (`ce_diff = 3.8e-05`, `rt_diff = 0.0e+00`, **`gn_ratio = 1.000171`**) → **`PASS`**!
+  - `[V91-T7]` Stage 3 Frozen-`q` Polish (**`q_hash LOCKED = True`**, `W_drift = 0.000 MB`, `13.0358 → 6.5850`) → **`PASS`**!
+  - `[V91-T8]` Online Full-256 Exact-KL KD (`7.5713 → 5.6295`) + `B12v5.4` Exact-Prior Hook (`diff = 0.0e+00`) → **`PASS`**!
+- **Full Real-Data E2E Smoke Test (`2.0 MB enwik8 → V21.3 → Full256-u4 PPMd O25 → 2-ep MAIN w/ epoch shift → Hadamard-64 → QAT → Frozen-q POLISH → Scan-Batched EXACT EVAL`):**
+  - **Step-0 literally started at `1.74027 raw_bpb` (`0.44 MB` bodies — exact `PPMd O25`!)**, dropped monotonically across every stage (`1.74027 → 1.73966 → 1.73912 → 1.73898 QAT → 1.73883 POLISH`), `gn = 0.73–0.79`, `skip = 0`, `q_cksum = 0xb61f7dc3b9ca048b` bit-locked (`0.000 MB` drift), `EXACT-POLISH = 0.538 MB` beating `EXACT-BF16_MAIN = 0.541 MB` → **`100% PASS!`**.
+
 
 
 
