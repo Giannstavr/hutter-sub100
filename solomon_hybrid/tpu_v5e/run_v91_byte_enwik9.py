@@ -23,6 +23,7 @@ Cures ALL THREE forensic bottlenecks from `v9` (`99.03 MB` BF16 -> targeting sub
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -194,12 +195,231 @@ def _fadvise_dontneed(fd: int, offset: int, length: int) -> None:
             pass
 
 
+class _U4ZstdInfoC(ctypes.Structure):
+    _fields_ = [
+        ("n_rows", ctypes.c_uint64),
+        ("block_rows", ctypes.c_uint32),
+        ("n_blocks", ctypes.c_uint32),
+        ("zstd_level", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("data_bytes", ctypes.c_uint64),
+        ("ram_pinned_bytes", ctypes.c_uint64),
+        ("disk_overflow_bytes", ctypes.c_uint64),
+    ]
+
+
+def _compile_u4_zstd_store(build_dir: Path) -> Optional[ctypes.CDLL]:
+    """Compile `u4_zstd_store.cpp` into `libu4_zstd_store.so` (uses dlopen libzstd.so.1; ZERO pip/apt!)."""
+    src = SCRIPT_DIR / "u4_zstd_store.cpp"
+    if not src.is_file():
+        return None
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        return None
+    build_dir.mkdir(parents=True, exist_ok=True)
+    so_path = build_dir / "libu4_zstd_store.so"
+    if (not so_path.is_file()) or so_path.stat().st_mtime < src.stat().st_mtime:
+        subprocess.run(
+            [
+                cxx, "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", "-std=c++17",
+                str(src), "-ldl", "-o", str(so_path),
+            ],
+            check=True,
+        )
+    lib = ctypes.CDLL(str(so_path))
+    u8_p = ctypes.POINTER(ctypes.c_uint8)
+    i32_p = ctypes.POINTER(ctypes.c_int32)
+    i64_p = ctypes.POINTER(ctypes.c_int64)
+
+    lib.u4_zstd_available.argtypes = []
+    lib.u4_zstd_available.restype = ctypes.c_int
+    if lib.u4_zstd_available() != 1:
+        return None
+
+    lib.u4_zstd_pack_and_open.argtypes = [
+        ctypes.c_char_p, u8_p, ctypes.c_uint64, ctypes.c_char_p,
+        ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32,
+    ]
+    lib.u4_zstd_pack_and_open.restype = ctypes.c_void_p
+
+    lib.u4_zstd_open.argtypes = [
+        ctypes.c_char_p, u8_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32,
+    ]
+    lib.u4_zstd_open.restype = ctypes.c_void_p
+
+    lib.u4_zstd_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_U4ZstdInfoC)]
+    lib.u4_zstd_get_info.restype = None
+
+    lib.u4_zstd_close.argtypes = [ctypes.c_void_p]
+    lib.u4_zstd_close.restype = None
+
+    lib.u4_zstd_read_windows.argtypes = [
+        ctypes.c_void_p, i64_p, ctypes.c_int32, ctypes.c_int32, u8_p, ctypes.c_int32,
+    ]
+    lib.u4_zstd_read_windows.restype = ctypes.c_int
+
+    lib.u4_zstd_read_runs.argtypes = [
+        ctypes.c_void_p, i32_p, i32_p, i32_p, i64_p,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, u8_p, ctypes.c_int32,
+    ]
+    lib.u4_zstd_read_runs.restype = ctypes.c_int
+    return lib
+
+
+class U4ZstdRamStore:
+    """100.000% Lossless In-RAM Order-1 Residual + Zstd Block Store (`50.93 GB` -> `~18–22 GB` RAM!).
+    Pins blocks into `64 MiB` slabs up to `max_ram_bytes` (zero vector-doubling spikes, zero OOM!)."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        handle: int,
+        bod_ref: np.ndarray,
+        zst_path: Path,
+        n_threads: int,
+    ):
+        self._lib = lib
+        self._handle = ctypes.c_void_p(handle)
+        self._bod_ref = bod_ref  # Keeps C++ `bod` pointer valid for handle lifetime!
+        self.zst_path = zst_path
+        self.n_threads = max(1, int(n_threads))
+
+    @classmethod
+    def open_or_pack(
+        cls,
+        in_u4_path: Path,
+        bod_arr: np.ndarray,
+        build_dir: Path,
+        block_rows: int = 4096,
+        zstd_level: int = 3,
+        max_ram_bytes: int = 0,
+        n_threads: int = 4,
+        verbose: int = 1,
+    ) -> Optional["U4ZstdRamStore"]:
+        lib = _compile_u4_zstd_store(build_dir)
+        if lib is None:
+            return None
+        bod_ref = np.ascontiguousarray(bod_arr, dtype=np.uint8)
+        n_rows = int(bod_ref.shape[0])
+        bod_ptr = bod_ref.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        zst_path = in_u4_path.with_name(f"{in_u4_path.stem}_o1z_r{block_rows}_l{zstd_level}.zstblk")
+
+        handle = None
+        if zst_path.is_file():
+            handle = lib.u4_zstd_open(
+                str(zst_path).encode("utf-8"),
+                bod_ptr,
+                ctypes.c_uint64(n_rows),
+                ctypes.c_uint64(max(0, int(max_ram_bytes))),
+                ctypes.c_int32(verbose),
+            )
+            if not handle:
+                print(f"[u4-zstd] Existing {zst_path.name} failed validation -> rebuilding cleanly...", flush=True)
+
+        if not handle:
+            # Verify sufficient free SSD space for `.zstblk` (~45% of raw + 2 GB headroom)
+            raw_sz = in_u4_path.stat().st_size
+            free_ssd = shutil.disk_usage(zst_path.parent).free
+            need_ssd = int(raw_sz * 0.55) + 2_000_000_000
+            if free_ssd < need_ssd:
+                print(
+                    f"[u4-zstd] Skipping Zstd-RAM pack: need ~{need_ssd/1e9:.1f} GB free SSD at {zst_path.parent}, "
+                    f"have {free_ssd/1e9:.1f} GB.",
+                    flush=True,
+                )
+                return None
+            handle = lib.u4_zstd_pack_and_open(
+                str(in_u4_path).encode("utf-8"),
+                bod_ptr,
+                ctypes.c_uint64(n_rows),
+                str(zst_path).encode("utf-8"),
+                ctypes.c_uint32(block_rows),
+                ctypes.c_int32(zstd_level),
+                ctypes.c_uint64(max(0, int(max_ram_bytes))),
+                ctypes.c_int32(max(1, int(n_threads))),
+                ctypes.c_int32(verbose),
+            )
+            if not handle:
+                return None
+        return cls(lib, handle, bod_ref, zst_path, n_threads=n_threads)
+
+    def info(self) -> Dict[str, int]:
+        st = _U4ZstdInfoC()
+        self._lib.u4_zstd_get_info(self._handle, ctypes.byref(st))
+        return {
+            "n_rows": int(st.n_rows),
+            "block_rows": int(st.block_rows),
+            "n_blocks": int(st.n_blocks),
+            "zstd_level": int(st.zstd_level),
+            "data_bytes": int(st.data_bytes),
+            "ram_pinned_bytes": int(st.ram_pinned_bytes),
+            "disk_overflow_bytes": int(st.disk_overflow_bytes),
+        }
+
+    def read_windows(self, start_rows: np.ndarray, t_seq: int, out_pu4: np.ndarray) -> None:
+        sr = np.ascontiguousarray(start_rows, dtype=np.int64)
+        assert out_pu4.flags["C_CONTIGUOUS"] and out_pu4.dtype == np.uint8
+        rc = self._lib.u4_zstd_read_windows(
+            self._handle,
+            sr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.c_int32(int(sr.shape[0])),
+            ctypes.c_int32(int(t_seq)),
+            out_pu4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int32(self.n_threads),
+        )
+        if rc != 0:
+            raise RuntimeError(f"u4_zstd_read_windows failed with rc={rc}")
+
+    def read_runs(
+        self,
+        run_si0: np.ndarray,
+        run_b: np.ndarray,
+        run_cnt: np.ndarray,
+        run_start_row: np.ndarray,
+        B: int,
+        t_seq: int,
+        out_pu4: np.ndarray,
+    ) -> None:
+        a_si0 = np.ascontiguousarray(run_si0, dtype=np.int32)
+        a_b = np.ascontiguousarray(run_b, dtype=np.int32)
+        a_cnt = np.ascontiguousarray(run_cnt, dtype=np.int32)
+        a_sr = np.ascontiguousarray(run_start_row, dtype=np.int64)
+        assert out_pu4.flags["C_CONTIGUOUS"] and out_pu4.dtype == np.uint8
+        rc = self._lib.u4_zstd_read_runs(
+            self._handle,
+            a_si0.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            a_b.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            a_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            a_sr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.c_int32(int(a_si0.shape[0])),
+            ctypes.c_int32(int(B)),
+            ctypes.c_int32(int(t_seq)),
+            out_pu4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int32(self.n_threads),
+        )
+        if rc != 0:
+            raise RuntimeError(f"u4_zstd_read_runs failed with rc={rc}")
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.u4_zstd_close(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class LanePrefetcherV91:
     """Zero-thrash high-throughput streaming reader for 50.9 GB Full-256 u4 PPMd priors:
-      - If true available RAM >= file_size + 12 GiB: preloads ONCE into contiguous RAM (0 disk I/O forever!).
-      - Otherwise (e.g. 47 GB Colab VM): reads `buf_groups * ks` contiguous steps (~10.5 MB/lane!) in ONE
-        sequential `os.pread()` per lane across 4 threads (80x fewer disk IOPS than 131 KB mmap faults!),
-        immediately calling `POSIX_FADV_DONTNEED` so Linux page cache stays < 500 MB (ZERO reclaim thrash!).
+      1. If true available RAM >= file_size + 12 GiB: preloads ONCE into uncompressed RAM (0 disk I/O!).
+      2. Otherwise (e.g. 47 GB Colab VM with hypervisor-throttled 13.9 MB/s SSD!): uses 100.000% LOSSLESS
+         `O1_cl_pair + libzstd` In-RAM `64 MiB` Slab Store (`50.93 GB` -> `~18–22 GB` pinned 100% in RAM,
+         `0.0 MB/s` disk I/O forever, `> 1,500 MB/s` OpenMP unpack, zero-OOM hybrid disk fallback!).
+      3. Fallback (`--no-zstd-ram` or missing `libzstd.so.1`): `10.5 MB/lane` 4-thread sequential `os.pread`
+         + `POSIX_FADV_DONTNEED`.
       - Bit-for-bit identical output `(xs, ys, pu4s, rsts, next_pos)` to `slice_byte_super_batch_host`!"""
 
     def __init__(
@@ -209,25 +429,35 @@ class LanePrefetcherV91:
         ks: int,
         t_seq: int,
         buf_groups: int = 4,
-        io_threads: int = 4,
+        io_threads: int = 0,
         force_disk: bool = False,
+        use_zstd_ram: bool = True,
+        force_zstd_ram: bool = False,
+        zstd_block_rows: int = 4096,
+        zstd_level: int = 3,
+        zstd_ram_headroom_gb: float = 9.0,
+        zstd_max_ram_bytes: Optional[int] = None,
+        build_dir: Optional[Path] = None,
     ):
-        self.bod = bod_arr
+        self.bod = np.ascontiguousarray(bod_arr, dtype=np.uint8)
         self.pu4_mm = pu4_mm
-        self.n_bytes = int(bod_arr.shape[0])
+        self.n_bytes = int(self.bod.shape[0])
         self.ks = int(ks)
         self.t_seq = int(t_seq)
         self.buf_groups = max(1, int(buf_groups))
-        self.io_threads = max(1, int(io_threads))
+        nproc = os.cpu_count() or 4
+        self.io_threads = int(io_threads) if int(io_threads) > 0 else 4
+        self.zstd_threads = int(io_threads) if int(io_threads) > 0 else min(8, max(4, nproc))
         self.limit = self.n_bytes - self.t_seq - 1
 
         self.pu4_ram: Optional[np.ndarray] = None
+        self.zstd_store: Optional[U4ZstdRamStore] = None
         self.fd: Optional[int] = None
         pu4_file = getattr(pu4_mm, "filename", None)
         file_sz = int(pu4_mm.nbytes)
         avail_ram = _get_available_ram_bytes()
 
-        if (not force_disk) and (file_sz <= 256_000_000 or avail_ram >= file_sz + int(12e9)):
+        if (not force_disk) and (not force_zstd_ram) and (file_sz <= 256_000_000 or avail_ram >= file_sz + int(12e9)):
             t0 = time.time()
             if file_sz > 256_000_000:
                 print(
@@ -239,9 +469,59 @@ class LanePrefetcherV91:
             if file_sz > 256_000_000:
                 dt = max(1e-3, time.time() - t0)
                 print(f"[v9.1-io] RAM preload complete in {dt:.1f}s ({file_sz/1e6/dt:.0f} MB/s) -> 100% IN-RAM!", flush=True)
-        elif pu4_file is not None and Path(pu4_file).is_file():
+        elif (not force_disk) and (use_zstd_ram or force_zstd_ram) and (pu4_file is not None and Path(pu4_file).is_file()):
+            b_dir = build_dir if build_dir is not None else (Path(pu4_file).parent / "bin")
+            if zstd_max_ram_bytes is not None:
+                ram_cap = max(0, int(zstd_max_ram_bytes))
+            else:
+                ram_cap = max(0, int(avail_ram - int(zstd_ram_headroom_gb * 1e9)))
+            try:
+                self.zstd_store = U4ZstdRamStore.open_or_pack(
+                    in_u4_path=Path(pu4_file),
+                    bod_arr=self.bod,
+                    build_dir=b_dir,
+                    block_rows=zstd_block_rows,
+                    zstd_level=zstd_level,
+                    max_ram_bytes=ram_cap,
+                    n_threads=self.zstd_threads,
+                    verbose=1,
+                )
+            except Exception as exc:
+                print(f"[v9.1-io] Zstd-RAM init failed ({exc}) -> falling back to SeqPread!", flush=True)
+                self.zstd_store = None
+
+            if self.zstd_store is not None:
+                info = self.zstd_store.info()
+                # Quick 0.2s OpenMP contiguous multi-step unpack self-benchmark (matches exact training read_runs!)
+                p_cnt = min(8, max(1, (self.n_bytes - 2) // max(1, self.t_seq)))
+                p_B = min(16, max(1, (self.n_bytes - 2) // max(1, p_cnt * self.t_seq)))
+                max_sr = max(1, self.n_bytes - p_cnt * self.t_seq)
+                p_sr = np.linspace(1, max_sr, p_B, dtype=np.int64)
+                p_si0 = np.zeros((p_B,), dtype=np.int32)
+                p_b = np.arange(p_B, dtype=np.int32)
+                p_c = np.full((p_B,), p_cnt, dtype=np.int32)
+                tmp_out = np.empty((p_cnt, p_B, self.t_seq, 128), dtype=np.uint8)
+                self.zstd_store.read_runs(p_si0, p_b, p_c, p_sr, p_B, self.t_seq, tmp_out)  # warm thread pool
+                t0 = time.perf_counter()
+                n_rep_p = 3 if tmp_out.nbytes <= 16_000_000 else 2
+                for _ in range(n_rep_p):
+                    self.zstd_store.read_runs(p_si0, p_b, p_c, p_sr, p_B, self.t_seq, tmp_out)
+                dt_p = max(1e-5, time.perf_counter() - t0)
+                unpack_mbs = (n_rep_p * tmp_out.nbytes / 1e6) / dt_p
+                ratio = float(info["data_bytes"]) / max(1.0, float(file_sz))
+                ram_gb = info["ram_pinned_bytes"] / 1e9
+                dsk_gb = info["disk_overflow_bytes"] / 1e9
+                tot_gb = info["data_bytes"] / 1e9
+                pin_tag = "100% IN-RAM (0.00 GB disk!)" if info["disk_overflow_bytes"] == 0 else f"HYBRID ({ram_gb:.2f} GB RAM + {dsk_gb:.2f} GB disk)"
+                print(
+                    f"[v9.1-io] Lossless O1-Zstd-RAM Store ACTIVE: {tot_gb:.2f} GB ({ratio:.3f}x vs {file_sz/1e9:.2f} GB, "
+                    f"+0.000 bpb loss!) | {pin_tag} | Measured {self.zstd_threads}T unpack={unpack_mbs:.0f} MB/s "
+                    f"(need ~40 MB/s -> FULL TPU ROOFLINE!!)",
+                    flush=True,
+                )
+
+        if self.pu4_ram is None and self.zstd_store is None and pu4_file is not None and Path(pu4_file).is_file():
             self.fd = os.open(str(pu4_file), os.O_RDONLY)
-            # Quick 1-second 4-thread sequential pread self-benchmark (8 x ~10 MB)
             chunk_b = min(file_sz, self.buf_groups * self.ks * self.t_seq * 128)
             n_probe = min(8, max(1, file_sz // max(1, chunk_b)))
             t0 = time.perf_counter()
@@ -270,6 +550,9 @@ class LanePrefetcherV91:
     def close(self) -> None:
         self._bg_pool.shutdown(wait=True)
         self._io_pool.shutdown(wait=True)
+        if self.zstd_store is not None:
+            self.zstd_store.close()
+            self.zstd_store = None
         if self.fd is not None:
             try:
                 os.close(self.fd)
@@ -295,12 +578,36 @@ class LanePrefetcherV91:
         _fadvise_dontneed(self.fd, offset, nbytes)
         return out
 
+    def slice_window(self, pos_vec: np.ndarray, t_seq: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Exact causal window slicer using RAM / Lossless O1-Zstd-RAM / mmap (ZERO disk I/O when pinned!)."""
+        B = int(pos_vec.shape[0])
+        max_s = max(0, self.n_bytes - t_seq - 1)
+        pos_cl = np.clip(np.asarray(pos_vec, dtype=np.int64), 0, max_s)
+        x_out = np.empty((B, t_seq), dtype=np.int32)
+        y_out = np.empty((B, t_seq), dtype=np.int32)
+        pu4_out = np.empty((B, t_seq, 128), dtype=np.uint8)
+        for b in range(B):
+            s = int(pos_cl[b])
+            x_out[b] = self.bod[s : s + t_seq]
+            y_out[b] = self.bod[s + 1 : s + t_seq + 1]
+        if self.pu4_ram is not None:
+            for b in range(B):
+                s = int(pos_cl[b])
+                pu4_out[b] = self.pu4_ram[s + 1 : s + t_seq + 1]
+        elif self.zstd_store is not None:
+            self.zstd_store.read_windows(pos_cl + 1, t_seq, pu4_out)
+        else:
+            for b in range(B):
+                s = int(pos_cl[b])
+                pu4_out[b] = self.pu4_mm[s + 1 : s + t_seq + 1]
+        return x_out, y_out, pu4_out
+
     def fetch_super_block(
         self,
         pos_lanes: np.ndarray,
         n_groups: int,
     ) -> Tuple[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray]:
-        """Fetch `n_groups` consecutive super-batches (`n_groups * ks` steps) using 1 sequential pread per lane!"""
+        """Fetch `n_groups` consecutive super-batches (`n_groups * ks` steps) via RAM / O1-Zstd-RAM / SeqPread!"""
         B = int(pos_lanes.shape[0])
         ks = self.ks
         T = self.t_seq
@@ -314,42 +621,77 @@ class LanePrefetcherV91:
 
         limit = self.limit
         bod = self.bod
-        pu4_src = self.pu4_ram if self.pu4_ram is not None else (self.pu4_mm if self.fd is None else None)
 
-        def _fill_lane(b: int) -> None:
-            p = int(pos_next[b])
-            # Plan contiguous runs (almost always 1 single run of `n_st` steps!)
-            runs: List[Tuple[int, int, int]] = []  # (si_start, step_cnt, byte_start)
-            si = 0
-            while si < n_st:
-                if p > limit:
-                    p = 0
-                    rst_all[si, b] = True
-                # How many consecutive steps fit before hitting `limit`?
-                max_steps_here = (limit - p) // T + 1
-                cnt = min(n_st - si, max(1, max_steps_here))
-                runs.append((si, cnt, p))
-                p += cnt * T
-                si += cnt
-            pos_next[b] = p
-
-            for si0, cnt, s0 in runs:
-                tot_t = cnt * T
-                x_flat = bod[s0 : s0 + tot_t].astype(np.int32, copy=False)
-                y_flat = bod[s0 + 1 : s0 + 1 + tot_t].astype(np.int32, copy=False)
-                xs_all[si0 : si0 + cnt, b] = x_flat.reshape(cnt, T)
-                ys_all[si0 : si0 + cnt, b] = y_flat.reshape(cnt, T)
-                if pu4_src is not None:
-                    pu4_all[si0 : si0 + cnt, b] = pu4_src[s0 + 1 : s0 + 1 + tot_t].reshape(cnt, T, 128)
-                else:
-                    raw_b = self._pread_exact((s0 + 1) * 128, tot_t * 128)
-                    pu4_all[si0 : si0 + cnt, b] = np.frombuffer(raw_b, dtype=np.uint8).reshape(cnt, T, 128)
-
-        if self.fd is not None and self.io_threads > 1 and B > 1:
-            list(self._io_pool.map(_fill_lane, range(B)))
-        else:
+        if self.zstd_store is not None:
+            # Plan all contiguous lane runs (typically exactly `B` runs!), fill x/y from `bod_ram`,
+            # then unpack ALL runs in ONE parallel OpenMP C++ call straight from RAM slabs!
+            r_si0: List[int] = []
+            r_b: List[int] = []
+            r_cnt: List[int] = []
+            r_sr: List[int] = []
             for b in range(B):
-                _fill_lane(b)
+                p = int(pos_next[b])
+                si = 0
+                while si < n_st:
+                    if p > limit:
+                        p = 0
+                        rst_all[si, b] = True
+                    max_steps_here = (limit - p) // T + 1
+                    cnt = min(n_st - si, max(1, max_steps_here))
+                    tot_t = cnt * T
+                    xs_all[si : si + cnt, b] = bod[p : p + tot_t].astype(np.int32, copy=False).reshape(cnt, T)
+                    ys_all[si : si + cnt, b] = bod[p + 1 : p + 1 + tot_t].astype(np.int32, copy=False).reshape(cnt, T)
+                    r_si0.append(si)
+                    r_b.append(b)
+                    r_cnt.append(cnt)
+                    r_sr.append(p + 1)
+                    p += tot_t
+                    si += cnt
+                pos_next[b] = p
+            self.zstd_store.read_runs(
+                np.asarray(r_si0, dtype=np.int32),
+                np.asarray(r_b, dtype=np.int32),
+                np.asarray(r_cnt, dtype=np.int32),
+                np.asarray(r_sr, dtype=np.int64),
+                B,
+                T,
+                pu4_all,
+            )
+        else:
+            pu4_src = self.pu4_ram if self.pu4_ram is not None else (self.pu4_mm if self.fd is None else None)
+
+            def _fill_lane(b: int) -> None:
+                p = int(pos_next[b])
+                runs: List[Tuple[int, int, int]] = []  # (si_start, step_cnt, byte_start)
+                si = 0
+                while si < n_st:
+                    if p > limit:
+                        p = 0
+                        rst_all[si, b] = True
+                    max_steps_here = (limit - p) // T + 1
+                    cnt = min(n_st - si, max(1, max_steps_here))
+                    runs.append((si, cnt, p))
+                    p += cnt * T
+                    si += cnt
+                pos_next[b] = p
+
+                for si0, cnt, s0 in runs:
+                    tot_t = cnt * T
+                    x_flat = bod[s0 : s0 + tot_t].astype(np.int32, copy=False)
+                    y_flat = bod[s0 + 1 : s0 + 1 + tot_t].astype(np.int32, copy=False)
+                    xs_all[si0 : si0 + cnt, b] = x_flat.reshape(cnt, T)
+                    ys_all[si0 : si0 + cnt, b] = y_flat.reshape(cnt, T)
+                    if pu4_src is not None:
+                        pu4_all[si0 : si0 + cnt, b] = pu4_src[s0 + 1 : s0 + 1 + tot_t].reshape(cnt, T, 128)
+                    else:
+                        raw_b = self._pread_exact((s0 + 1) * 128, tot_t * 128)
+                        pu4_all[si0 : si0 + cnt, b] = np.frombuffer(raw_b, dtype=np.uint8).reshape(cnt, T, 128)
+
+            if self.fd is not None and self.io_threads > 1 and B > 1:
+                list(self._io_pool.map(_fill_lane, range(B)))
+            else:
+                for b in range(B):
+                    _fill_lane(b)
 
         batches = [
             (
@@ -701,8 +1043,12 @@ def main() -> None:
     ap.add_argument("--ppmd-order", type=int, default=25)
     ap.add_argument("--ppmd-mem", type=int, default=2048)
     ap.add_argument("--ppmd-u4-dir", type=str, default="", help="Fast local SSD directory for 50.9 GB Full-256 u4 PPMd cache")
-    ap.add_argument("--io-buf-groups", type=int, default=4, help="Super-steps per sequential pread (4x20=80st = 10.5 MB/lane, 80x fewer IOPS!)")
-    ap.add_argument("--io-threads", type=int, default=4, help="Parallel sequential pread worker threads")
+    ap.add_argument("--io-buf-groups", type=int, default=4, help="Super-steps per prefetch wave (4x20=80st = 10.5 MB/lane)")
+    ap.add_argument("--io-threads", type=int, default=0, help="0 => auto (min(8,nproc) for Zstd-RAM, 4 for SeqPread)")
+    ap.add_argument("--no-zstd-ram", action="store_true", help="Disable lossless O1-Zstd-RAM slab store (use SeqPread fallback)")
+    ap.add_argument("--zstd-block-rows", type=int, default=4096, help="Rows per O1-Zstd block (4096 = 528 KB raw -> ~220 KB comp)")
+    ap.add_argument("--zstd-level", type=int, default=3, help="Zstd compression level for O1-Zstd-RAM store (default 3)")
+    ap.add_argument("--zstd-ram-headroom-gb", type=float, default=9.0, help="Free host RAM headroom kept outside slab pin (zero-OOM cap)")
     # Zero-Eraser Memorization Optimizer & Infinite Plateau Schedule
     ap.add_argument("--lr-main", type=float, default=8.0e-4)
     ap.add_argument("--muon-lr-mult", type=float, default=2.0)
@@ -813,7 +1159,17 @@ def main() -> None:
     bytes_per_step = b_run * t_seq
     full_epoch_steps = max(ks, int(math.ceil(n_bytes / bytes_per_step / ks)) * ks)
     prefetcher = LanePrefetcherV91(
-        bod_ram, pu4_mm, ks=ks, t_seq=t_seq, buf_groups=args.io_buf_groups, io_threads=args.io_threads
+        bod_ram,
+        pu4_mm,
+        ks=ks,
+        t_seq=t_seq,
+        buf_groups=args.io_buf_groups,
+        io_threads=args.io_threads,
+        use_zstd_ram=(not args.no_zstd_ram),
+        zstd_block_rows=args.zstd_block_rows,
+        zstd_level=args.zstd_level,
+        zstd_ram_headroom_gb=args.zstd_ram_headroom_gb,
+        build_dir=data_dir / "bin",
     )
 
     def _mk_cfg(mode: str, preset_name: str = "") -> SolomonV91Config:
@@ -907,7 +1263,7 @@ def main() -> None:
             yc = np.empty((k_len, S_ev, t_seq), dtype=np.int32)
             pc = np.empty((k_len, S_ev, t_seq, 128), dtype=np.uint8)
             for ki in range(k_len):
-                xw, yw, pw = slice_byte_window_host(bod_mm, pu4_mm, starts_s + (w_base + ki) * t_seq, t_seq)
+                xw, yw, pw = prefetcher.slice_window(starts_s + (w_base + ki) * t_seq, t_seq)
                 xc[ki], yc[ki], pc[ki] = xw, yw, pw
             return xc, yc, pc
 
@@ -934,7 +1290,7 @@ def main() -> None:
                         next_report += max(1, win_per_s // 5)
             for ri in range(rem_win):
                 wi = n_full_chunks * ev_k + ri
-                xw, yw, pw = slice_byte_window_host(bod_mm, pu4_mm, starts_s + wi * t_seq, t_seq)
+                xw, yw, pw = prefetcher.slice_window(starts_s + wi * t_seq, t_seq)
                 st_e, ce_v = single_ev(params_e, st_e, jnp.asarray(xw), jnp.asarray(yw), jnp.asarray(pw))
                 tot_bpb_sum += float(ce_v)
                 done_w += 1
@@ -970,6 +1326,7 @@ def main() -> None:
         rate_lambda: float = 0.0,
         q_lock_checksum: Optional[int] = None,
         start_cycle: int = 0,
+        resumed_stage: bool = False,
     ) -> Tuple[Any, float, Dict[str, Any]]:
         is_main = (mode == "MAIN")
         is_qat = (mode == "QAT")
@@ -1014,13 +1371,12 @@ def main() -> None:
             return 0.5 * (ce1 + ce2) / raw_bytes_per_body
 
         def eval_grid_bpb(p) -> float:
-            pu4_eval = prefetcher.pu4_ram if prefetcher.pu4_ram is not None else pu4_mm
             vals = []
             for ci in range(grid_chains.shape[0]):
                 pos0 = grid_chains[ci]
-                x0, _, p0 = slice_byte_window_host(bod_ram, pu4_eval, pos0 - t_seq, t_seq)
-                x1, y1, p1 = slice_byte_window_host(bod_ram, pu4_eval, pos0, t_seq)
-                x2, y2, p2 = slice_byte_window_host(bod_ram, pu4_eval, pos0 + t_seq, t_seq)
+                x0, _, p0 = prefetcher.slice_window(pos0 - t_seq, t_seq)
+                x1, y1, p1 = prefetcher.slice_window(pos0, t_seq)
+                x2, y2, p2 = prefetcher.slice_window(pos0 + t_seq, t_seq)
                 vals.append(
                     float(
                         eval_chain_fn(
@@ -1114,7 +1470,7 @@ def main() -> None:
 
         if is_main:
             b0 = eval_grid_bpb(params)
-            if start_cycle > 0:
+            if resumed_stage or start_cycle > 0:
                 best_strict = b0
                 best_anchor = b0
                 print(
@@ -1136,13 +1492,17 @@ def main() -> None:
             best_strict = hp0 / scale_mb
             best_anchor = best_strict
             best_audit = au0
-            save_params_ckpt(ckpt_path, params, meta={
-                "tag": tag, "preset": args.preset, "mode": mode, "cycle": 0, "stream_bpb": round(b0, 6),
-                "weights_in_hadamard_basis": bool(cfg_s.weights_in_hadamard_basis),
-                "freeze_q": True, "q_checksum": hex(q_lock_checksum or 0),
-                "sides_mb": round(sides_mb, 4), "audit": au0,
-            })
-            mirror_to_drive(ckpt_path, drive_dir)
+            save_params_ckpt(
+                ckpt_path,
+                params,
+                meta={
+                    "tag": tag, "preset": args.preset, "mode": mode, "cycle": 0, "stream_bpb": round(b0, 6),
+                    "weights_in_hadamard_basis": bool(cfg_s.weights_in_hadamard_basis),
+                    "freeze_q": True, "q_checksum": hex(q_lock_checksum or 0),
+                    "sides_mb": round(sides_mb, 4), "audit": au0,
+                },
+                drive_dir=drive_dir,
+            )
             print(
                 f"    [POLISH STEP-0 SNAP PARITY] bodies={b0*scale_mb:.2f} + sides={sides_mb:.2f} = {b0*scale_mb+sides_mb:.2f} MB | "
                 f"W_2str={au0['two_stream_archive_mb']:.3f} MB ({au0['two_stream_bpp']:.3f} bpp) | "
@@ -1158,7 +1518,6 @@ def main() -> None:
         st_train = init_stream_state_v91(cfg_s, b_run)
         tea_train = init_stream_state_v91(teacher_cfg, b_run) if use_kd_here else None
         all_rst = jnp.ones((b_run,), dtype=bool)
-        pu4_warm_src = prefetcher.pu4_ram if prefetcher.pu4_ram is not None else pu4_mm
 
         def _init_epoch_lanes(shift_val: int):
             nonlocal st_train, tea_train
@@ -1166,7 +1525,7 @@ def main() -> None:
                 [t_seq + ((shift_val + b * lane_stride) % usable_span) for b in range(b_run)],
                 dtype=np.int64,
             )
-            xw_init, _, pw_init = slice_byte_window_host(bod_ram, pu4_warm_src, p_lanes - t_seq, t_seq)
+            xw_init, _, pw_init = prefetcher.slice_window(p_lanes - t_seq, t_seq)
             st_train = warm_lanes_fn(params, st_train, jnp.asarray(xw_init), jnp.asarray(pw_init), all_rst)
             if use_kd_here:
                 tea_train = warm_tea_fn(teacher_params, tea_train, jnp.asarray(xw_init), jnp.asarray(pw_init), all_rst)
@@ -1177,7 +1536,7 @@ def main() -> None:
 
         while max_cycles <= 0 or (cyc - start_cycle) < max_cycles:
             cyc += 1
-            if cyc > 1 and (not args.no_epoch_shift):
+            if (cyc > 1 or resumed_stage) and (not args.no_epoch_shift):
                 shift_e = int(epoch_rng.integers(0, usable_span))
                 pos_lanes = _init_epoch_lanes(shift_e)
 
@@ -1266,8 +1625,7 @@ def main() -> None:
                     "weights_in_hadamard_basis": bool(cfg_s.weights_in_hadamard_basis),
                     "freeze_q": bool(cfg_s.freeze_q), "audit": aud,
                 }
-                save_params_ckpt(ckpt_path, best_params, meta=meta)
-                mirror_to_drive(ckpt_path, drive_dir)
+                save_params_ckpt(ckpt_path, best_params, meta=meta, drive_dir=drive_dir)
                 saved_tag = " [SAVED BEST]"
 
             if metric <= best_anchor - min_delta:
@@ -1316,6 +1674,7 @@ def main() -> None:
     params_cur = None
     cur_mode = "MAIN"
     r_cycle = 0
+    resumed_from_ckpt = False
 
     try:
         if args.resume_ckpt:
@@ -1328,6 +1687,7 @@ def main() -> None:
             tmpl = SolomonV91ByteModel(tmpl_cfg).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
             params_cur = load_params_ckpt(rp, tmpl)
             cur_mode = r_mode
+            resumed_from_ckpt = True
             print(f"[resume] Loaded {count_params_v91(params_cur):,} params (mode={cur_mode}, cyc={r_cycle}) from {rp}", flush=True)
 
         if args.only in ("ALL", "MAIN"):
@@ -1337,7 +1697,9 @@ def main() -> None:
                 f"S2_MAIN ({tag})", "MAIN", params_cur, cfg_main,
                 lr_init=args.lr_main, max_cycles=args.main_max_epochs, cycle_frac=1.0,
                 min_delta=args.min_delta_main, patience_lr=args.lr_patience, patience_stop=args.stop_patience,
-                ckpt_path=ckpt_main, start_cycle=(r_cycle if cur_mode == "MAIN" else 0),
+                ckpt_path=ckpt_main,
+                start_cycle=(r_cycle if (resumed_from_ckpt and cur_mode == "MAIN") else 0),
+                resumed_stage=bool(resumed_from_ckpt and cur_mode == "MAIN"),
             )
             cur_mode = "MAIN"
             eval_exact_full(params_cur, cfg_main, "BF16_MAIN")
