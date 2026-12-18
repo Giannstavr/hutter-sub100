@@ -157,6 +157,215 @@ def slice_byte_super_batch_host(
     return xs, ys, pu4s, rsts, pos
 
 
+def _get_available_ram_bytes() -> int:
+    """Detect true available host RAM respecting Linux cgroup v1/v2 container limits (Colab-safe!)."""
+    avail = 0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+                break
+    except Exception:
+        pass
+    # Respect cgroup v2 (`memory.max` - `memory.current`) and v1 (`memory.limit_in_bytes` - `memory.usage_in_bytes`)
+    for lim_p, cur_p in (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    ):
+        try:
+            if lim_p.is_file() and cur_p.is_file():
+                raw_lim = lim_p.read_text().strip()
+                if raw_lim.isdigit():
+                    lim_b = int(raw_lim)
+                    cur_b = int(cur_p.read_text().strip())
+                    if 0 < lim_b < (1 << 50):  # ignore sentinel "unlimited" ~2^63
+                        cg_avail = max(0, lim_b - cur_b)
+                        avail = min(avail, cg_avail) if avail > 0 else cg_avail
+        except Exception:
+            pass
+    return avail
+
+
+def _fadvise_dontneed(fd: int, offset: int, length: int) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED") and length > 0:
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+class LanePrefetcherV91:
+    """Zero-thrash high-throughput streaming reader for 50.9 GB Full-256 u4 PPMd priors:
+      - If true available RAM >= file_size + 12 GiB: preloads ONCE into contiguous RAM (0 disk I/O forever!).
+      - Otherwise (e.g. 47 GB Colab VM): reads `buf_groups * ks` contiguous steps (~10.5 MB/lane!) in ONE
+        sequential `os.pread()` per lane across 4 threads (80x fewer disk IOPS than 131 KB mmap faults!),
+        immediately calling `POSIX_FADV_DONTNEED` so Linux page cache stays < 500 MB (ZERO reclaim thrash!).
+      - Bit-for-bit identical output `(xs, ys, pu4s, rsts, next_pos)` to `slice_byte_super_batch_host`!"""
+
+    def __init__(
+        self,
+        bod_arr: np.ndarray,
+        pu4_mm: np.ndarray,
+        ks: int,
+        t_seq: int,
+        buf_groups: int = 4,
+        io_threads: int = 4,
+        force_disk: bool = False,
+    ):
+        self.bod = bod_arr
+        self.pu4_mm = pu4_mm
+        self.n_bytes = int(bod_arr.shape[0])
+        self.ks = int(ks)
+        self.t_seq = int(t_seq)
+        self.buf_groups = max(1, int(buf_groups))
+        self.io_threads = max(1, int(io_threads))
+        self.limit = self.n_bytes - self.t_seq - 1
+
+        self.pu4_ram: Optional[np.ndarray] = None
+        self.fd: Optional[int] = None
+        pu4_file = getattr(pu4_mm, "filename", None)
+        file_sz = int(pu4_mm.nbytes)
+        avail_ram = _get_available_ram_bytes()
+
+        if (not force_disk) and (file_sz <= 256_000_000 or avail_ram >= file_sz + int(12e9)):
+            t0 = time.time()
+            if file_sz > 256_000_000:
+                print(
+                    f"[v9.1-io] Avail RAM={avail_ram/1e9:.1f} GB >= {file_sz/1e9:.2f} GB + 12 GB -> "
+                    f"preloading Full-256 u4 into RAM once for ZERO disk I/O...",
+                    flush=True,
+                )
+            self.pu4_ram = np.array(pu4_mm, dtype=np.uint8, copy=True)
+            if file_sz > 256_000_000:
+                dt = max(1e-3, time.time() - t0)
+                print(f"[v9.1-io] RAM preload complete in {dt:.1f}s ({file_sz/1e6/dt:.0f} MB/s) -> 100% IN-RAM!", flush=True)
+        elif pu4_file is not None and Path(pu4_file).is_file():
+            self.fd = os.open(str(pu4_file), os.O_RDONLY)
+            # Quick 1-second 4-thread sequential pread self-benchmark (8 x ~10 MB)
+            chunk_b = min(file_sz, self.buf_groups * self.ks * self.t_seq * 128)
+            n_probe = min(8, max(1, file_sz // max(1, chunk_b)))
+            t0 = time.perf_counter()
+            if chunk_b > 0 and n_probe > 0:
+                def _p(idx: int) -> int:
+                    off = (idx * (file_sz // n_probe)) & ~4095
+                    off = min(off, max(0, file_sz - chunk_b))
+                    buf = os.pread(self.fd, chunk_b, off)
+                    _fadvise_dontneed(self.fd, off, len(buf))
+                    return len(buf)
+                with ThreadPoolExecutor(max_workers=self.io_threads) as tp:
+                    got = sum(tp.map(_p, range(n_probe)))
+                dt_p = max(1e-4, time.perf_counter() - t0)
+                mb_s = got / 1e6 / dt_p
+            else:
+                mb_s = 0.0
+            print(
+                f"[v9.1-io] Avail RAM={avail_ram/1e9:.1f} GB (< {file_sz/1e9:.2f} GB) -> "
+                f"SeqPread ({chunk_b/1e6:.2f} MB/lane x {self.io_threads} threads + DONTNEED, {self.buf_groups*self.ks}x fewer IOPS!) | "
+                f"Measured seq disk={mb_s:.1f} MB/s (need ~40 MB/s for 21.4m/ep)",
+                flush=True,
+            )
+        self._io_pool = ThreadPoolExecutor(max_workers=self.io_threads)
+        self._bg_pool = ThreadPoolExecutor(max_workers=1)
+
+    def close(self) -> None:
+        self._bg_pool.shutdown(wait=True)
+        self._io_pool.shutdown(wait=True)
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def _pread_exact(self, offset: int, nbytes: int) -> bytes:
+        assert self.fd is not None
+        out = os.pread(self.fd, nbytes, offset)
+        if len(out) < nbytes:
+            parts = [out]
+            rem = nbytes - len(out)
+            cur = offset + len(out)
+            while rem > 0:
+                piece = os.pread(self.fd, rem, cur)
+                if not piece:
+                    raise EOFError(f"Short pread at offset={cur}, rem={rem}")
+                parts.append(piece)
+                cur += len(piece)
+                rem -= len(piece)
+            out = b"".join(parts)
+        _fadvise_dontneed(self.fd, offset, nbytes)
+        return out
+
+    def fetch_super_block(
+        self,
+        pos_lanes: np.ndarray,
+        n_groups: int,
+    ) -> Tuple[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray]:
+        """Fetch `n_groups` consecutive super-batches (`n_groups * ks` steps) using 1 sequential pread per lane!"""
+        B = int(pos_lanes.shape[0])
+        ks = self.ks
+        T = self.t_seq
+        n_st = n_groups * ks
+        pos_next = np.array(pos_lanes, dtype=np.int64, copy=True)
+
+        xs_all = np.empty((n_st, B, T), dtype=np.int32)
+        ys_all = np.empty((n_st, B, T), dtype=np.int32)
+        pu4_all = np.empty((n_st, B, T, 128), dtype=np.uint8)
+        rst_all = np.zeros((n_st, B), dtype=np.bool_)
+
+        limit = self.limit
+        bod = self.bod
+        pu4_src = self.pu4_ram if self.pu4_ram is not None else (self.pu4_mm if self.fd is None else None)
+
+        def _fill_lane(b: int) -> None:
+            p = int(pos_next[b])
+            # Plan contiguous runs (almost always 1 single run of `n_st` steps!)
+            runs: List[Tuple[int, int, int]] = []  # (si_start, step_cnt, byte_start)
+            si = 0
+            while si < n_st:
+                if p > limit:
+                    p = 0
+                    rst_all[si, b] = True
+                # How many consecutive steps fit before hitting `limit`?
+                max_steps_here = (limit - p) // T + 1
+                cnt = min(n_st - si, max(1, max_steps_here))
+                runs.append((si, cnt, p))
+                p += cnt * T
+                si += cnt
+            pos_next[b] = p
+
+            for si0, cnt, s0 in runs:
+                tot_t = cnt * T
+                x_flat = bod[s0 : s0 + tot_t].astype(np.int32, copy=False)
+                y_flat = bod[s0 + 1 : s0 + 1 + tot_t].astype(np.int32, copy=False)
+                xs_all[si0 : si0 + cnt, b] = x_flat.reshape(cnt, T)
+                ys_all[si0 : si0 + cnt, b] = y_flat.reshape(cnt, T)
+                if pu4_src is not None:
+                    pu4_all[si0 : si0 + cnt, b] = pu4_src[s0 + 1 : s0 + 1 + tot_t].reshape(cnt, T, 128)
+                else:
+                    raw_b = self._pread_exact((s0 + 1) * 128, tot_t * 128)
+                    pu4_all[si0 : si0 + cnt, b] = np.frombuffer(raw_b, dtype=np.uint8).reshape(cnt, T, 128)
+
+        if self.fd is not None and self.io_threads > 1 and B > 1:
+            list(self._io_pool.map(_fill_lane, range(B)))
+        else:
+            for b in range(B):
+                _fill_lane(b)
+
+        batches = [
+            (
+                xs_all[g * ks : (g + 1) * ks],
+                ys_all[g * ks : (g + 1) * ks],
+                pu4_all[g * ks : (g + 1) * ks],
+                rst_all[g * ks : (g + 1) * ks],
+            )
+            for g in range(n_groups)
+        ]
+        return batches, pos_next
+
+    def submit_super_block(self, pos_lanes: np.ndarray, n_groups: int):
+        return self._bg_pool.submit(self.fetch_super_block, pos_lanes, n_groups)
+
+
 # ============================================================================
 # 2. Data Prep: V21.3 Direct Bytes (NO BPE!) + Causal Full-256 u4 PPMd O25
 # ============================================================================
@@ -492,6 +701,8 @@ def main() -> None:
     ap.add_argument("--ppmd-order", type=int, default=25)
     ap.add_argument("--ppmd-mem", type=int, default=2048)
     ap.add_argument("--ppmd-u4-dir", type=str, default="", help="Fast local SSD directory for 50.9 GB Full-256 u4 PPMd cache")
+    ap.add_argument("--io-buf-groups", type=int, default=4, help="Super-steps per sequential pread (4x20=80st = 10.5 MB/lane, 80x fewer IOPS!)")
+    ap.add_argument("--io-threads", type=int, default=4, help="Parallel sequential pread worker threads")
     # Zero-Eraser Memorization Optimizer & Infinite Plateau Schedule
     ap.add_argument("--lr-main", type=float, default=8.0e-4)
     ap.add_argument("--muon-lr-mult", type=float, default=2.0)
@@ -584,7 +795,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bod_mm, pu4_mm, raw_bytes_total, bodies_bytes, sides_bytes = prepare_v91_data(args, data_dir)
-    n_bytes = int(bod_mm.shape[0])
+    bod_ram = np.array(bod_mm, dtype=np.uint8, copy=True)  # 397.86 MB -> 100% RAM-instant x/y slicing!
+    n_bytes = int(bod_ram.shape[0])
     raw_bytes_per_body = float(raw_bytes_total) / float(n_bytes)
     scale_mb = float(raw_bytes_total) / 8e6  # 125.0 MB per raw_bpb on 1 GB enwik9!
     sides_mb = float(sides_bytes) / 1e6
@@ -600,6 +812,9 @@ def main() -> None:
     ks = int(args.super_steps)
     bytes_per_step = b_run * t_seq
     full_epoch_steps = max(ks, int(math.ceil(n_bytes / bytes_per_step / ks)) * ks)
+    prefetcher = LanePrefetcherV91(
+        bod_ram, pu4_mm, ks=ks, t_seq=t_seq, buf_groups=args.io_buf_groups, io_threads=args.io_threads
+    )
 
     def _mk_cfg(mode: str, preset_name: str = "") -> SolomonV91Config:
         is_qat = (mode == "QAT")
@@ -754,6 +969,7 @@ def main() -> None:
         ckpt_path: Path,
         rate_lambda: float = 0.0,
         q_lock_checksum: Optional[int] = None,
+        start_cycle: int = 0,
     ) -> Tuple[Any, float, Dict[str, Any]]:
         is_main = (mode == "MAIN")
         is_qat = (mode == "QAT")
@@ -798,12 +1014,13 @@ def main() -> None:
             return 0.5 * (ce1 + ce2) / raw_bytes_per_body
 
         def eval_grid_bpb(p) -> float:
+            pu4_eval = prefetcher.pu4_ram if prefetcher.pu4_ram is not None else pu4_mm
             vals = []
             for ci in range(grid_chains.shape[0]):
                 pos0 = grid_chains[ci]
-                x0, _, p0 = slice_byte_window_host(bod_mm, pu4_mm, pos0 - t_seq, t_seq)
-                x1, y1, p1 = slice_byte_window_host(bod_mm, pu4_mm, pos0, t_seq)
-                x2, y2, p2 = slice_byte_window_host(bod_mm, pu4_mm, pos0 + t_seq, t_seq)
+                x0, _, p0 = slice_byte_window_host(bod_ram, pu4_eval, pos0 - t_seq, t_seq)
+                x1, y1, p1 = slice_byte_window_host(bod_ram, pu4_eval, pos0, t_seq)
+                x2, y2, p2 = slice_byte_window_host(bod_ram, pu4_eval, pos0 + t_seq, t_seq)
                 vals.append(
                     float(
                         eval_chain_fn(
@@ -892,15 +1109,25 @@ def main() -> None:
         lr_min = float(min(args.lr_min, lr_init))
         warmup_steps = min(200, max(20, cyc_steps // 10))
         global_step = 0
-        cyc = 0
+        cyc = int(start_cycle)
+        first_compile_done = False
 
         if is_main:
             b0 = eval_grid_bpb(params)
-            print(
-                f"    [STEP-0 PPMd-PRIOR IDENTITY] bodies={b0*scale_mb:.2f} MB + sides={sides_mb:.2f} MB "
-                f"= {b0*scale_mb+sides_mb:.2f} MB ({b0:.5f} raw_bpb — starts directly at PPMd O{args.ppmd_order}!)",
-                flush=True,
-            )
+            if start_cycle > 0:
+                best_strict = b0
+                best_anchor = b0
+                print(
+                    f"    [RESUME BASELINE @ CYC {start_cycle}] bodies={b0*scale_mb:.2f} MB + sides={sides_mb:.2f} MB "
+                    f"= {b0*scale_mb+sides_mb:.2f} MB ({b0:.5f} raw_bpb) — continuing from CYC {start_cycle + 1}!",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"    [STEP-0 PPMd-PRIOR IDENTITY] bodies={b0*scale_mb:.2f} MB + sides={sides_mb:.2f} MB "
+                    f"= {b0*scale_mb+sides_mb:.2f} MB ({b0:.5f} raw_bpb — starts directly at PPMd O{args.ppmd_order}!)",
+                    flush=True,
+                )
 
         if is_pol:
             b0 = eval_grid_bpb(params)
@@ -926,9 +1153,12 @@ def main() -> None:
         usable_span = max(1, n_bytes - 2 * t_seq - 4)
         lane_stride = max(1, usable_span // b_run)
         epoch_rng = np.random.default_rng(20260901)
+        for _ in range(max(0, start_cycle - 1)):
+            _ = int(epoch_rng.integers(0, usable_span))
         st_train = init_stream_state_v91(cfg_s, b_run)
         tea_train = init_stream_state_v91(teacher_cfg, b_run) if use_kd_here else None
         all_rst = jnp.ones((b_run,), dtype=bool)
+        pu4_warm_src = prefetcher.pu4_ram if prefetcher.pu4_ram is not None else pu4_mm
 
         def _init_epoch_lanes(shift_val: int):
             nonlocal st_train, tea_train
@@ -936,31 +1166,34 @@ def main() -> None:
                 [t_seq + ((shift_val + b * lane_stride) % usable_span) for b in range(b_run)],
                 dtype=np.int64,
             )
-            xw_init, _, pw_init = slice_byte_window_host(bod_mm, pu4_mm, p_lanes - t_seq, t_seq)
+            xw_init, _, pw_init = slice_byte_window_host(bod_ram, pu4_warm_src, p_lanes - t_seq, t_seq)
             st_train = warm_lanes_fn(params, st_train, jnp.asarray(xw_init), jnp.asarray(pw_init), all_rst)
             if use_kd_here:
                 tea_train = warm_tea_fn(teacher_params, tea_train, jnp.asarray(xw_init), jnp.asarray(pw_init), all_rst)
             return p_lanes
 
         pos_lanes = _init_epoch_lanes(0)
+        bg = prefetcher.buf_groups
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            while max_cycles <= 0 or cyc < max_cycles:
-                cyc += 1
-                if cyc > 1 and (not args.no_epoch_shift):
-                    shift_e = int(epoch_rng.integers(0, usable_span))
-                    pos_lanes = _init_epoch_lanes(shift_e)
+        while max_cycles <= 0 or (cyc - start_cycle) < max_cycles:
+            cyc += 1
+            if cyc > 1 and (not args.no_epoch_shift):
+                shift_e = int(epoch_rng.integers(0, usable_span))
+                pos_lanes = _init_epoch_lanes(shift_e)
 
-                t_c0 = time.time()
-                t_steady = None
-                st_steady = 0
+            t_c0 = time.time()
+            t_steady = None
+            st_steady = 0
 
-                fut = pool.submit(slice_byte_super_batch_host, bod_mm, pu4_mm, pos_lanes, ks, t_seq)
-                for si in range(n_super):
-                    xs_h, ys_h, pu4s_h, rst_h, pos_lanes = fut.result()
-                    if si + 1 < n_super:
-                        fut = pool.submit(slice_byte_super_batch_host, bod_mm, pu4_mm, pos_lanes, ks, t_seq)
+            si = 0
+            fut = prefetcher.submit_super_block(pos_lanes, min(bg, n_super))
+            while si < n_super:
+                batch_list, pos_lanes = fut.result()
+                si_after_blk = si + len(batch_list)
+                if si_after_blk < n_super:
+                    fut = prefetcher.submit_super_block(pos_lanes, min(bg, n_super - si_after_blk))
 
+                for xs_h, ys_h, pu4s_h, rst_h in batch_list:
                     eff_lr = cur_lr * min(1.0, float(global_step + ks) / float(max(1, warmup_steps)))
                     opt_state.hyperparams["lr_adam"] = jnp.asarray(eff_lr, dtype=jnp.float32)
 
@@ -969,10 +1202,11 @@ def main() -> None:
                         jnp.asarray(xs_h), jnp.asarray(ys_h), jnp.asarray(pu4s_h), jnp.asarray(rst_h),
                     )
                     global_step += ks
-                    if si == 0 and cyc == 1:
+                    if (not first_compile_done) and si == 0:
                         jax.block_until_ready(b_v)
+                        first_compile_done = True
                         print(
-                            f"    [cyc 1 st {ks:4d}/{cyc_steps}] XLA compiled+{ks} st in {time.time()-t_c0:.1f}s | "
+                            f"    [cyc {cyc:2d} st {ks:4d}/{cyc_steps}] XLA compiled+{ks} st in {time.time()-t_c0:.1f}s | "
                             f"batch={float(b_v):.4f} ({float(b_v)*scale_mb+sides_mb:.2f}M w/sides) | "
                             f"gn={float(g_v):.2f} | rate={float(r_v):.2f} | skip={int(sk_v)}",
                             flush=True,
@@ -992,75 +1226,76 @@ def main() -> None:
                                 f"rate={float(r_v):.2f} | lr={eff_lr:.2e} | {mraw_s:.2f} MrawB/s",
                                 flush=True,
                             )
+                    si += 1
 
-                if is_pol and q_lock_checksum is not None:
-                    ck_now = compute_frozen_q_checksum_v91(params)
-                    assert ck_now == q_lock_checksum, f"FATAL: Frozen-q drifted! {hex(ck_now)} != {hex(q_lock_checksum)}"
+            if is_pol and q_lock_checksum is not None:
+                ck_now = compute_frozen_q_checksum_v91(params)
+                assert ck_now == q_lock_checksum, f"FATAL: Frozen-q drifted! {hex(ck_now)} != {hex(q_lock_checksum)}"
 
-                t_ev0 = time.time()
-                val_bpb = eval_grid_bpb(params)
-                dt_ev = time.time() - t_ev0
-                dt_cyc = time.time() - t_c0
-                mraw_cyc = cyc_steps * bytes_per_step * raw_bytes_per_body / 1e6 / max(0.1, dt_cyc)
-                bod_mb = val_bpb * scale_mb
-                pay_mb = bod_mb + sides_mb
+            t_ev0 = time.time()
+            val_bpb = eval_grid_bpb(params)
+            dt_ev = time.time() - t_ev0
+            dt_cyc = time.time() - t_c0
+            mraw_cyc = cyc_steps * bytes_per_step * raw_bytes_per_body / 1e6 / max(0.1, dt_cyc)
+            bod_mb = val_bpb * scale_mb
+            pay_mb = bod_mb + sides_mb
 
-                if is_qat or is_pol:
-                    aud = audit_v91_archive_2stream(params, cfg_s)
-                    hp_est = pay_mb + 2.0 * aud["two_stream_archive_mb"] + BINARY_OVERHEAD_MB
-                    ltcb_est = pay_mb + aud["two_stream_archive_mb"] + BINARY_OVERHEAD_MB
-                    metric = hp_est / scale_mb
-                    extra = (
-                        f" | W_2str={aud['two_stream_archive_mb']:.3f}MB ({aud['two_stream_bpp']:.2f}bpp, "
-                        f"{aud['zero_sparsity_pct']:.1f}%z) | ALL-IN HP~{hp_est:.2f} LTCB~{ltcb_est:.2f}"
-                    )
-                else:
-                    aud = {}
-                    metric = val_bpb
-                    extra = f" | BF16_Pay(bod+sides)={pay_mb:.2f} MB"
-
-                saved_tag = ""
-                if metric < best_strict:
-                    best_strict = metric
-                    best_params = jax.tree_util.tree_map(lambda x: x, params)
-                    best_audit = aud
-                    meta = {
-                        "tag": tag, "preset": args.preset, "mode": mode, "cycle": cyc,
-                        "stream_bpb": round(val_bpb, 6), "bodies_mb": round(bod_mb, 3),
-                        "sides_mb": round(sides_mb, 4),
-                        "weights_in_hadamard_basis": bool(cfg_s.weights_in_hadamard_basis),
-                        "freeze_q": bool(cfg_s.freeze_q), "audit": aud,
-                    }
-                    save_params_ckpt(ckpt_path, best_params, meta=meta)
-                    mirror_to_drive(ckpt_path, drive_dir)
-                    saved_tag = " [SAVED BEST]"
-
-                if metric <= best_anchor - min_delta:
-                    best_anchor = metric
-                    no_imp = 0
-                    no_imp_lr = 0
-                    status_s = "IMPROVED (>=thr)"
-                else:
-                    no_imp += 1
-                    no_imp_lr += 1
-                    status_s = f"plateau ({no_imp}/{patience_stop})"
-
-                print(
-                    f"  * [CYC {cyc:2d} DONE in {int(dt_cyc)//60}m{int(dt_cyc)%60:02d}s | ev {dt_ev:.1f}s] "
-                    f"bod={bod_mb:.2f}M ({val_bpb:.5f}){extra} | lr={cur_lr:.2e} | "
-                    f"{mraw_cyc:.2f} MrawB/s | {status_s}{saved_tag}",
-                    flush=True,
+            if is_qat or is_pol:
+                aud = audit_v91_archive_2stream(params, cfg_s)
+                hp_est = pay_mb + 2.0 * aud["two_stream_archive_mb"] + BINARY_OVERHEAD_MB
+                ltcb_est = pay_mb + aud["two_stream_archive_mb"] + BINARY_OVERHEAD_MB
+                metric = hp_est / scale_mb
+                extra = (
+                    f" | W_2str={aud['two_stream_archive_mb']:.3f}MB ({aud['two_stream_bpp']:.2f}bpp, "
+                    f"{aud['zero_sparsity_pct']:.1f}%z) | ALL-IN HP~{hp_est:.2f} LTCB~{ltcb_est:.2f}"
                 )
+            else:
+                aud = {}
+                metric = val_bpb
+                extra = f" | BF16_Pay(bod+sides)={pay_mb:.2f} MB"
 
-                if no_imp >= patience_stop:
-                    print(f"  [EARLY STOP] {stage_name} converged cleanly at cycle {cyc}!", flush=True)
-                    break
-                if no_imp_lr >= patience_lr:
-                    new_lr = max(lr_min, cur_lr * 0.5)
-                    if new_lr < cur_lr:
-                        print(f"  [LR HALVE] {cur_lr:.2e} -> {new_lr:.2e}", flush=True)
-                        cur_lr = new_lr
-                    no_imp_lr = 0
+            saved_tag = ""
+            if metric < best_strict:
+                best_strict = metric
+                best_params = jax.tree_util.tree_map(lambda x: x, params)
+                best_audit = aud
+                meta = {
+                    "tag": tag, "preset": args.preset, "mode": mode, "cycle": cyc,
+                    "stream_bpb": round(val_bpb, 6), "bodies_mb": round(bod_mb, 3),
+                    "sides_mb": round(sides_mb, 4),
+                    "weights_in_hadamard_basis": bool(cfg_s.weights_in_hadamard_basis),
+                    "freeze_q": bool(cfg_s.freeze_q), "audit": aud,
+                }
+                save_params_ckpt(ckpt_path, best_params, meta=meta)
+                mirror_to_drive(ckpt_path, drive_dir)
+                saved_tag = " [SAVED BEST]"
+
+            if metric <= best_anchor - min_delta:
+                best_anchor = metric
+                no_imp = 0
+                no_imp_lr = 0
+                status_s = "IMPROVED (>=thr)"
+            else:
+                no_imp += 1
+                no_imp_lr += 1
+                status_s = f"plateau ({no_imp}/{patience_stop})"
+
+            print(
+                f"  * [CYC {cyc:2d} DONE in {int(dt_cyc)//60}m{int(dt_cyc)%60:02d}s | ev {dt_ev:.1f}s] "
+                f"bod={bod_mb:.2f}M ({val_bpb:.5f}){extra} | lr={cur_lr:.2e} | "
+                f"{mraw_cyc:.2f} MrawB/s | {status_s}{saved_tag}",
+                flush=True,
+            )
+
+            if no_imp >= patience_stop:
+                print(f"  [EARLY STOP] {stage_name} converged cleanly at cycle {cyc}!", flush=True)
+                break
+            if no_imp_lr >= patience_lr:
+                new_lr = max(lr_min, cur_lr * 0.5)
+                if new_lr < cur_lr:
+                    print(f"  [LR HALVE] {cur_lr:.2e} -> {new_lr:.2e}", flush=True)
+                    cur_lr = new_lr
+                no_imp_lr = 0
 
         return best_params, best_strict, best_audit
 
@@ -1080,90 +1315,95 @@ def main() -> None:
 
     params_cur = None
     cur_mode = "MAIN"
+    r_cycle = 0
 
-    if args.resume_ckpt:
-        rp = Path(args.resume_ckpt)
-        rm = rp.with_suffix(".meta.json")
-        r_meta = json.loads(rm.read_text()) if rm.exists() else {}
-        r_mode = str(r_meta.get("mode", "POLISH" if "polish" in rp.name else ("QAT" if "qat" in rp.name else "MAIN")))
-        tmpl_cfg = cfg_pol if r_mode == "POLISH" else (cfg_qat if r_mode == "QAT" else cfg_main)
-        tmpl = SolomonV91ByteModel(tmpl_cfg).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
-        params_cur = load_params_ckpt(rp, tmpl)
-        cur_mode = r_mode
-        print(f"[resume] Loaded {count_params_v91(params_cur):,} params (mode={cur_mode}) from {rp}", flush=True)
+    try:
+        if args.resume_ckpt:
+            rp = Path(args.resume_ckpt)
+            rm = rp.with_suffix(".meta.json")
+            r_meta = json.loads(rm.read_text()) if rm.exists() else {}
+            r_mode = str(r_meta.get("mode", "POLISH" if "polish" in rp.name else ("QAT" if "qat" in rp.name else "MAIN")))
+            r_cycle = int(r_meta.get("cycle", 0))
+            tmpl_cfg = cfg_pol if r_mode == "POLISH" else (cfg_qat if r_mode == "QAT" else cfg_main)
+            tmpl = SolomonV91ByteModel(tmpl_cfg).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
+            params_cur = load_params_ckpt(rp, tmpl)
+            cur_mode = r_mode
+            print(f"[resume] Loaded {count_params_v91(params_cur):,} params (mode={cur_mode}, cyc={r_cycle}) from {rp}", flush=True)
 
-    if args.only in ("ALL", "MAIN"):
-        if params_cur is None:
-            params_cur = SolomonV91ByteModel(cfg_main).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
-        params_cur, _, _ = run_stage(
-            f"S2_MAIN ({tag})", "MAIN", params_cur, cfg_main,
-            lr_init=args.lr_main, max_cycles=args.main_max_epochs, cycle_frac=1.0,
-            min_delta=args.min_delta_main, patience_lr=args.lr_patience, patience_stop=args.stop_patience,
-            ckpt_path=ckpt_main,
-        )
-        cur_mode = "MAIN"
-        eval_exact_full(params_cur, cfg_main, "BF16_MAIN")
+        if args.only in ("ALL", "MAIN"):
+            if params_cur is None:
+                params_cur = SolomonV91ByteModel(cfg_main).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
+            params_cur, _, _ = run_stage(
+                f"S2_MAIN ({tag})", "MAIN", params_cur, cfg_main,
+                lr_init=args.lr_main, max_cycles=args.main_max_epochs, cycle_frac=1.0,
+                min_delta=args.min_delta_main, patience_lr=args.lr_patience, patience_stop=args.stop_patience,
+                ckpt_path=ckpt_main, start_cycle=(r_cycle if cur_mode == "MAIN" else 0),
+            )
+            cur_mode = "MAIN"
+            eval_exact_full(params_cur, cfg_main, "BF16_MAIN")
 
-    if args.only in ("ALL", "QAT", "QAT_POLISH"):
-        assert params_cur is not None, "Need MAIN checkpoint (via --resume-ckpt or --only ALL) to run QAT!"
-        if cur_mode == "MAIN":
-            t_r = time.time()
-            params_had = transform_params_hadamard_v91(params_cur)
-            print(f"    [basis] Pre-rotated FWHT-enabled 2D matrices into clean 64x64 Hadamard basis in {time.time()-t_r:.2f}s!", flush=True)
-            tmpl_qat = SolomonV91ByteModel(cfg_qat).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
+        if args.only in ("ALL", "QAT", "QAT_POLISH"):
+            assert params_cur is not None, "Need MAIN checkpoint (via --resume-ckpt or --only ALL) to run QAT!"
+            if cur_mode == "MAIN":
+                t_r = time.time()
+                params_had = transform_params_hadamard_v91(params_cur)
+                print(f"    [basis] Pre-rotated FWHT-enabled 2D matrices into clean 64x64 Hadamard basis in {time.time()-t_r:.2f}s!", flush=True)
+                tmpl_qat = SolomonV91ByteModel(cfg_qat).init(jax.random.PRNGKey(0), dummy_x, dummy_pu4)["params"]
 
-            def _merge(t_node, s_node):
-                if isinstance(t_node, Mapping) and isinstance(s_node, Mapping):
-                    return {k: (_merge(tv, s_node[k]) if k in s_node else tv) for k, tv in t_node.items()}
-                return s_node
+                def _merge(t_node, s_node):
+                    if isinstance(t_node, Mapping) and isinstance(s_node, Mapping):
+                        return {k: (_merge(tv, s_node[k]) if k in s_node else tv) for k, tv in t_node.items()}
+                    return s_node
 
-            params_cur = _merge(tmpl_qat, params_had)
-        n_q = sum(int(x.size) for kp, x in jax.tree_util.tree_flatten_with_path(params_cur)[0] if is_quant_matrix_v91(kp, x))
-        lam_eff = (2.0 * float(n_q) / float(raw_bytes_total)) if args.rate_lambda < 0.0 else args.rate_lambda
-        params_cur, _, _ = run_stage(
-            f"S2_QAT ({tag})", "QAT", params_cur, cfg_qat,
-            lr_init=args.lr_qat, max_cycles=args.qat_max_epochs, cycle_frac=args.qat_epoch_frac,
-            min_delta=args.min_delta_qat, patience_lr=args.lr_patience, patience_stop=args.stop_patience,
-            ckpt_path=ckpt_qat, rate_lambda=lam_eff,
-        )
-        cur_mode = "QAT"
+                params_cur = _merge(tmpl_qat, params_had)
+            n_q = sum(int(x.size) for kp, x in jax.tree_util.tree_flatten_with_path(params_cur)[0] if is_quant_matrix_v91(kp, x))
+            lam_eff = (2.0 * float(n_q) / float(raw_bytes_total)) if args.rate_lambda < 0.0 else args.rate_lambda
+            params_cur, _, _ = run_stage(
+                f"S2_QAT ({tag})", "QAT", params_cur, cfg_qat,
+                lr_init=args.lr_qat, max_cycles=args.qat_max_epochs, cycle_frac=args.qat_epoch_frac,
+                min_delta=args.min_delta_qat, patience_lr=args.lr_patience, patience_stop=args.stop_patience,
+                ckpt_path=ckpt_qat, rate_lambda=lam_eff,
+            )
+            cur_mode = "QAT"
 
-    if args.only in ("ALL", "POLISH", "QAT_POLISH"):
-        assert params_cur is not None, "Need QAT checkpoint (via --resume-ckpt or --only ALL) to run POLISH!"
-        if cur_mode != "POLISH":
-            params_cur, q_cksum = snap_to_frozen_q_v91(params_cur, cfg_qat)
-            print(f"    [freeze-q] Snapped & permanently locked ALL discrete integer weights q_int (checksum={hex(q_cksum)})!", flush=True)
-        else:
-            q_cksum = compute_frozen_q_checksum_v91(params_cur)
-        params_cur, _, _ = run_stage(
-            f"S3_POLISH ({tag})", "POLISH", params_cur, cfg_pol,
-            lr_init=args.lr_polish, max_cycles=args.polish_max_cycles, cycle_frac=args.qat_epoch_frac,
-            min_delta=0.0003, patience_lr=2, patience_stop=3,
-            ckpt_path=ckpt_pol, rate_lambda=0.0, q_lock_checksum=q_cksum,
-        )
-        cur_mode = "POLISH"
+        if args.only in ("ALL", "POLISH", "QAT_POLISH"):
+            assert params_cur is not None, "Need QAT checkpoint (via --resume-ckpt or --only ALL) to run POLISH!"
+            if cur_mode != "POLISH":
+                params_cur, q_cksum = snap_to_frozen_q_v91(params_cur, cfg_qat)
+                print(f"    [freeze-q] Snapped & permanently locked ALL discrete integer weights q_int (checksum={hex(q_cksum)})!", flush=True)
+            else:
+                q_cksum = compute_frozen_q_checksum_v91(params_cur)
+            params_cur, _, _ = run_stage(
+                f"S3_POLISH ({tag})", "POLISH", params_cur, cfg_pol,
+                lr_init=args.lr_polish, max_cycles=args.polish_max_cycles, cycle_frac=args.qat_epoch_frac,
+                min_delta=0.0003, patience_lr=2, patience_stop=3,
+                ckpt_path=ckpt_pol, rate_lambda=0.0, q_lock_checksum=q_cksum,
+            )
+            cur_mode = "POLISH"
 
-    if args.only in ("ALL", "QAT", "POLISH", "QAT_POLISH", "EVAL"):
-        assert params_cur is not None, "Pass --resume-ckpt for --only EVAL!"
-        eval_cfg = cfg_pol if cur_mode == "POLISH" else (cfg_qat if cur_mode == "QAT" else cfg_main)
-        raw_bpb = eval_exact_full(params_cur, eval_cfg, cur_mode)
-        bod_mb = raw_bpb * scale_mb
-        pay_mb = bod_mb + sides_mb
-        if cur_mode in ("QAT", "POLISH"):
-            aud = audit_v91_archive_2stream(params_cur, eval_cfg)
-            w_h0 = aud["h0_archive_mb"]
-            w_2s = aud["two_stream_archive_mb"]
-            print("\n" + "=" * 120, flush=True)
-            print(f"FINAL EXACT ALL-IN HUTTER PRIZE SCORECARD | SOLOMON-HYBRID v9.1 BYTE-NATIVE ({tag} | {cur_mode})", flush=True)
-            print(f"  Neural Bodies Payload (100% exact) : {bod_mb:7.3f} MB ({raw_bpb:.5f} raw_bpb, ZERO BPE!)", flush=True)
-            print(f"  V21.3 Frozen Sides (dict + meta)   : {sides_mb:7.3f} MB (1x in archive9, ZERO hidden bytes!)", flush=True)
-            print(f"  Total Compressed Payload           : {pay_mb:7.3f} MB", flush=True)
-            print(f"  Weights (PerTensor H0 rANS)        : {w_h0:7.3f} MB ({aud['h0_bpp']:.3f} bpp, {aud['zero_sparsity_pct']:.1f}% zeros, max|q|={aud['max_abs_q']})", flush=True)
-            print(f"  Weights (2-Stream + Lehmer)        : {w_2s:7.3f} MB ({aud['two_stream_bpp']:.3f} bpp | scales={aud['col_scale_kb']}KB, 1D={aud['unquant_kb']}KB, lehmer=-{aud['lehmer_credit_kb']}KB)", flush=True)
-            print(f"  Binary Overhead (2x decompressor)  : {BINARY_OVERHEAD_MB:7.3f} MB", flush=True)
-            print(f"  ==> S_LTCB (Pay + W_2s + bin)      : {pay_mb + w_2s + BINARY_OVERHEAD_MB:7.3f} MB", flush=True)
-            print(f"  ==> S_HP   (Pay + 2*W_2s + bin)    : {pay_mb + 2.0*w_2s + BINARY_OVERHEAD_MB:7.3f} MB  [World #1 = 92.38 MB | cmix-neif 2.0 = 93.39 MB]", flush=True)
-            print("=" * 120, flush=True)
+        if args.only in ("ALL", "QAT", "POLISH", "QAT_POLISH", "EVAL"):
+            assert params_cur is not None, "Pass --resume-ckpt for --only EVAL!"
+            eval_cfg = cfg_pol if cur_mode == "POLISH" else (cfg_qat if cur_mode == "QAT" else cfg_main)
+            raw_bpb = eval_exact_full(params_cur, eval_cfg, cur_mode)
+            bod_mb = raw_bpb * scale_mb
+            pay_mb = bod_mb + sides_mb
+            if cur_mode in ("QAT", "POLISH"):
+                aud = audit_v91_archive_2stream(params_cur, eval_cfg)
+                w_h0 = aud["h0_archive_mb"]
+                w_2s = aud["two_stream_archive_mb"]
+                print("\n" + "=" * 120, flush=True)
+                print(f"FINAL EXACT ALL-IN HUTTER PRIZE SCORECARD | SOLOMON-HYBRID v9.1 BYTE-NATIVE ({tag} | {cur_mode})", flush=True)
+                print(f"  Neural Bodies Payload (100% exact) : {bod_mb:7.3f} MB ({raw_bpb:.5f} raw_bpb, ZERO BPE!)", flush=True)
+                print(f"  V21.3 Frozen Sides (dict + meta)   : {sides_mb:7.3f} MB (1x in archive9, ZERO hidden bytes!)", flush=True)
+                print(f"  Total Compressed Payload           : {pay_mb:7.3f} MB", flush=True)
+                print(f"  Weights (PerTensor H0 rANS)        : {w_h0:7.3f} MB ({aud['h0_bpp']:.3f} bpp, {aud['zero_sparsity_pct']:.1f}% zeros, max|q|={aud['max_abs_q']})", flush=True)
+                print(f"  Weights (2-Stream + Lehmer)        : {w_2s:7.3f} MB ({aud['two_stream_bpp']:.3f} bpp | scales={aud['col_scale_kb']}KB, 1D={aud['unquant_kb']}KB, lehmer=-{aud['lehmer_credit_kb']}KB)", flush=True)
+                print(f"  Binary Overhead (2x decompressor)  : {BINARY_OVERHEAD_MB:7.3f} MB", flush=True)
+                print(f"  ==> S_LTCB (Pay + W_2s + bin)      : {pay_mb + w_2s + BINARY_OVERHEAD_MB:7.3f} MB", flush=True)
+                print(f"  ==> S_HP   (Pay + 2*W_2s + bin)    : {pay_mb + 2.0*w_2s + BINARY_OVERHEAD_MB:7.3f} MB  [World #1 = 92.38 MB | cmix-neif 2.0 = 93.39 MB]", flush=True)
+                print("=" * 120, flush=True)
+    finally:
+        prefetcher.close()
 
 
 if __name__ == "__main__":
