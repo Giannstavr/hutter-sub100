@@ -240,6 +240,14 @@ Measured live on Google Colab Pro+ **TPU `v5e-1` (`TPU v5 lite`, `16.0 GB` HBM, 
   - `[V91-T8]` Online Full-256 Exact-KL KD (`7.5713 → 5.6295`) + `B12v5.4` Exact-Prior Hook (`diff = 0.0e+00`) → **`PASS`**!
 - **Full Real-Data E2E Smoke Test (`2.0 MB enwik8 → V21.3 → Full256-u4 PPMd O25 → 2-ep MAIN w/ epoch shift → Hadamard-64 → QAT → Frozen-q POLISH → Scan-Batched EXACT EVAL`):**
   - **Step-0 literally started at `1.74027 raw_bpb` (`0.44 MB` bodies — exact `PPMd O25`!)**, dropped monotonically across every stage (`1.74027 → 1.73966 → 1.73912 → 1.73898 QAT → 1.73883 POLISH`), `gn = 0.73–0.79`, `skip = 0`, `q_cksum = 0xb61f7dc3b9ca048b` bit-locked (`0.000 MB` drift), `EXACT-POLISH = 0.538 MB` beating `EXACT-BF16_MAIN = 0.541 MB` → **`100% PASS!`**.
+- **Live Colab TPU `v5e-1` `425×` VPU Unpack Speedup & Full `1 GB enwik9` Launch (`b30d1c7`):**
+  - Replacing `8.4M`-element `GRID16_LOGP_NP[q256]` dynamic gather + cross-lane interleave with **split-half `(0..127 | 128..255)` tile concat + zero-gather 2-FMA polynomial + fused `logsumexp` + `stop_gradient` `bf16` priors** slashed `unpack_ppmd_u4_to_priors` from **`~64 ms → 0.15 ms/step` (`425×` faster!)**, cutting total Full-256 prior overhead to **`1.1 ms/step` (`1.0%`)**: `v91_16L_D256` `34.31m → 21.35m/ep` (`1.61×`), `v91_16L_M768` `33.39m → 20.38m/ep` (`1.64×`), `v91_12L_D256` `28.63m → 15.64m/ep` (`1.83×`), `101.48M Teacher` (`compat_nn_remat`) `0` OOMs (`286.2 ms`), `16L + 101M Online KD` `0` OOMs (`270.5 ms`).
+  - **Live `1 GB enwik9` `Full256-u4` `PPMd O25` Extraction (`397,864,579 B`, `50.93 GB`, `31.8 min`):** `Exact256 = 3.1356 bpb (155.94 MB)` vs **`Full256-u4 = 3.1471 bpb (156.51 MB, gap = +0.57 MB)`** — recovering **`106.31 MB`** of lost prior vs `v9`'s 5-slot BPE!
+  - **Live Epoch 1 Checkpoint:** Step-0 started at **`161.44 MB`** (`158.06` bodies + `3.37` sides), halfway through Epoch 1 already **`107.51 MB`** (`-7.35 MB` ahead of `v9`'s `114.86 MB`, `gn = 0.07`, `skip = 0`, zero SSD I/O stall).
+- **Stage-4 `v9.1 + B12v5.4` Byte-Level Mixer & Bit-Exact `.b12` Codec (`b12v5_v91_bridge.cpp`, `eval_v91_b12v5_mixer.py`):**
+  - Wires `v9.1` byte-native `V=256` probabilities directly into `src/cpp/layer4/layer4_engine.cpp` (`160L AVX2 + Dual PPMd O25/O5 + 5-Table APM33 + Eugene Shelwien 2-Stage SSE + 64-bit Range Coder`, `B12V5_DICT_SPLIT=1`, **`0 B` extra weights**).
+  - Real `V21.3` E2E verification (`v91_tiny_smoke` Frozen-`q` `POLISH` checkpoint): **`32,768 B` SHA-256 encode → `.b12` → decode roundtrip `100% BIT-EXACT PASS`** (`real .b12 = 15,435 B` vs `theo = 15,415.9 B`, `+19.1 B` header/flush), `u16` quant gap `+0.000 MB`, full-file chunked `.b12` compression `0.231 → 0.201 MB` (`-0.029 MB` free gain).
+
 
 
 
