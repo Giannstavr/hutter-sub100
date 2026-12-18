@@ -120,17 +120,25 @@ def compat_nn_remat(target_cls):
     return _flax_transforms.lift_transform(_lift_ckpt, target_cls)
 
 
-def unpack_ppmd_u4_to_priors(ppmd_u4: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Zero-scatter TPU VPU unpack of `128 B/byte` packed u4 relative log-probs -> exact 256-way priors!
-    Returns `(priors_f32 [..., 256] (sum == 1.0), centered_clamped_logp [..., 256])`."""
-    lo = (ppmd_u4 & 0x0F).astype(jnp.int32)
-    hi = ((ppmd_u4 >> 4) & 0x0F).astype(jnp.int32)
-    q256 = jnp.stack([lo, hi], axis=-1).reshape(*ppmd_u4.shape[:-1], 256)
-    rel_lp = jnp.asarray(GRID16_LOGP_NP, dtype=jnp.float32)[q256]
-    priors = jax.nn.softmax(rel_lp, axis=-1)
-    clamped_lp = jnp.maximum(jnp.log(jnp.maximum(priors, 1e-6)), -12.0)
-    centered_lp = clamped_lp - jnp.mean(clamped_lp, axis=-1, keepdims=True)
-    return priors, centered_lp
+def unpack_ppmd_u4_to_priors(
+    ppmd_u4: jnp.ndarray,
+    out_dtype: jnp.dtype = jnp.float32,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Zero-gather, zero-shuffle TPU VPU unpack of split-half `128 B/byte` packed u4 -> `(priors, centered_lp)`.
+    Byte `k` (`0..127`) holds `lo = q[k]` (bytes 0..127), `hi = q[k + 128]` (bytes 128..255).
+    Uses exact 2-FMA polynomial `u * (-7.15 * u - 3.85)` (0-ULP identical to GRID16_LOGP_NP, ZERO lax.gather!),
+    fused single-pass `logsumexp`, and `stop_gradient` so XLA never differentiates or saves unpack intermediates!"""
+    lo = jax.lax.bitwise_and(ppmd_u4, jnp.uint8(0x0F))
+    hi = jax.lax.shift_right_logical(ppmd_u4, jnp.uint8(4))
+    q256 = jnp.concatenate([lo, hi], axis=-1)  # Two zero-shuffle (8, 128) TPU tiles!
+    u = q256.astype(jnp.float32) * jnp.float32(1.0 / 15.0)
+    rel_lp = u * (u * jnp.float32(-7.15) + jnp.float32(-3.85))
+    lse = jax.scipy.special.logsumexp(rel_lp, axis=-1, keepdims=True)
+    log_p = rel_lp - lse
+    priors = jnp.exp(log_p).astype(out_dtype)
+    clamped_lp = jnp.maximum(log_p, jnp.float32(-12.0))
+    centered_lp = (clamped_lp - jnp.mean(clamped_lp, axis=-1, keepdims=True)).astype(out_dtype)
+    return jax.lax.stop_gradient(priors), jax.lax.stop_gradient(centered_lp)
 
 
 @dataclass(frozen=True)
@@ -814,17 +822,17 @@ class SolomonV91ByteModel(nn.Module):
         n_layers = self.cfg.n_layers
         res_scale = 1.0 / math.sqrt(2.0 * n_layers)
 
-        # 0. Exact Full-256 PPMd O25 Unpack (zero scatter!)
+        # 0. Zero-Gather, Zero-Shuffle Full-256 PPMd O25 Unpack (2-FMA poly + fused logsumexp, stop_gradient!)
         if priors_exact_f32 is not None:
             priors_f32 = priors_exact_f32.astype(jnp.float32)
             clamped_lp = jnp.maximum(jnp.log(jnp.maximum(priors_f32, 1e-6)), -12.0)
-            centered_lp = clamped_lp - jnp.mean(clamped_lp, axis=-1, keepdims=True)
+            centered_lp = jax.lax.stop_gradient((clamped_lp - jnp.mean(clamped_lp, axis=-1, keepdims=True)).astype(dt_c))
+            priors_dt = jax.lax.stop_gradient(priors_f32.astype(dt_c))
         elif ppmd_u4 is not None:
-            priors_f32, centered_lp = unpack_ppmd_u4_to_priors(ppmd_u4)
+            priors_dt, centered_lp = unpack_ppmd_u4_to_priors(ppmd_u4, out_dtype=dt_c)
         else:
-            priors_f32 = jnp.full((B, T, V), 1.0 / float(V), dtype=jnp.float32)
-            centered_lp = jnp.zeros((B, T, V), dtype=jnp.float32)
-        priors_dt = priors_f32.astype(dt_c)
+            priors_dt = jnp.full((B, T, V), 1.0 / float(V), dtype=dt_c)
+            centered_lp = jnp.zeros((B, T, V), dtype=dt_c)
 
         # 1. Input Byte Embedding + Prior Embedding (both RMS-normed, matching cmix-neif 2.0!)
         w_bits = self.cfg.eff_w_bits
@@ -900,7 +908,7 @@ class SolomonV91ByteModel(nn.Module):
             lm_mix_w = self.param("logit_mix_w", nn.initializers.zeros, (D, 1), jnp.float32)
             head_out = jnp.matmul(h_out.astype(jnp.float32), lm_mix_w)  # [B, T, 1], zero-init!
             prior_w = jax.nn.softplus(head_out + _SOFTPLUS_INV_1)       # starts at EXACTLY 1.0000!
-            logits_final = logits_nn + prior_w * centered_lp
+            logits_final = logits_nn + prior_w * centered_lp.astype(jnp.float32)
         else:
             logits_final = logits_nn
 

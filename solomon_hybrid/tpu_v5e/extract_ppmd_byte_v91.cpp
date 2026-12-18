@@ -12,7 +12,8 @@
 //   GRID16[j] = -11.0 * (0.65 * u^2 + 0.35 * u),  u = j / 15.0  (j = 0..15)
 //   Shifted by `log(p_max)` so argmax byte ALWAYS hits j=0 (exact 0.000 nat error!)
 //   and all 16 levels cover the active dynamic range!
-//   Byte `k` (`0..127`) packs `low_nibble = q[2*k]`, `high_nibble = q[2*k + 1]`.
+//   Byte `k` (`0..127`) packs split-half `low_nibble = q[k]`, `high_nibble = q[k + 128]`
+//   for zero-shuffle TPU `(8, 128)` tile unpacking via `jnp.concatenate([lo, hi], axis=-1)`.
 //
 // Zero-Future-Leak Invariant:
 //   At byte t:
@@ -155,10 +156,10 @@ static ByteStats run_u4_extraction(
     uint8_t q_y = 15u;
     const uint8_t y = raw[t];
 
-    // Pack all 256 relative log-prob nibbles (4 comparisons/byte, ZERO std::log!)
+    // Pack all 256 relative log-prob nibbles in split-half layout (0..127 lo | 128..255 hi) for zero-shuffle TPU unpack!
     for (int k = 0; k < 128; ++k) {
-      int b0 = k * 2;
-      int b1 = b0 + 1;
+      int b0 = k;
+      int b1 = k + 128;
       uint8_t q0 = lut.quant_ratio(cur_p[b0] * inv_pmax);
       uint8_t q1 = lut.quant_ratio(cur_p[b1] * inv_pmax);
       row[k] = uint8_t(q0 | (q1 << 4));

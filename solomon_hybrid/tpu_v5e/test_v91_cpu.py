@@ -78,7 +78,7 @@ def _rand_byte_inputs(B: int, T: int, seed: int = 0):
             q256[b, t, top_b] = 0
             q256[b, t, (top_b + 1) & 255] = 2
             q256[b, t, (top_b + 7) & 255] = 4
-    packed = (q256[..., 0::2] | (q256[..., 1::2] << 4)).astype(np.uint8)
+    packed = (q256[..., :128] | (q256[..., 128:] << 4)).astype(np.uint8)
     return x, y, jnp.asarray(packed, dtype=jnp.uint8)
 
 
@@ -126,6 +126,12 @@ def test_1_presets_partitions_and_compat_remat():
 def test_2_u4_unpack_and_step0_ppmd_identity():
     x, y, pu4 = _rand_byte_inputs(2, 64, seed=10)
     priors, centered_lp = unpack_ppmd_u4_to_priors(pu4)
+    # Cross-check 2-FMA polynomial unpack against reference GRID16_LOGP_NP table!
+    q_ref = np.concatenate([np.asarray(pu4) & 0x0F, (np.asarray(pu4) >> 4) & 0x0F], axis=-1)
+    ref_rel = GRID16_LOGP_NP[q_ref]
+    ref_p = np.exp(ref_rel - np.log(np.sum(np.exp(ref_rel), axis=-1, keepdims=True)))
+    poly_err = float(np.max(np.abs(np.asarray(priors) - ref_p)))
+    assert poly_err < 1e-6, f"Polynomial unpack mismatch vs GRID16_LOGP_NP: {poly_err}"
     sum_err = float(jnp.max(jnp.abs(jnp.sum(priors, axis=-1) - 1.0)))
     mean_err = float(jnp.max(jnp.abs(jnp.mean(centered_lp, axis=-1))))
     assert sum_err < 1e-6 and mean_err < 1e-5, f"Unpack err: sum={sum_err}, mean={mean_err}"

@@ -257,10 +257,10 @@ def prepare_v91_data(
     else:
         work_bod = bod_path
 
-    # 2. Strictly Causal Full-256 Relative-Log-Prob u4 PPMd O25 (128 B/byte = 50.93 GB on enwik9!)
+    # 2. Strictly Causal Full-256 Relative-Log-Prob u4 PPMd O25 (128 B/byte split-half = 50.93 GB on enwik9!)
     pu4_dir = Path(args.ppmd_u4_dir) if args.ppmd_u4_dir else data_dir
     pu4_dir.mkdir(parents=True, exist_ok=True)
-    pu4_path = pu4_dir / f"{tag_data}_ppmdO{args.ppmd_order}_m{args.ppmd_mem}_full256_u4.bin"
+    pu4_path = pu4_dir / f"{tag_data}_ppmdO{args.ppmd_order}_m{args.ppmd_mem}_full256_u4_sh.bin"
     expected_pu4_bytes = bodies_bytes * 128
 
     if (not pu4_path.is_file()) or pu4_path.stat().st_size != expected_pu4_bytes:
@@ -277,7 +277,7 @@ def prepare_v91_data(
         ppmd_exe = _compile_ppmd_byte_v91(build_dir)
         subprocess.run([str(ppmd_exe), "--self-test"], check=True)
         print(
-            f"[v9.1-data] Extracting {bodies_bytes:,} causal 128B/byte Full-256 u4 PPMd-O{args.ppmd_order} "
+            f"[v9.1-data] Extracting {bodies_bytes:,} causal 128B/byte split-half Full-256 u4 PPMd-O{args.ppmd_order} "
             f"({args.ppmd_mem} MB) rows ({expected_pu4_bytes/1e9:.2f} GB, cached once on local SSD; "
             f"free={free_bytes/1e9:.1f} GB)...",
             flush=True,
@@ -288,7 +288,7 @@ def prepare_v91_data(
         )
     else:
         print(
-            f"[v9.1-data] Using cached {pu4_path} ({expected_pu4_bytes/1e9:.2f} GB Full-256 u4 PPMd O{args.ppmd_order}!)",
+            f"[v9.1-data] Using cached {pu4_path} ({expected_pu4_bytes/1e9:.2f} GB split-half Full-256 u4 PPMd O{args.ppmd_order}!)",
             flush=True,
         )
 
@@ -302,27 +302,53 @@ def prepare_v91_data(
 # ============================================================================
 
 def run_v91_roofline_sweep(args, profile: Dict[str, Any], dt_c) -> None:
+    from solomon_v91_byte import unpack_ppmd_u4_to_priors
+
     print("\n=== RUNNING SOLOMON-HYBRID v9.1 BYTE-NATIVE TPU/GPU ROOFLINE SWEEP (EXACT 397.86M V21.3 enwik9!) ===", flush=True)
     bytes_enwik9 = 397_864_579.0  # Verified exact V21.3 bodies.bin size for 1,000,000,000 B enwik9!
     r_raw = 1_000_000_000.0 / bytes_enwik9  # 2.51342 raw B / body byte!
     ks = min(16, max(4, args.super_steps // 2))
     rng_np = np.random.default_rng(42)
 
-    # (tag, preset, B, T, mode, remat, with_kd)
+    # Isolated micro-timing of zero-gather split-half unpack_ppmd_u4_to_priors (should be < 2 ms!)
+    try:
+        pu_test = jax.device_put(jnp.asarray(rng_np.integers(0, 256, size=(ks, 32, 1024, 128), dtype=np.uint8)))
+        @jax.jit
+        def _bench_unpack(pu_k):
+            def _b(acc, pw):
+                pr, cl = unpack_ppmd_u4_to_priors(pw, out_dtype=dt_c)
+                return acc + jnp.mean(pr.astype(jnp.float32)) + jnp.mean(cl.astype(jnp.float32)), None
+            out, _ = jax.lax.scan(_b, jnp.float32(0.0), pu_k)
+            return out
+        tu0 = time.time()
+        _bench_unpack(pu_test).block_until_ready()
+        tu_comp = time.time() - tu0
+        tu1 = time.time()
+        for _ in range(5):
+            _bench_unpack(pu_test).block_until_ready()
+        dt_u = (time.time() - tu1) / (5 * ks)
+        print(f"  [v91_UNPACK_ONLY_B32_T1K | zero-gather 2-FMA poly] comp={tu_comp:4.1f}s | {dt_u*1e3:5.2f}ms/step!", flush=True)
+        del pu_test
+    except Exception as e:
+        print(f"  [v91_UNPACK_ONLY_B32_T1K] FAILED: {str(e)[:120]}", flush=True)
+
+    # (tag, preset, B, T, mode, remat, with_kd, use_prior)
     configs = [
-        ("v91_16L_D256_B32_T1K",    "v91_16L_D256",         32, 1024, "MAIN",   False, False),
-        ("v91_16L_D256_B64_T1K",    "v91_16L_D256",         64, 1024, "MAIN",   False, False),
-        ("v91_16L_D256_B32_T2K",    "v91_16L_D256",         32, 2048, "MAIN",   False, False),
-        ("v91_16L_M768_B32_T1K",    "v91_16L_D256_M768",    32, 1024, "MAIN",   False, False),
-        ("v91_16L_M768_B64_T1K",    "v91_16L_D256_M768",    64, 1024, "MAIN",   False, False),
-        ("v91_12L_D256_B32_T1K",    "v91_12L_D256",         32, 1024, "MAIN",   False, False),
-        ("v91_16L_D256_B32_QAT",    "v91_16L_D256",         32, 1024, "QAT",    False, False),
-        ("v91_16L_D256_B32_POL",    "v91_16L_D256",         32, 1024, "POLISH", False, False),
-        ("v91_TEACHER_101M_B16",    "v91_teacher_24L_D640", 16, 1024, "MAIN",   True,  False),
-        ("v91_16L_D256+101M_KD",    "v91_16L_D256",         32, 1024, "MAIN",   False, True),
+        ("v91_16L_NOPRIOR_B32",     "v91_16L_D256",         32, 1024, "MAIN",   False, False, False),
+        ("v91_16L_D256_B32_T1K",    "v91_16L_D256",         32, 1024, "MAIN",   False, False, True),
+        ("v91_16L_D256_B64_T1K",    "v91_16L_D256",         64, 1024, "MAIN",   False, False, True),
+        ("v91_16L_D256_B32_T2K",    "v91_16L_D256",         32, 2048, "MAIN",   False, False, True),
+        ("v91_16L_M768_B32_T1K",    "v91_16L_D256_M768",    32, 1024, "MAIN",   False, False, True),
+        ("v91_16L_M768_B64_T1K",    "v91_16L_D256_M768",    64, 1024, "MAIN",   False, False, True),
+        ("v91_12L_D256_B32_T1K",    "v91_12L_D256",         32, 1024, "MAIN",   False, False, True),
+        ("v91_12L_D256_B64_T1K",    "v91_12L_D256",         64, 1024, "MAIN",   False, False, True),
+        ("v91_16L_D256_B32_QAT",    "v91_16L_D256",         32, 1024, "QAT",    False, False, True),
+        ("v91_16L_D256_B32_POL",    "v91_16L_D256",         32, 1024, "POLISH", False, False, True),
+        ("v91_TEACHER_101M_B16",    "v91_teacher_24L_D640", 16, 1024, "MAIN",   True,  False, True),
+        ("v91_16L_D256+101M_KD",    "v91_16L_D256",         32, 1024, "MAIN",   False, True,  True),
     ]
 
-    for tag, preset, bb, tt, mode, use_rem, with_kd in configs:
+    for tag, preset, bb, tt, mode, use_rem, with_kd, use_pri in configs:
         try:
             is_qat = (mode == "QAT")
             is_pol = (mode == "POLISH")
@@ -344,7 +370,7 @@ def run_v91_roofline_sweep(args, profile: Dict[str, Any], dt_c) -> None:
             st0 = init_stream_state_v91(cfg_b, bb)
             xb = jnp.asarray(rng_np.integers(0, 256, size=(bb, tt), dtype=np.uint8), dtype=jnp.int32)
             yb = jnp.asarray(rng_np.integers(0, 256, size=(bb, tt), dtype=np.uint8), dtype=jnp.int32)
-            pu4b = jnp.asarray(rng_np.integers(0, 256, size=(bb, tt, 128), dtype=np.uint8))
+            pu4b = jnp.asarray(rng_np.integers(0, 256, size=(bb, tt, 128), dtype=np.uint8)) if use_pri else None
             pr = mod.init(jax.random.PRNGKey(0), xb, pu4b, st0, yb, True)["params"]
             np_cnt = count_params_v91(pr)
             n_q_cnt = sum(int(x.size) for kp, x in jax.tree_util.tree_flatten_with_path(pr)[0] if is_quant_matrix_v91(kp, x))
@@ -373,7 +399,7 @@ def run_v91_roofline_sweep(args, profile: Dict[str, Any], dt_c) -> None:
             os_s = tx.init(pr)
             xs_k = jax.device_put(jnp.broadcast_to(xb[None], (ks, bb, tt)))
             ys_k = jax.device_put(jnp.broadcast_to(yb[None], (ks, bb, tt)))
-            pu4s_k = jax.device_put(jnp.broadcast_to(pu4b[None], (ks, bb, tt, 128)))
+            pu4s_k = jax.device_put(jnp.broadcast_to(pu4b[None], (ks, bb, tt, 128))) if use_pri else jax.device_put(jnp.zeros((ks,), dtype=jnp.uint8))
             rst_k = jax.device_put(jnp.zeros((ks, bb), dtype=bool))
             lam_b = 2.0 * n_q_cnt / 1e9
 
@@ -381,7 +407,8 @@ def run_v91_roofline_sweep(args, profile: Dict[str, Any], dt_c) -> None:
             def run_k(p, ost, sst, tp, tst, xs, ys, pu4s, rsts):
                 def body(carry, inp):
                     pp, oo, ss, ts = carry
-                    xw, yw, pw, rw = inp
+                    xw, yw, pw_raw, rw = inp
+                    pw = pw_raw if use_pri else None
                     ss = reset_stream_state_v91_where(ss, rw)
                     t_lg = None
                     if with_kd:
@@ -425,7 +452,7 @@ def run_v91_roofline_sweep(args, profile: Dict[str, Any], dt_c) -> None:
             mraw_s = kbod_s * r_raw / 1e3
             min_ep = (bytes_enwik9 / (bb * tt)) * dt_s / 60.0
             cyc_str = f" | 500MB={min_ep*0.5:4.2f}m" if (is_qat or is_pol) else "             "
-            tag_sub = " [ROCKET <12m!!]" if min_ep < 12.0 else (" [FAST <18m!]" if min_ep < 18.0 else "")
+            tag_sub = " [ROCKET <16m!!]" if min_ep < 16.0 else (" [FAST <22m!]" if min_ep < 22.0 else "")
             print(
                 f"  [{tag:23s} | {np_cnt/1e6:6.2f}M (~{est_w_mb:4.2f}MB W)] comp={t_comp:4.1f}s | {dt_s*1e3:5.1f}ms | "
                 f"{kbod_s:5.1f} kB/s = {mraw_s:4.2f} MrawB/s | 1GB={min_ep:5.2f}m{cyc_str}{tag_sub}",
@@ -472,8 +499,8 @@ def main() -> None:
     ap.add_argument("--wd-adam", type=float, default=0.0, help="0.0 => ZERO memorization erasure!")
     ap.add_argument("--wd-norm", type=float, default=0.002, help="Gentle centered RMSNorm stability toward 1.0")
     ap.add_argument("--no-muon", action="store_true")
-    ap.add_argument("--lr-qat", type=float, default=4.0e-4)
-    ap.add_argument("--lr-polish", type=float, default=3.0e-4)
+    ap.add_argument("--lr-qat", type=float, default=1.5e-4, help="1.5e-4 avoids +6 MB cycle-1 shock from converged MAIN!")
+    ap.add_argument("--lr-polish", type=float, default=2.5e-4)
     ap.add_argument("--lr-min", type=float, default=1.0e-5, help="Smoothly anneal all the way to 1e-5!")
     ap.add_argument("--main-max-epochs", type=int, default=0, help="0 => INFINITE plateau early-stopping")
     ap.add_argument("--qat-max-epochs", type=int, default=0, help="0 => INFINITE plateau early-stopping")
@@ -536,16 +563,16 @@ def main() -> None:
         print(f"[drive] Persistent Google Drive mirror ACTIVE -> {drive_dir}", flush=True)
     print("=" * 120, flush=True)
 
-    # Quick GEMM benchmark
+    # Quick GEMM benchmark (4096x4096 measures true MXU peak!)
     if profile["backend"] != "cpu":
-        a = jnp.ones((2048, 2048), dtype=dt_c)
-        b = jnp.ones((2048, 2048), dtype=dt_c)
+        a = jnp.ones((4096, 4096), dtype=dt_c)
+        b = jnp.ones((4096, 4096), dtype=dt_c)
         mm = jax.jit(lambda x, y: jnp.matmul(x, y, preferred_element_type=jnp.float32))
         mm(a, b).block_until_ready()
         t0 = time.time()
         for _ in range(10):
             mm(a, b).block_until_ready()
-        tf = 10 * (2 * 2048**3) / max(1e-6, time.time() - t0) / 1e12
+        tf = 10 * (2 * 4096**3) / max(1e-6, time.time() - t0) / 1e12
         print(f"[bench] Measured {profile['backend'].upper()} ({profile['device_kind']}) {dt_c} GEMM: {tf:.2f} TFLOP/s", flush=True)
 
     if args.bench_only:
