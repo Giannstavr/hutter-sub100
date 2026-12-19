@@ -374,22 +374,27 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
     print("\n=== RUNNING SOLOMON-HYBRID v10 TPU v5e-1 ULTIMATE-SPEED ROOFLINE SWEEP ===", flush=True)
     total_rows_1gb = int(real_bytes_ref * row_mult)
     candidates = [
-        # (name, preset, remat_mode, B, T, ga, swa_cache, pad128)
-        ("v10_D192_noRemat_B16_T2K_ga16",  "v10_16L_D192", "none",      16, 2048, 16, 1024, True),
-        ("v10_D192_noRemat_B32_T1K_ga16",  "v10_16L_D192", "none",      32, 1024, 16, 1024, True),
-        ("v10_D192_noRemat_B32_T2K_ga8",   "v10_16L_D192", "none",      32, 2048,  8, 1024, True),
-        ("v10_D192_attnRem_B32_T2K_ga8",   "v10_16L_D192", "attn_only", 32, 2048,  8, 1024, True),
-        ("v10_D192_attnRem_B64_T1K_ga8",   "v10_16L_D192", "attn_only", 64, 1024,  8, 1024, True),
-        ("v10_D192_attnRem_B64_T2K_ga4",   "v10_16L_D192", "attn_only", 64, 2048,  4, 1024, True),
-        ("v10_D192_fullRem_B64_T2K_ga4",   "v10_16L_D192", "full",      64, 2048,  4, 1024, True),
-        ("v10_D192_attnRem_B32_T2K_noPad", "v10_16L_D192", "attn_only", 32, 2048,  8, 1024, False),
-        ("v10_D192_attnRem_B32_T2K_noKV",  "v10_16L_D192", "attn_only", 32, 2048,  8,    0, True),
-        ("v10_D256_attnRem_B32_T2K_ga8",   "v10_16L_D256", "attn_only", 32, 2048,  8, 1024, True),
+        # (name, preset, remat_mode, B, T, ga, kv_c, pad128, bs_sz, p_bm, kda_impl)
+        ("D192_PALLAS_bm2_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  256, 2, "pallas"),
+        ("D192_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  256, 4, "pallas"),
+        ("D192_PALLAS_bm4_B32_T1K_bs128",  "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  128, 4, "pallas"),
+        ("D192_PALLAS_bm4_B32_T1K_noPad",  "v10_16L_D192", "none",      32, 1024, 16, 1024, False, 128, 4, "pallas"),
+        ("D192_PALLAS_bm4_B64_T1K_ga8",    "v10_16L_D192", "none",      64, 1024,  8, 1024, False, 128, 4, "pallas"),
+        ("D192_PALLAS_bm4_B64_T1K_rem",    "v10_16L_D192", "attn_only", 64, 1024,  8, 1024, True,  256, 4, "pallas"),
+        ("D192_PALLAS_bm4_B32_T2K_ga8",    "v10_16L_D192", "none",      32, 2048,  8, 1024, True,  256, 4, "pallas"),
+        ("D192_PALLAS_bm4_B32_T2K_noPad",  "v10_16L_D192", "none",      32, 2048,  8, 1024, False, 128, 4, "pallas"),
+        ("D192_PALLAS_bm4_B64_T2K_rem",    "v10_16L_D192", "attn_only", 64, 2048,  4, 1024, False, 128, 4, "pallas"),
+        ("D256_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D256", "none",      32, 1024, 16, 1024, False, 128, 4, "pallas"),
+        ("D256_PALLAS_bm4_B32_T2K_rem",    "v10_16L_D256", "attn_only", 32, 2048,  8, 1024, False, 128, 4, "pallas"),
     ]
-    for name, preset, remat, B, T, ga, kv_c, pad128 in candidates:
+    old_bm_env = os.environ.get("V10_PALLAS_KDA_BM")
+    for name, preset, remat, B, T, ga, kv_c, pad128, bs_sz, p_bm, k_impl in candidates:
         try:
+            os.environ["V10_PALLAS_KDA_BM"] = str(p_bm)
             cfg = make_v10_preset(
-                preset, remat_mode=remat, swa_cache_len=kv_c, splash_pad_head_128=pad128,
+                preset, remat_mode=remat, swa_cache_len=kv_c,
+                splash_pad_head_128=pad128, splash_block_size=bs_sz, splash_bkv_compute=bs_sz,
+                kda_impl=k_impl,
             )
             model = SolomonV10Model(cfg)
             key = jax.random.PRNGKey(0)
@@ -464,6 +469,10 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
         except Exception as exc:
             msg = str(exc).splitlines()[0][:240]
             print(f"  [{name:<31s}] FAILED: {msg}", flush=True)
+    if old_bm_env is None:
+        os.environ.pop("V10_PALLAS_KDA_BM", None)
+    else:
+        os.environ["V10_PALLAS_KDA_BM"] = old_bm_env
 
 
 # ============================================================================
@@ -805,6 +814,9 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=8, help="Micro-batches per FastMuon step (32*2048*8=512K, *16=1M!)")
     ap.add_argument("--swa-cache-len", type=int, default=1024)
     ap.add_argument("--no-splash-pad-128", action="store_true")
+    ap.add_argument("--splash-block-size", type=int, default=256)
+    ap.add_argument("--kda-impl", type=str, default="auto", choices=["auto", "pallas", "xla"])
+    ap.add_argument("--pallas-bm", type=int, default=4, help="Multi-head ILP tile for Pallas KDA kernel (1, 2, or 4)")
     ap.add_argument("--no-prompts", action="store_true", help="Ablation: disable causal syn/z3/A2 prompts (keep Match+X=2+doc_ids)")
     ap.add_argument("--max-doc-bytes", type=int, default=16384)
     ap.add_argument("--bench-only", action="store_true", help="Run live TPU v5e-1 roofline sweep and exit")
@@ -846,12 +858,14 @@ def main() -> None:
     ap.add_argument("--io-threads", type=int, default=0)
     args = ap.parse_args()
 
+    os.environ["V10_PALLAS_KDA_BM"] = str(args.pallas_bm)
     backend = jax.default_backend().upper()
     dev = jax.devices()[0]
     tag = args.tag or f"{args.preset}_{'prompt' if not args.no_prompts else 'raw'}_B{args.batch_size}_T{args.seq_len}_ga{args.grad_accum}"
     print("=" * 114, flush=True)
     print(f"SOLOMON-HYBRID v10 (EXACT cmix-neif-2.0 ARCHITECTURE + TPU v5e-1 TURBO) | JAX {jax.__version__}", flush=True)
     print(f"Hardware: {backend} ({dev.device_kind}) | Preset={args.preset} | Remat={args.remat} | B={args.batch_size} T={args.seq_len} ga={args.grad_accum} (optB={args.batch_size*args.seq_len*args.grad_accum//1024}K)", flush=True)
+    print(f"Kernels: kda={args.kda_impl} (bm={args.pallas_bm}) | splash_bs={args.splash_block_size} pad128={not args.no_splash_pad_128}", flush=True)
     print(f"Schedule: MAIN={args.main_epochs}ep ({args.lr_mode} lr={args.lr:.1e}, {args.warmup_mult}x->1x->{args.final_mult}x, wd={args.wd_muon}/{args.wd_adam}) | QAT={args.qat_epochs}ep (c1_rate_v2) | FP32={args.fp32_epochs}ep ({args.fp32_lr:.0e})", flush=True)
     print("=" * 114, flush=True)
 
@@ -961,6 +975,9 @@ def main() -> None:
         remat_mode=args.remat,
         swa_cache_len=args.swa_cache_len,
         splash_pad_head_128=(not args.no_splash_pad_128),
+        splash_block_size=args.splash_block_size,
+        splash_bkv_compute=args.splash_block_size,
+        kda_impl=args.kda_impl,
         dtype_str="bfloat16",
         quant_enabled=False,
     )
@@ -1028,6 +1045,9 @@ def main() -> None:
             remat_mode=args.qat_remat,
             swa_cache_len=args.swa_cache_len,
             splash_pad_head_128=(not args.no_splash_pad_128),
+            splash_block_size=args.splash_block_size,
+            splash_bkv_compute=args.splash_block_size,
+            kda_impl=args.kda_impl,
             dtype_str="bfloat16",
             quant_enabled=True,
         )

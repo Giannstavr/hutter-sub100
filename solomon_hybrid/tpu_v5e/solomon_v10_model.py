@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -47,6 +48,10 @@ from kda_diag_tpu_v10 import (
     causal_conv1d_silu_doc,
     fused_rmsnorm_gated_sigmoid,
     kda_diag_chunk64_xla,
+)
+from pallas_kda_diag_v10 import (
+    can_use_pallas_diag_kda,
+    kda_diag_pallas_v10,
 )
 
 # Exact constants matching `cmix-neif-2.0`
@@ -156,6 +161,7 @@ class SolomonV10Config:
     splash_bkv_compute: int = 256
     splash_fused_bwd: bool = True
     splash_pad_head_128: bool = True  # Pad d_head=64->128 inside SplashAttention for 100% Mosaic alignment!
+    kda_impl: str = "auto"            # "auto" (Pallas VMEM on TPU BF16) | "pallas" | "xla"
     kda_remat_scan: bool = False
 
     # Exact `cmix-neif-2.0` QAT / Mixed-Precision Controls
@@ -493,11 +499,25 @@ class TrueKDALayerV10(nn.Module):
         A_log = self.param("A_log", _a_log_init, (H,), jnp.float32)
         dt_bias = self.param("dt_bias", _dt_bias_init, (H * K,), jnp.float32)
 
-        o_h, S_out = kda_diag_chunk64_xla(
-            q=q, k=k, v=v, g_raw=g_raw, beta=beta, A_log=A_log, dt_bias=dt_bias,
-            doc_ids=doc_ids, S_init=S_in, prev_doc_id=prev_doc,
-            matmul_dtype=dt, remat_scan=self.cfg.kda_remat_scan,
+        use_pallas = (
+            self.cfg.kda_impl in ("auto", "pallas")
+            and self.cfg.dtype_str == "bfloat16"
+            and os.environ.get("V10_DISABLE_PALLAS_KDA", "0") != "1"
+            and can_use_pallas_diag_kda(T, K, K)
+            and (jax.default_backend() == "tpu" or self.cfg.kda_impl == "pallas")
         )
+        if use_pallas:
+            o_h, S_out = kda_diag_pallas_v10(
+                q=q, k=k, v=v, g_raw=g_raw, beta=beta, A_log=A_log, dt_bias=dt_bias,
+                doc_ids=doc_ids, S_init=S_in, prev_doc_id=prev_doc,
+                force_interpret=(jax.default_backend() != "tpu"),
+            )
+        else:
+            o_h, S_out = kda_diag_chunk64_xla(
+                q=q, k=k, v=v, g_raw=g_raw, beta=beta, A_log=A_log, dt_bias=dt_bias,
+                doc_ids=doc_ids, S_init=S_in, prev_doc_id=prev_doc,
+                matmul_dtype=dt, remat_scan=self.cfg.kda_remat_scan,
+            )
 
         # Exact FusedRMSNormGated(K, activation="sigmoid", eps=1e-5)
         norm_o = self.param("norm_o", nn.initializers.ones, (K,), jnp.float32)
@@ -565,26 +585,27 @@ def _get_splash_mqa_v10(
     return kern
 
 
-def _apply_rope_interleaved(
+def _apply_rope_neox(
     x: jnp.ndarray,            # [B, T, H, K] or [B, T, K]
     pos_in_doc: jnp.ndarray,   # [B, T] int32
     rope_base: float,
     dtype: jnp.dtype,
 ) -> jnp.ndarray:
-    """Exact `cmix-neif-2.0` (`pysrc/model.py:475-518`) per-article interleaved RoPE!"""
+    """Contiguous half-split NeoX per-article RoPE (orthogonal permutation of interleaved RoPE, zero stride-2 shuffles!)."""
     K = x.shape[-1]
-    inv_freq = 1.0 / (rope_base ** jnp.linspace(0.0, 1.0, K // 2, dtype=jnp.float32))
+    half = K // 2
+    inv_freq = 1.0 / (rope_base ** jnp.linspace(0.0, 1.0, half, dtype=jnp.float32))
     angles = pos_in_doc.astype(jnp.float32)[..., None] * inv_freq[None, None, :]  # [B, T, K/2]
     cos = jnp.cos(angles).astype(dtype)
     sin = jnp.sin(angles).astype(dtype)
     if x.ndim == 4:
         cos = cos[:, :, None, :]
         sin = sin[:, :, None, :]
-    x0 = x[..., 0::2]
-    x1 = x[..., 1::2]
+    x0 = x[..., :half]
+    x1 = x[..., half:]
     y0 = x0 * cos + x1 * sin
-    y1 = x0 * (-sin) + x1 * cos
-    return jnp.stack([y0, y1], axis=-1).reshape(x.shape)
+    y1 = x1 * cos - x0 * sin
+    return jnp.concatenate([y0, y1], axis=-1)
 
 
 class CausalSWAMQAV10(nn.Module):
@@ -654,8 +675,8 @@ class CausalSWAMQAV10(nn.Module):
             pos_q = jnp.broadcast_to(jnp.arange(T, dtype=jnp.int32)[None, :], (B, T))
         else:
             pos_q = pos_in_doc.astype(jnp.int32)
-        q = _apply_rope_interleaved(q, pos_q, self.cfg.rope_base, dt)
-        k = _apply_rope_interleaved(k, pos_q, self.cfg.rope_base, dt)
+        q = _apply_rope_neox(q, pos_q, self.cfg.rope_base, dt)
+        k = _apply_rope_neox(k, pos_q, self.cfg.rope_base, dt)
 
         # Optional INT8 Q/K/V activation quantization in QAT/FP32
         if self.cfg.quant_enabled and self.cfg.qkv_q_enabled:

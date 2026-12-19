@@ -106,6 +106,80 @@ def test_1_kda_exactness_and_grad():
     print(f"[PASS 1] KDA Per-Channel Chunk-64: err_o={err_o:.2e}, err_S={err_s:.2e}, cross_doc_leak={leak_after:.1e}")
 
 
+def test_1b_pallas_kda_diag():
+    from pallas_kda_diag_v10 import kda_diag_pallas_v10
+
+    rng = np.random.default_rng(777)
+    B, T, H, K = 2, 256, 3, 64
+    q = (rng.standard_normal((B, T, H, K)) * 0.5).astype(np.float32)
+    k = (rng.standard_normal((B, T, H, K)) * 0.5).astype(np.float32)
+    v = (rng.standard_normal((B, T, H, K)) * 0.5).astype(np.float32)
+    g_raw = (rng.standard_normal((B, T, H, K)) * 0.5).astype(np.float32)
+    g_raw[:, 12:18, 0, :12] = 8.0
+    beta = (1.0 / (1.0 + np.exp(-rng.standard_normal((B, T, H))))).astype(np.float32)
+    A_log = np.log(rng.uniform(1.0, 16.0, size=(H,))).astype(np.float32)
+    dt = np.exp(rng.uniform(math.log(0.001), math.log(0.1), size=(H * K,))).clip(1e-4)
+    dt_bias = (dt + np.log(-np.expm1(-dt))).astype(np.float32)
+    doc_ids = np.zeros((B, T), dtype=np.int32)
+    for s, e, did in [(0, 8, 10), (8, 9, 11), (9, 32, 12), (32, 64, 13), (64, 127, 14), (127, 130, 15), (130, 256, 16)]:
+        doc_ids[0, s:e] = did
+    doc_ids[1, :100] = 20
+    doc_ids[1, 100:] = 21
+    S_init = (rng.standard_normal((B, H, K, K)) * 0.1).astype(np.float32)
+    prev_doc = np.array([10, 99], dtype=np.int32)
+
+    o_ref, S_ref = kda_diag_recurrent_ref_np(q, k, v, g_raw, beta, A_log, dt_bias, doc_ids, S_init, prev_doc)
+    o_pal, S_pal = kda_diag_pallas_v10(
+        jnp.array(q), jnp.array(k), jnp.array(v), jnp.array(g_raw), jnp.array(beta),
+        jnp.array(A_log), jnp.array(dt_bias), jnp.array(doc_ids), jnp.array(S_init), jnp.array(prev_doc),
+        force_interpret=True,
+    )
+    err_o = float(np.max(np.abs(np.asarray(o_pal) - o_ref)))
+    err_s = float(np.max(np.abs(np.asarray(S_pal) - S_ref)))
+    assert err_o < 2e-3 and err_s < 1e-2, f"Pallas KDA fwd drift: o={err_o}, S={err_s}"
+
+    v_mut = v.copy()
+    v_mut[0, 32:64] += 50.0
+    o_mut, _ = kda_diag_pallas_v10(
+        jnp.array(q), jnp.array(k), jnp.array(v_mut), jnp.array(g_raw), jnp.array(beta),
+        jnp.array(A_log), jnp.array(dt_bias), jnp.array(doc_ids), jnp.array(S_init), jnp.array(prev_doc),
+        force_interpret=True,
+    )
+    leak = float(np.max(np.abs(np.asarray(o_mut)[0, 64:] - np.asarray(o_pal)[0, 64:])))
+    assert leak == 0.0, f"Pallas cross-doc leak: {leak}"
+
+    o1, s1 = kda_diag_pallas_v10(
+        jnp.array(q[:, :128]), jnp.array(k[:, :128]), jnp.array(v[:, :128]), jnp.array(g_raw[:, :128]),
+        jnp.array(beta[:, :128]), jnp.array(A_log), jnp.array(dt_bias), jnp.array(doc_ids[:, :128]),
+        jnp.array(S_init), jnp.array(prev_doc), force_interpret=True,
+    )
+    o2, s2 = kda_diag_pallas_v10(
+        jnp.array(q[:, 128:]), jnp.array(k[:, 128:]), jnp.array(v[:, 128:]), jnp.array(g_raw[:, 128:]),
+        jnp.array(beta[:, 128:]), jnp.array(A_log), jnp.array(dt_bias), jnp.array(doc_ids[:, 128:]),
+        s1, jnp.array(doc_ids[:, 127]), force_interpret=True,
+    )
+    st_err = float(np.max(np.abs(np.concatenate([np.asarray(o1), np.asarray(o2)], axis=1) - np.asarray(o_pal))))
+    assert st_err == 0.0, f"Pallas 2-win stream err: {st_err}"
+
+    w_o = rng.standard_normal(o_ref.shape).astype(np.float32)
+    w_s = rng.standard_normal(S_ref.shape).astype(np.float32)
+    args = (jnp.array(q), jnp.array(k), jnp.array(v), jnp.array(g_raw), jnp.array(beta), jnp.array(A_log), jnp.array(dt_bias), jnp.array(S_init))
+    def _loss(fn, **kw):
+        def _f(q_, k_, v_, g_, b_, al_, dtb_, s0_):
+            o_, sf_ = fn(q_, k_, v_, g_, b_, al_, dtb_, jnp.array(doc_ids), s0_, jnp.array(prev_doc), **kw)
+            return jnp.sum(o_.astype(jnp.float32) * w_o) + jnp.sum(sf_.astype(jnp.float32) * w_s)
+        return _f
+    gx = jax.grad(_loss(kda_diag_chunk64_xla, matmul_dtype=jnp.float32), argnums=tuple(range(8)))(*args)
+    gp = jax.grad(_loss(kda_diag_pallas_v10, force_interpret=True), argnums=tuple(range(8)))(*args)
+    min_cos = min(
+        float(np.dot(np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()) /
+              (np.linalg.norm(np.asarray(a, np.float64)) * np.linalg.norm(np.asarray(b, np.float64)) + 1e-30))
+        for a, b in zip(gp, gx)
+    )
+    assert min_cos > 0.999, f"Pallas grad cosine too low: {min_cos}"
+    print(f"[PASS 1B] Pallas KDA-DIAG (interpret=True): err_o={err_o:.2e}, err_S={err_s:.2e}, leak={leak:.1e}, stream={st_err:.1e}, min_grad_cos={min_cos:.6f}")
+
+
 def test_2_attnres_unnormalized_values():
     rng = np.random.default_rng(202)
     K_blk, B, T, D = 5, 2, 16, 64
@@ -347,12 +421,13 @@ def test_6_cpp_causal_and_u4_zstd_indexed():
 
 def main():
     test_1_kda_exactness_and_grad()
+    test_1b_pallas_kda_diag()
     test_2_attnres_unnormalized_values()
     test_3_model_param_count_causality_and_streaming()
     test_4_fastmuon_and_lr_schedule()
     test_5_fisher_c1_rate_qat_and_fp32_polish()
     test_6_cpp_causal_and_u4_zstd_indexed()
-    print("\nALL 6 SOLOMON-HYBRID v10 VERIFICATION SUITES PASSED 100%!")
+    print("\nALL 7 SOLOMON-HYBRID v10 VERIFICATION SUITES PASSED 100%!")
 
 
 if __name__ == "__main__":

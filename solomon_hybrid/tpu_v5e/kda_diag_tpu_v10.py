@@ -97,28 +97,31 @@ def causal_conv1d_silu_doc(
         prev_d = prev_d.astype(jnp.int32)
 
     x_cat = jnp.concatenate([prev_x, x], axis=1)  # [B, T+3, C]
-    w_t = weight.astype(jnp.float32)  # [C, 4]
+    w_t = weight.astype(dt)  # [C, 4]
+    z = jnp.zeros((), dtype=dt)
 
     if doc_ids is not None:
         d_cur = doc_ids.astype(jnp.int32)
         d_cat = jnp.concatenate([prev_d, d_cur], axis=1)  # [B, T+3]
-        acc = jnp.zeros((B, T, C), dtype=jnp.float32)
-        for j in range(4):
-            # j=0 -> oldest (t-3 -> slice 0:T), j=3 -> newest (t -> slice 3:T+3)
-            seg_x = x_cat[:, j : j + T, :].astype(jnp.float32)
-            same = (d_cat[:, j : j + T] == d_cur)[..., None]
-            acc = acc + jnp.where(same, seg_x * w_t[None, None, :, j], 0.0)
+        # Tap j=3 is the current token t (always same doc -> no mask/slice needed!).
+        acc = x * w_t[None, None, :, 3]
+        s2 = (d_cat[:, 2 : T + 2] == d_cur)[..., None]
+        s1 = (d_cat[:, 1 : T + 1] == d_cur)[..., None]
+        s0 = (d_cat[:, 0:T] == d_cur)[..., None]
+        acc = acc + jnp.where(s2, x_cat[:, 2 : T + 2, :], z) * w_t[None, None, :, 2]
+        acc = acc + jnp.where(s1, x_cat[:, 1 : T + 1, :], z) * w_t[None, None, :, 1]
+        acc = acc + jnp.where(s0, x_cat[:, 0:T, :], z) * w_t[None, None, :, 0]
         new_d = d_cat[:, -3:]
     else:
         acc = (
-            x_cat[:, 0:T, :].astype(jnp.float32) * w_t[None, None, :, 0]
-            + x_cat[:, 1 : T + 1, :].astype(jnp.float32) * w_t[None, None, :, 1]
-            + x_cat[:, 2 : T + 2, :].astype(jnp.float32) * w_t[None, None, :, 2]
-            + x_cat[:, 3 : T + 3, :].astype(jnp.float32) * w_t[None, None, :, 3]
+            x_cat[:, 0:T, :] * w_t[None, None, :, 0]
+            + x_cat[:, 1 : T + 1, :] * w_t[None, None, :, 1]
+            + x_cat[:, 2 : T + 2, :] * w_t[None, None, :, 2]
+            + x * w_t[None, None, :, 3]
         )
         new_d = prev_d
 
-    y = (acc * jax.nn.sigmoid(acc)).astype(dt)
+    y = jax.nn.silu(acc).astype(dt)
     if return_state:
         return y, (x_cat[:, -3:, :], new_d)
     return y

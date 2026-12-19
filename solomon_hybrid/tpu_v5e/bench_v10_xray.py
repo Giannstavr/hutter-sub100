@@ -230,10 +230,33 @@ def main():
             return jnp.mean(h.astype(jnp.float32))
         return jax.value_and_grad(_loss)(p_in)
 
-    _bench(f"B1_{NSWA}L_SWA_Splash_pad128_SegIds", sec_b_swa, (swa_p, x0, tok_i, doc_i, pos_i), n_rep, toks)
+    _bench(f"B1_{NSWA}L_SWA_Splash_bs256_pad128", sec_b_swa, (swa_p, x0, tok_i, doc_i, pos_i), n_rep, toks)
+    if not args.tiny and jax.default_backend() == "tpu":
+        for bs_lbl, bs_sz, bkv_c, pd128 in [
+            ("bs128_pad128", 128, 128, True),
+            ("bs128_noPad",  128, 128, False),
+            ("bs256_noPad",  256, 256, False),
+        ]:
+            cfg_s = make_v10_preset(
+                preset, remat_mode="none", swa_cache_len=1024,
+                splash_block_size=bs_sz, splash_bkv_compute=bkv_c, splash_pad_head_128=pd128,
+            )
+            sm = CausalSWAMQAV10(cfg_s, layer_idx=3, return_state=False)
+            sp_ = sm.init(jax.random.PRNGKey(0), x0, tok_i, doc_ids=doc_i, pos_in_doc=pos_i)
 
-    # 3. Section C: 12L KDA Surgical Isolation!
-    print(f"\n--- SECTION C: {NKDA}L TRUE PER-CHANNEL KDA ISOLATION (FWD+BWD) ---", flush=True)
+            @jax.jit
+            def _sec_b_var(p_in, xx, ti, dd, pd, _sm=sm):
+                def _loss(pp):
+                    h = xx
+                    for _ in range(NSWA):
+                        h = h + _sm.apply(pp, unit_rms_norm(h), ti, doc_ids=dd, pos_in_doc=pd)
+                    return jnp.mean(h.astype(jnp.float32))
+                return jax.value_and_grad(_loss)(p_in)
+
+            _bench(f"B_{NSWA}L_SWA_{bs_lbl}", _sec_b_var, (sp_, x0, tok_i, doc_i, pos_i), n_rep, toks)
+
+    # 3. Section C: 12L KDA Surgical Isolation (ZERO CSE — every layer gets distinct chained input!)
+    print(f"\n--- SECTION C: {NKDA}L TRUE PER-CHANNEL KDA ISOLATION (FWD+BWD, NO CSE) ---", flush=True)
     q_k = jnp.ones((B, T, H, K), dt) * 0.1
     k_k = jnp.ones((B, T, H, K), dt) * 0.1
     v_k = jnp.ones((B, T, H, K), dt) * 0.1
@@ -263,16 +286,30 @@ def main():
             return jnp.mean(oo.astype(jnp.float32))
         return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4))(q, k, v, g, b)
 
-    @jax.jit
-    def sec_c_kda_nodoc(q, k, v, g, b, al, db, s):
-        def _loss(qi, ki, vi, gi, bi):
-            oo = vi
-            for _ in range(NKDA):
-                oo, _ = kda_diag_chunk64_xla(qi, ki, oo, gi, bi, al, db, doc_ids=None, S_init=s, matmul_dtype=dt)
-            return jnp.mean(oo.astype(jnp.float32))
-        return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4))(q, k, v, g, b)
+    # C_NEW: Exact v10 Per-Channel Diagonal-Decay Mosaic TPU Pallas VMEM kernel (chained across 12 layers -> ZERO CSE!)
+    if K == 64 and T % 128 == 0:
+        from pallas_kda_diag_v10 import kda_diag_pallas_v10
+        for bm_try in ((1,) if args.tiny else (2, 4)):
+            if (B * H) % bm_try != 0:
+                continue
+            def _make_pallas_bench(bm_v):
+                @jax.jit
+                def _fn(q, k, v, g, b, al, db, dd, s):
+                    os.environ["V10_PALLAS_KDA_BM"] = str(bm_v)
+                    def _loss(qi, ki, vi, gi, bi):
+                        oo = vi
+                        for li in range(NKDA):
+                            # Chain `oo` + distinct `gi` shift so XLA CANNOT CSE across layers!
+                            oo, _ = kda_diag_pallas_v10(
+                                qi, ki, oo, gi + jnp.asarray(li * 1e-4, dt), bi, al, db,
+                                doc_ids=dd, S_init=s, force_interpret=(jax.default_backend() != "tpu"),
+                            )
+                        return jnp.mean(oo.astype(jnp.float32))
+                    return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4))(q, k, v, g, b)
+                return _fn
+            _bench(f"C_PALLAS_DIAG_{NKDA}L_bm{bm_try}_NO_CSE", _make_pallas_bench(bm_try), (q_k, k_k, v_k, g_k, b_k, A_log, dt_b, doc_i, S0), n_rep, toks)
 
-    # C4: Dyadic-64 vs simple single-step chunk-32/16 (test pure matrix cost!)
+    # C4: Dyadic-64 & inv64 (chained per-layer -> ZERO CSE!)
     @jax.jit
     def sec_c_dyadic_only(q, k, g, al, db):
         NC = T // 64
@@ -282,8 +319,8 @@ def main():
             qm = qi.reshape(M, 64, K).astype(jnp.float32)
             km = ki.reshape(M, 64, K).astype(jnp.float32)
             gm = jnp.cumsum(kda_per_channel_gate(gi, al, db).reshape(M, 64, K), axis=1)
-            for _ in range(NKDA):
-                a, b_m = _dyadic_intra_chunk_64(qm, km, gm, dt)
+            for li in range(NKDA):
+                a, b_m = _dyadic_intra_chunk_64(qm + li * 1e-4, km, gm, dt)
                 tot = tot + jnp.mean(a) + jnp.mean(b_m)
             return tot
         return jax.value_and_grad(_loss, argnums=(0, 1, 2))(q, k, g)
@@ -291,14 +328,13 @@ def main():
     @jax.jit
     def sec_c_inv64_only(L_in):
         def _loss(ll):
-            tot = jnp.float32(0.0)
+            iv = ll
             for _ in range(NKDA):
-                iv = _invert_unit_lower_tri_batched(ll, dt)
-                tot = tot + jnp.mean(iv)
-            return tot
+                iv = _invert_unit_lower_tri_batched(iv * 0.01, dt)
+            return jnp.mean(iv)
         return jax.value_and_grad(_loss)(L_in)
 
-    # C5: Fast Pallas-VMEM Scalar/Per-Head KDA reference ceiling (v9.1 kernel!)
+    # C0: Fast Pallas-VMEM Scalar/Per-Head KDA reference ceiling (v9.1 kernel, chained -> ZERO CSE!)
     if not args.tiny and jax.default_backend() == "tpu":
         try:
             from src.lm.pallas_kda_tpu import kda_pallas_vmem_packed
@@ -311,70 +347,21 @@ def main():
             def sec_c_v91_pallas(qp, gm, bm, sp):
                 def _loss(q_i, g_i, b_i):
                     o_acc = jnp.float32(0.0)
-                    for _ in range(NKDA):
-                        oo, _ = kda_pallas_vmem_packed(q_i, g_i, b_i, sp, B=B, H=H, fuse_l2_norm=True)
+                    for li in range(NKDA):
+                        oo, _ = kda_pallas_vmem_packed(q_i, g_i - li * 1e-4, b_i, sp, B=B, H=H, fuse_l2_norm=True)
                         o_acc = o_acc + jnp.mean(oo.astype(jnp.float32))
                     return o_acc
                 return jax.value_and_grad(_loss, argnums=(0, 1, 2))(qp, gm, bm)
 
-            _bench(f"C0_REF_v91_Pallas_VMEM_{NKDA}L_H{H}_K128", sec_c_v91_pallas, (qkv_p, g_mt, b_mt, S_p), n_rep, toks)
+            _bench(f"C0_REF_v91_Pallas_VMEM_{NKDA}L_NO_CSE", sec_c_v91_pallas, (qkv_p, g_mt, b_mt, S_p), n_rep, toks)
         except Exception as exc:
             print(f"  [C0_REF_v91_Pallas_VMEM] skipped: {exc}", flush=True)
 
-    # C6: Pure Chunk-16 Naive Per-Channel KDA (NO dyadic tree, NO 5D diff, 4-step inv!)
-    @jax.jit
-    def sec_c_chunk16_xla(q, k, v, g, b, al, db, s):
-        C = 16
-        NC = T // C
-        M = B * NC * H
-        idx = jnp.arange(C)
-        tril = idx[:, None] >= idx[None, :]
-        stril = idx[:, None] > idx[None, :]
-        def _loss(qi, ki, vi, gi, bi):
-            qn = l2_norm_raw_eps(qi) * (K ** -0.5)
-            kn = l2_norm_raw_eps(ki)
-            gf = kda_per_channel_gate(gi, al, db)
-            tot = jnp.float32(0.0)
-            for _ in range(NKDA):
-                qc = jnp.transpose(qn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M, C, K)
-                kc = jnp.transpose(kn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M, C, K)
-                vc = jnp.transpose(vi.astype(jnp.float32).reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M, C, K)
-                gc = jnp.transpose(gf.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M, C, K)
-                bc = jnp.transpose(bi.reshape(B, NC, C, H), (0, 1, 3, 2)).reshape(M, C)
-                G = jnp.cumsum(gc, axis=1)
-                diff = jnp.minimum(G[:, :, None, :] - G[:, None, :, :], 0.0)
-                e = jnp.where(tril[None, :, :, None], jnp.exp(diff), 0.0)
-                ke = e * kc[:, None, :, :]
-                M_in = jnp.sum(qc[:, :, None, :] * ke, axis=-1)
-                L = jnp.where(stril[None, :, :], jnp.sum(kc[:, :, None, :] * ke, axis=-1) * bc[:, :, None], 0.0)
-                # 4-step doubling inverse on 16x16!
-                A_inv = _invert_unit_lower_tri_batched(L, dt)
-                UW = jnp.einsum("mij,mjk->mik", A_inv.astype(dt), jnp.concatenate([(vc * bc[:, :, None]).astype(dt), (kc * jnp.exp(G) * bc[:, :, None]).astype(dt)], axis=-1), preferred_element_type=jnp.float32)
-                U0 = UW[:, :, :K].astype(dt).reshape(B, NC, H, C, K)
-                W = UW[:, :, K:].astype(dt).reshape(B, NC, H, C, K)
-                G_end = G[:, -1:, :]
-                e_end = jnp.exp(G_end[:, 0, :]).reshape(B, NC, H, K)
-                Ke = (kc * jnp.exp(jnp.minimum(G_end - G, 0.0))).astype(dt).reshape(B, NC, H, C, K)
-                Qd = (qc * jnp.exp(G)).astype(dt).reshape(B, NC, H, C, K)
-                def _st(S_c, inp):
-                    u0, wc, kec, ee = inp
-                    Sm = S_c.astype(dt)
-                    Rc = (u0.astype(jnp.float32) - jnp.einsum("bhck,bhkv->bhcv", wc, Sm, preferred_element_type=jnp.float32)).astype(dt)
-                    Sn = S_c * ee[:, :, :, None] + jnp.einsum("bhck,bhcv->bhkv", kec, Rc, preferred_element_type=jnp.float32)
-                    return Sn, (Sm, Rc)
-                _, (Sa, Ra) = jax.lax.scan(_st, s, (jnp.swapaxes(U0,0,1), jnp.swapaxes(W,0,1), jnp.swapaxes(Ke,0,1), jnp.swapaxes(e_end,0,1)))
-                Oo = jnp.einsum("bnhck,bnhkv->bnhcv", Qd, jnp.swapaxes(Sa,0,1), preferred_element_type=jnp.float32) + jnp.einsum("bnhcd,bnhdv->bnhcv", M_in.astype(dt).reshape(B,NC,H,C,C), jnp.swapaxes(Ra,0,1), preferred_element_type=jnp.float32)
-                tot = tot + jnp.mean(Oo)
-            return tot
-        return jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4))(q, k, v, g, b)
-
-    _bench(f"C1_{NKDA}L_causal_conv4_doc", sec_c_conv, (qkv_k, cw, doc_i), n_rep, toks)
-    _bench(f"C2_{NKDA}L_kda_chunk64_WITH_doc_ids", sec_c_kda_doc, (q_k, k_k, v_k, g_k, b_k, A_log, dt_b, doc_i, S0), n_rep, toks)
-    _bench(f"C3_{NKDA}L_kda_chunk64_NO_doc_ids", sec_c_kda_nodoc, (q_k, k_k, v_k, g_k, b_k, A_log, dt_b, S0), n_rep, toks)
-    _bench(f"C4a_{NKDA}L_dyadic64_only", sec_c_dyadic_only, (q_k, k_k, g_k, A_log, dt_b), n_rep, toks)
+    _bench(f"C1_{NKDA}L_causal_conv4_doc_BF16", sec_c_conv, (qkv_k, cw, doc_i), n_rep, toks)
+    _bench(f"C2_{NKDA}L_kda_chunk64_XLA_doc", sec_c_kda_doc, (q_k, k_k, v_k, g_k, b_k, A_log, dt_b, doc_i, S0), n_rep, toks)
+    _bench(f"C4a_{NKDA}L_dyadic64_NO_CSE", sec_c_dyadic_only, (q_k, k_k, g_k, A_log, dt_b), n_rep, toks)
     L_dummy = jnp.tril(jnp.ones((B * (T // 64) * H, 64, 64), jnp.float32) * 0.01, k=-1)
-    _bench(f"C4b_{NKDA}L_inv64_only", sec_c_inv64_only, (L_dummy,), n_rep, toks)
-    _bench(f"C5_{NKDA}L_kda_chunk16_NO_dyadic", sec_c_chunk16_xla, (q_k, k_k, v_k, g_k, b_k, A_log, dt_b, S0), n_rep, toks)
+    _bench(f"C4b_{NKDA}L_inv64_NO_CSE", sec_c_inv64_only, (L_dummy,), n_rep, toks)
 
     # 4. Section D: Unpack u4 + ZPaketEmbedding + unemb + CE
     print("\n--- SECTION D: UNPACK u4 + ZPAKET EMB + UNEMB + CE (FWD+BWD) ---", flush=True)
