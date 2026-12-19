@@ -149,6 +149,111 @@ def main():
         _bench(f"B_bwd_kernel_{NL}L_bm{bm}_NO_CSE", _bbwd, (qkv, Gp, vec, d8, sa_d, dO_d, dSf_d), n_rep, B * T)
         _bench(f"ALL_kda_v2_{NL}L_bm{bm}_FWD_BWD", _bfull, (q, k, v, g_raw, beta, A_log, dt_b, doc_ids, S0), n_rep, B * T)
 
+    # Isolate the exact 48.5ms gap between (P1+P2+F+B = 41.8ms) and ALL_kda_v2 (90.4ms)!
+    print("\n--- OUTER-GLUE & HBM ISOLATION (PINPOINTING THE 48.5ms GAP) ---", flush=True)
+    bm_iso = 1 if use_interp else 4
+    if M % bm_iso == 0:
+        op_iso = pk._get_diag_op(Nc, bm_iso, scale_k, use_interp)
+
+        @jax.jit
+        def t1_trans_pad_only(qi, ki, vi):
+            def _l(q_, k_, v_):
+                oo = v_
+                for _ in range(NL):
+                    def _tm(x):
+                        t = jnp.transpose(x.reshape(B, Nc, 128, H, 64), (0, 3, 1, 2, 4)).reshape(M, Nc, 128, 64)
+                        return jnp.pad(t, ((0, 0), (0, 0), (0, 0), (0, 64))).astype(jnp.bfloat16)
+                    qkv_ = jnp.concatenate([_tm(q_), _tm(k_), _tm(oo)], axis=2)
+                    oo = jnp.transpose(qkv_[:, :, 256:384, :64].reshape(B, H, Nc, 128, 64), (0, 2, 3, 1, 4)).reshape(B, T, H, 64)
+                return jnp.mean(oo.astype(jnp.float32))
+            return jax.value_and_grad(_l, argnums=(0, 1, 2))(qi, ki, vi)
+
+        @jax.jit
+        def t2_gate_and_trans_only(gi, al, db):
+            def _l(g_):
+                acc = jnp.float32(0.0)
+                for li in range(NL):
+                    gf = kda_per_channel_gate(g_ + jnp.asarray(li * 1e-4, dt), al, db)
+                    gm = jnp.transpose(gf.reshape(B, Nc, 128, H, 64), (0, 3, 1, 2, 4)).reshape(M, Nc, 128, 64)
+                    acc = acc + jnp.mean(gm)
+                return acc
+            return jax.value_and_grad(_l)(gi)
+
+        @jax.jit
+        def t3_prepacked_op_only(qkv_i, g_i, b_i, s_i, Gp_i, v_i, d8_i, r_i):
+            def _l(qk, gm, bm_, s0_):
+                cur = qk
+                acc = jnp.float32(0.0)
+                for li in range(NL):
+                    o_, sf_ = op_iso(cur, gm - li * 1e-4, bm_, s0_, jax.lax.stop_gradient(Gp_i - li * 1e-4), jax.lax.stop_gradient(v_i), jax.lax.stop_gradient(d8_i), jax.lax.stop_gradient(r_i))
+                    cur = jnp.concatenate([qk[:, :, :256, :], o_], axis=2)
+                    acc = acc + jnp.mean(sf_)
+                return jnp.mean(cur.astype(jnp.float32)) + acc
+            return jax.value_and_grad(_l, argnums=(0, 1, 2, 3))(qkv_i, g_i, b_i, s_i)
+
+        @jax.jit
+        def t4_prepacked_with_pack(qkv_i, g_i, b_i, d_i, s_i):
+            def _l(qk, gm, bm_, s0_):
+                cur = qk
+                acc = jnp.float32(0.0)
+                for li in range(NL):
+                    Gp_, v_, d8_, r_ = pk._pack_diag_slim(gm - li * 1e-4, bm_, d_i, None)
+                    o_, sf_ = op_iso(cur, gm - li * 1e-4, bm_, s0_, jax.lax.stop_gradient(Gp_), jax.lax.stop_gradient(v_), jax.lax.stop_gradient(d8_), jax.lax.stop_gradient(r_))
+                    cur = jnp.concatenate([qk[:, :, :256, :], o_], axis=2)
+                    acc = acc + jnp.mean(sf_)
+                return jnp.mean(cur.astype(jnp.float32)) + acc
+            return jax.value_and_grad(_l, argnums=(0, 1, 2, 3))(qkv_i, g_i, b_i, s_i)
+
+        @jax.jit
+        def t5_all_v2_nodoc(qi, ki, vi, gi, bi, al, db, s_):
+            os.environ["V10_PALLAS_KDA_BM"] = str(bm_iso)
+            def _l(q_, k_, v_, g_, b_):
+                oo = v_
+                for li in range(NL):
+                    oo, _ = pk.kda_diag_pallas_v10(
+                        q_, k_, oo, g_ + jnp.asarray(li * 1e-4, dt), b_, al, db,
+                        doc_ids=None, S_init=s_, force_interpret=use_interp,
+                    )
+                return jnp.mean(oo.astype(jnp.float32))
+            return jax.value_and_grad(_l, argnums=(0, 1, 2, 3, 4))(qi, ki, vi, gi, bi)
+
+        # Also test if Mosaic TPU v5e-1 accepts (bm, None, 128, 64) BlockSpec directly (zero pad!)
+        if not args.tiny and jax.default_backend() == "tpu":
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            def _k64(x_ref, y_ref):
+                y_ref[...] = x_ref[...]
+            @jax.jit
+            def _test_64(x64):
+                return pl.pallas_call(
+                    _k64,
+                    out_shape=jax.ShapeDtypeStruct((M, Nc, 128, 64), jnp.bfloat16),
+                    grid=(M // bm_iso, Nc),
+                    in_specs=(pl.BlockSpec((bm_iso, None, 128, 64), lambda m, c: (m, c, 0, 0)),),
+                    out_specs=pl.BlockSpec((bm_iso, None, 128, 64), lambda m, c: (m, c, 0, 0)),
+                    compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+                )(x64)
+            _bench("T0_BlockSpec_128x64_support", _test_64, (jnp.zeros((M, Nc, 128, 64), jnp.bfloat16),), 2, B * T)
+
+        _bench(f"T1_trans_pad_slice_{NL}L_FWD_BWD", t1_trans_pad_only, (q, k, v), n_rep, B * T)
+        _bench(f"T2_gate_and_trans_{NL}L_FWD_BWD", t2_gate_and_trans_only, (g_raw, A_log, dt_b), n_rep, B * T)
+        _bench(f"T3_prepacked_op_NO_PACK_{NL}L_bm{bm_iso}", t3_prepacked_op_only, (qkv, g_mnc, b_mnc, s0_128, Gp, vec, d8, rst), n_rep, B * T)
+        _bench(f"T4_prepacked_WITH_PACK_{NL}L_bm{bm_iso}", t4_prepacked_with_pack, (qkv, g_mnc, b_mnc, d_mnc, s0_128), n_rep, B * T)
+        _bench(f"T5_ALL_v2_doc_None_{NL}L_bm{bm_iso}", t5_all_v2_nodoc, (q, k, v, g_raw, beta, A_log, dt_b, S0), n_rep, B * T)
+
+        # T6: Pack vector into single (8, 128) fp32 tile (no jnp.repeat!) + measure speed vs P1!
+        @jax.jit
+        def t6_pack_no_repeat(gm, bm_, dm):
+            acc = jnp.float32(0.0)
+            for li in range(NL):
+                G_ = pk._seg_cumsum_128_fp32(gm - li * 1e-4, rst)
+                e_end_128 = jnp.pad(jnp.exp(jnp.minimum(G_[:, :, -1, :], 0.0)), ((0, 0), (0, 0), (0, 64)))
+                z_ = jnp.zeros_like(e_end_128)
+                v8 = jnp.stack([bm_, e_end_128, z_, z_, z_, jax.lax.bitcast_convert_type(dm, jnp.float32), z_, z_], axis=2)
+                acc = acc + jnp.sum(G_[:, :, 0, 0]) + jnp.sum(v8[:, :, 0, 0])
+            return acc
+        _bench(f"T6_pack_NO_PAD_NO_REPEAT_{NL}L", t6_pack_no_repeat, (g_mnc, b_mnc, d_mnc), n_rep, B * T)
+
     if not args.tiny and jax.default_backend() == "tpu":
         try:
             from src.lm.pallas_kda_tpu import kda_pallas_vmem_packed
