@@ -375,12 +375,15 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
     total_rows_1gb = int(real_bytes_ref * row_mult)
     candidates = [
         # (name, preset, remat_mode, B, T, ga, swa_cache, pad128)
+        ("v10_D192_noRemat_B16_T2K_ga16",  "v10_16L_D192", "none",      16, 2048, 16, 1024, True),
+        ("v10_D192_noRemat_B32_T1K_ga16",  "v10_16L_D192", "none",      32, 1024, 16, 1024, True),
         ("v10_D192_noRemat_B32_T2K_ga8",   "v10_16L_D192", "none",      32, 2048,  8, 1024, True),
-        ("v10_D192_noRemat_B64_T1K_ga8",   "v10_16L_D192", "none",      64, 1024,  8, 1024, True),
-        ("v10_D192_noRemat_B64_T2K_ga4",   "v10_16L_D192", "none",      64, 2048,  4, 1024, True),
-        ("v10_D192_attnRem_B64_T2K_ga8",   "v10_16L_D192", "attn_only", 64, 2048,  8, 1024, True),
-        ("v10_D192_noRemat_B32_T2K_noPad", "v10_16L_D192", "none",      32, 2048,  8, 1024, False),
-        ("v10_D192_noRemat_B32_T2K_noKV",  "v10_16L_D192", "none",      32, 2048,  8,    0, True),
+        ("v10_D192_attnRem_B32_T2K_ga8",   "v10_16L_D192", "attn_only", 32, 2048,  8, 1024, True),
+        ("v10_D192_attnRem_B64_T1K_ga8",   "v10_16L_D192", "attn_only", 64, 1024,  8, 1024, True),
+        ("v10_D192_attnRem_B64_T2K_ga4",   "v10_16L_D192", "attn_only", 64, 2048,  4, 1024, True),
+        ("v10_D192_fullRem_B64_T2K_ga4",   "v10_16L_D192", "full",      64, 2048,  4, 1024, True),
+        ("v10_D192_attnRem_B32_T2K_noPad", "v10_16L_D192", "attn_only", 32, 2048,  8, 1024, False),
+        ("v10_D192_attnRem_B32_T2K_noKV",  "v10_16L_D192", "attn_only", 32, 2048,  8,    0, True),
         ("v10_D256_attnRem_B32_T2K_ga8",   "v10_16L_D256", "attn_only", 32, 2048,  8, 1024, True),
     ]
     for name, preset, remat, B, T, ga, kv_c, pad128 in candidates:
@@ -390,12 +393,12 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
             )
             model = SolomonV10Model(cfg)
             key = jax.random.PRNGKey(0)
-            tok0 = jnp.zeros((B, T), jnp.int32)
-            pu40 = jnp.zeros((B, T, 128), jnp.uint8)
-            d0 = jnp.zeros((B, T), jnp.int32)
-            p0 = jnp.broadcast_to(jnp.arange(T, dtype=jnp.int32)[None, :], (B, T))
-            m0 = jnp.ones((B, T), jnp.uint8)
-            params = model.init(key, tok0, pu40, tok0, tok0, tok0, d0, d0, p0, tok0, m0)
+            # Tiny (1, 128) init avoids allocating full B*T init scratch buffers on HBM!
+            z_i = jnp.zeros((1, 128), jnp.int32)
+            u_i = jnp.zeros((1, 128, 128), jnp.uint8)
+            p_i = jnp.arange(128, dtype=jnp.int32)[None, :]
+            m_i = jnp.ones((1, 128), jnp.uint8)
+            params = model.init(key, z_i, u_i, z_i, z_i, z_i, z_i, z_i, p_i, z_i, m_i)
             n_p = count_params_v10(params)
             tx = build_v10_optimizer(params, lr=5e-4, wd_muon=0.1, wd_adam=0.01)
             opt_st = tx.init(params)
@@ -459,7 +462,7 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
             )
             del params, opt_st, st0, mb_dummy
         except Exception as exc:
-            msg = str(exc).splitlines()[0][:100]
+            msg = str(exc).splitlines()[0][:240]
             print(f"  [{name:<31s}] FAILED: {msg}", flush=True)
 
 

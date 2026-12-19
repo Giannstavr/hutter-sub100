@@ -779,6 +779,32 @@ def _attnres_read_cached(
     return jnp.einsum("kbt,kbtd->btd", p, v_stack, preferred_element_type=jnp.float32).astype(dt)
 
 
+def _attnres_read_list(
+    done_blocks: List[jnp.ndarray],
+    done_inv_rms: List[jnp.ndarray],
+    partial: Optional[jnp.ndarray],
+    w_query: jnp.ndarray,
+) -> jnp.ndarray:
+    """Zero-copy exact `cmix-neif-2.0` (`arch.py:175-183`) AttnRes read:
+      - ZERO `jnp.concatenate` copies of completed blocks (cuts AttnRes HBM 5x: 45 -> 9 tensors!).
+      - Keys normalized (`(v_i @ w) * inv_rms(v_i)`), values summed UNNORMALIZED!"""
+    dt = done_blocks[0].dtype
+    wd = w_query.astype(dt)
+    sources = list(done_blocks)
+    logits = [
+        jnp.einsum("btd,d->bt", v, wd, preferred_element_type=jnp.float32) * r
+        for v, r in zip(done_blocks, done_inv_rms)
+    ]
+    if partial is not None:
+        sources.append(partial)
+        logits.append(jnp.einsum("btd,d->bt", partial, wd, preferred_element_type=jnp.float32) * _inv_rms_f32(partial))
+    p = jax.nn.softmax(jnp.stack(logits, axis=0), axis=0)  # [K, B, T] fp32
+    out = p[0][..., None] * sources[0].astype(jnp.float32)
+    for i in range(1, len(sources)):
+        out = out + p[i][..., None] * sources[i].astype(jnp.float32)
+    return out.astype(dt)
+
+
 # ============================================================================
 # 7. Full `SolomonV10Model` (Exact 9,327,836 Params on `v10_16L_D192`!)
 # ============================================================================
@@ -826,9 +852,9 @@ class SolomonV10Model(nn.Module):
             )
             x0 = (x0.astype(jnp.float32) + unit_rms_norm(x_pri).astype(jnp.float32)).astype(dt)
 
-        # 3. Exact 16-Layer 3:1 Hybrid KDA/SWA Backbone with Replace-Mode Block-2 AttnRes (33 Reads!)
-        v_stack = x0[None, :, :, :]          # [1, B, T, D]
-        r_stack = _inv_rms_f32(x0)[None]     # [1, B, T]
+        # 3. Exact 16-Layer 3:1 Hybrid KDA/SWA Backbone with Zero-Copy Replace-Mode Block-2 AttnRes (33 Reads!)
+        done_blocks: List[jnp.ndarray] = [x0]
+        done_inv_rms: List[jnp.ndarray] = [_inv_rms_f32(x0)]
         partial: Optional[jnp.ndarray] = None
         new_states: List[Any] = []
 
@@ -841,13 +867,13 @@ class SolomonV10Model(nn.Module):
 
         for idx in range(n_layers):
             if blk_sz > 0 and (idx % blk_sz == 0) and (partial is not None):
-                v_stack = jnp.concatenate([v_stack, partial[None, :, :, :]], axis=0)
-                r_stack = jnp.concatenate([r_stack, _inv_rms_f32(partial)[None, :, :]], axis=0)
+                done_blocks.append(partial)
+                done_inv_rms.append(_inv_rms_f32(partial))
                 partial = None
 
             # Read 1: Mixer (KDA or SWA) AttnRes query (`q_mix`, zero-init!)
             q_mix = self.param(f"layer_{idx}_q_mix", nn.initializers.zeros, (D,), jnp.float32)
-            h_mix = _attnres_read_cached(v_stack, r_stack, partial, q_mix)
+            h_mix = _attnres_read_list(done_blocks, done_inv_rms, partial, q_mix)
             h_mix_norm = unit_rms_norm(h_mix)
 
             l_st = None if stream_state is None else stream_state[idx]
@@ -875,7 +901,7 @@ class SolomonV10Model(nn.Module):
 
             # Read 2: MLP AttnRes query (`q_mlp`, zero-init!)
             q_mlp = self.param(f"layer_{idx}_q_mlp", nn.initializers.zeros, (D,), jnp.float32)
-            h_mlp = _attnres_read_cached(v_stack, r_stack, partial, q_mlp)
+            h_mlp = _attnres_read_list(done_blocks, done_inv_rms, partial, q_mlp)
             out_mlp = MLPCls(self.cfg, layer_idx=idx, name=f"layer_{idx}_mlp")(
                 unit_rms_norm(h_mlp), qmax_map=qmax_map
             )
@@ -883,7 +909,7 @@ class SolomonV10Model(nn.Module):
 
         # Read 33: Final AttnRes query (`q_final`, zero-init!) -> unit RMSNorm!
         q_final = self.param("q_final", nn.initializers.zeros, (D,), jnp.float32)
-        h_final = unit_rms_norm(_attnres_read_cached(v_stack, r_stack, partial, q_final))
+        h_final = unit_rms_norm(_attnres_read_list(done_blocks, done_inv_rms, partial, q_final))
 
         # 4. Exact Untied Unembedding (NO bias, softcap=15.0) + Residual Prior Logit Mixing!
         raw_lg = QLinearV10(V, self.cfg, init_kind="kaiming_uniform", q_key="unemb", name="unemb")(

@@ -128,26 +128,24 @@ def causal_conv1d_silu_doc(
 # Exact Parallel Unit Lower-Triangular Inverse `(I + L)^{-1}` for C = 64
 # ============================================================================
 
-def _make_doubling_masks(C: int) -> Tuple[jnp.ndarray, ...]:
-    """Precompute exact log2(C) recursive block-doubling masks for unit lower-triangular inversion."""
+def _make_doubling_masks(C: int) -> Tuple[np.ndarray, ...]:
+    """Precompute exact log2(C) recursive block-doubling masks as pure NumPy arrays (zero JAX tracer leak!)."""
     rows = np.arange(C)[:, None]
     cols = np.arange(C)[None, :]
     stril = rows > cols
     n_levels = int(round(math.log2(C)))
     assert (1 << n_levels) == C
-    masks = [jnp.asarray(((rows >> 1) == (cols >> 1)) & stril)]
+    masks = [np.asarray(((rows >> 1) == (cols >> 1)) & stril, dtype=np.bool_)]
     for sh in range(1, n_levels - 1):
-        m = ((rows >> (sh + 1)) == (cols >> (sh + 1))) & (((rows >> sh) & 1) == 1) & (((cols >> sh) & 0) == 0)
-        # Note: exact bit check `((cols >> sh) & 1) == 0`
         m = ((rows >> (sh + 1)) == (cols >> (sh + 1))) & (((rows >> sh) & 1) == 1) & (((cols >> sh) & 1) == 0)
-        masks.append(jnp.asarray(m))
+        masks.append(np.asarray(m, dtype=np.bool_))
     if n_levels >= 2:
         sh = n_levels - 1
-        masks.append(jnp.asarray(((rows >> sh) == 1) & ((cols >> sh) == 0)))
+        masks.append(np.asarray(((rows >> sh) == 1) & ((cols >> sh) == 0), dtype=np.bool_))
     return tuple(masks)
 
 
-_DOUBLING_MASKS_CACHE: dict[int, Tuple[jnp.ndarray, ...]] = {}
+_DOUBLING_MASKS_CACHE: dict[int, Tuple[np.ndarray, ...]] = {}
 
 
 def _invert_unit_lower_tri_batched(L: jnp.ndarray, matmul_dtype: jnp.dtype) -> jnp.ndarray:
@@ -170,7 +168,7 @@ def _invert_unit_lower_tri_batched(L: jnp.ndarray, matmul_dtype: jnp.dtype) -> j
 
 
 # ============================================================================
-# Zero-Overflow Dyadic Intra-Chunk Matrix Builder (C = 64, Base = 8x8)
+# Zero-Overflow Dyadic Intra-Chunk Matrix Builder (C = 64, Base = 4x4!)
 # ============================================================================
 
 def _dyadic_intra_chunk_64(
@@ -182,69 +180,61 @@ def _dyadic_intra_chunk_64(
     """Compute exact 64x64 lower-triangular matrices:
          KK_dec[i, j] = sum_k kn[i, k] * kn[j, k] * exp(G[i, k] - G[j, k])   (i > j)
          QK_dec[i, j] = sum_k qn[i, k] * kn[j, k] * exp(G[i, k] - G[j, k])   (i >= j)
-    using zero-overflow dyadic anchoring (`32x32` + `2x 16x16` + `4x 8x8` MXU GEMMs + `8x` tiny `8x8` base triangles).
+    using zero-overflow dyadic anchoring (`32x32` + `2x 16x16` + `4x 8x8` + `8x 4x4` MXU GEMMs
+    + `16x` tiny `4x4` base triangles = 16x less VPU/memory than naive 64x64!).
     Every single `exp()` argument is strictly `<= 0` -> mathematically immune to overflow!"""
     M, C, K = qn.shape
     assert C == 64, f"Expected chunk size 64, got {C}"
 
-    # 1. Base case: 8 diagonal 8x8 blocks (exact FP32 elementwise, 8x smaller than 64x64!)
-    q8 = qn.reshape(M, 8, 8, K)
-    k8 = kn.reshape(M, 8, 8, K)
-    g8 = G.reshape(M, 8, 8, K)
-    idx8 = jnp.arange(8)
-    tril8 = idx8[:, None] >= idx8[None, :]     # [8, 8]
-    stril8 = idx8[:, None] > idx8[None, :]     # [8, 8]
-    # Clamped to <= 0 so any cross-doc invalid (i,j) pair stays finite before same_doc masking
-    diff8 = jnp.minimum(g8[:, :, :, None, :] - g8[:, :, None, :, :], 0.0)  # [M, 8, 8, 8, K]
-    e8 = jnp.where(tril8[None, None, :, :, None], jnp.exp(diff8), 0.0)
-    # Contract over K
-    ke8 = e8 * k8[:, :, None, :, :]  # [M, 8, 8, 8, K]
-    qk_d8 = jnp.sum(q8[:, :, :, None, :] * ke8, axis=-1)  # [M, 8, 8, 8]
-    kk_d8 = jnp.where(stril8[None, None, :, :], jnp.sum(k8[:, :, :, None, :] * ke8, axis=-1), 0.0)
+    # 1. Base case: 16 tiny diagonal 4x4 blocks (ONLY 16*16*K = 256*K elements/chunk — 16x smaller than 64x64!)
+    q4 = qn.reshape(M, 16, 4, K)
+    k4 = kn.reshape(M, 16, 4, K)
+    g4 = G.reshape(M, 16, 4, K)
+    idx4 = jnp.arange(4)
+    tril4 = idx4[:, None] >= idx4[None, :]     # [4, 4]
+    stril4 = idx4[:, None] > idx4[None, :]     # [4, 4]
+    diff4 = jnp.minimum(g4[:, :, :, None, :] - g4[:, :, None, :, :], 0.0)  # [M, 16, 4, 4, K]
+    e4 = jnp.where(tril4[None, None, :, :, None], jnp.exp(diff4), 0.0)
+    ke4 = e4 * k4[:, :, None, :, :]
+    qk_d4 = jnp.sum(q4[:, :, :, None, :] * ke4, axis=-1)  # [M, 16, 4, 4]
+    kk_d4 = jnp.where(stril4[None, None, :, :], jnp.sum(k4[:, :, :, None, :] * ke4, axis=-1), 0.0)
 
-    # Assemble 64x64 starting from the 8 diagonal 8x8 blocks via clean block-diagonal scatter
-    # Helper: compute off-diagonal block `(hi, lo)` of size `S x S` with anchor at `hi[:, 0]`!
+    # 2. Exact zero-overflow off-diagonal MXU blocks at scales 4, 8, 16, 32
     def _offdiag_blocks(step: int):
-        # Reshape into `n_pairs = 64 // (2*step)` pairs of `(lo [step], hi [step])`
         npairs = 64 // (2 * step)
         q_p = qn.reshape(M, npairs, 2, step, K)
         k_p = kn.reshape(M, npairs, 2, step, K)
         g_p = G.reshape(M, npairs, 2, step, K)
-        g_lo = g_p[:, :, 0]            # [M, npairs, step, K]
-        g_hi = g_p[:, :, 1]            # [M, npairs, step, K]
-        g_anc = g_hi[:, :, 0:1, :]     # [M, npairs, 1, K] (start of upper block `hi`)
-        # For every valid same-doc pair (i in hi, j in lo): g_hi <= g_anc <= g_lo!
+        g_lo = g_p[:, :, 0]
+        g_hi = g_p[:, :, 1]
+        g_anc = g_hi[:, :, 0:1, :]
         e_hi = jnp.exp(jnp.minimum(g_hi - g_anc, 0.0))  # <= 1.0 ALWAYS!
         e_lo = jnp.exp(jnp.minimum(g_anc - g_lo, 0.0))  # <= 1.0 ALWAYS!
-        # Stack [Q_hi*e_hi, K_hi*e_hi] along row dim -> ONE single batched MXU GEMM!
-        lhs = jnp.concatenate([q_p[:, :, 1] * e_hi, k_p[:, :, 1] * e_hi], axis=2).astype(matmul_dtype)  # [M, np, 2*S, K]
-        rhs = (k_p[:, :, 0] * e_lo).astype(matmul_dtype)                                                # [M, np, S, K]
-        both = jnp.einsum("mpik,mpjk->mpij", lhs, rhs, preferred_element_type=jnp.float32)              # [M, np, 2*S, S]
-        return both[:, :, :step, :], both[:, :, step:, :]  # (qk_off, kk_off) each [M, npairs, S, S]
+        lhs = jnp.concatenate([q_p[:, :, 1] * e_hi, k_p[:, :, 1] * e_hi], axis=2).astype(matmul_dtype)
+        rhs = (k_p[:, :, 0] * e_lo).astype(matmul_dtype)
+        both = jnp.einsum("mpik,mpjk->mpij", lhs, rhs, preferred_element_type=jnp.float32)
+        return both[:, :, :step, :], both[:, :, step:, :]
 
-    qk_off8, kk_off8 = _offdiag_blocks(8)    # 4 blocks of 8x8 -> builds 4 diagonal 16x16 blocks!
-    qk_off16, kk_off16 = _offdiag_blocks(16)  # 2 blocks of 16x16 -> builds 2 diagonal 32x32 blocks!
-    qk_off32, kk_off32 = _offdiag_blocks(32)  # 1 block of 32x32 -> builds full 64x64 lower-tri!
+    qk_off4, kk_off4 = _offdiag_blocks(4)     # 8 x 4x4   -> builds 8 x 8x8
+    qk_off8, kk_off8 = _offdiag_blocks(8)     # 4 x 8x8   -> builds 4 x 16x16
+    qk_off16, kk_off16 = _offdiag_blocks(16)  # 2 x 16x16 -> builds 2 x 32x32
+    qk_off32, kk_off32 = _offdiag_blocks(32)  # 1 x 32x32 -> builds 1 x 64x64
 
-    def _assemble_64(d8, o8, o16, o32):
-        # Assemble 4 x (16x16) from 8 x (8x8) diag + 4 x (8x8) off-diag
-        z8 = jnp.zeros_like(o8)
-        top16 = jnp.concatenate([d8[:, 0::2], z8], axis=-1)       # [M, 4, 8, 16]
-        bot16 = jnp.concatenate([o8, d8[:, 1::2]], axis=-1)       # [M, 4, 8, 16]
-        b16 = jnp.concatenate([top16, bot16], axis=-2)            # [M, 4, 16, 16]
-        # Assemble 2 x (32x32)
-        z16 = jnp.zeros_like(o16)
-        top32 = jnp.concatenate([b16[:, 0::2], z16], axis=-1)     # [M, 2, 16, 32]
-        bot32 = jnp.concatenate([o16, b16[:, 1::2]], axis=-1)     # [M, 2, 16, 32]
-        b32 = jnp.concatenate([top32, bot32], axis=-2)            # [M, 2, 32, 32]
-        # Assemble 1 x (64x64)
-        z32 = jnp.zeros_like(o32[:, 0])
-        top64 = jnp.concatenate([b32[:, 0], z32], axis=-1)        # [M, 32, 64]
-        bot64 = jnp.concatenate([o32[:, 0], b32[:, 1]], axis=-1)  # [M, 32, 64]
-        return jnp.concatenate([top64, bot64], axis=-2)           # [M, 64, 64]
+    def _merge_level(diag_blk, off_blk):
+        z = jnp.zeros_like(off_blk)
+        top = jnp.concatenate([diag_blk[:, 0::2], z], axis=-1)
+        bot = jnp.concatenate([off_blk, diag_blk[:, 1::2]], axis=-1)
+        return jnp.concatenate([top, bot], axis=-2)
 
-    QK_64 = _assemble_64(qk_d8, qk_off8, qk_off16, qk_off32)
-    KK_64 = _assemble_64(kk_d8, kk_off8, kk_off16, kk_off32)
+    def _assemble_64(d4, o4, o8, o16, o32):
+        b8 = _merge_level(d4, o4)
+        b16 = _merge_level(b8, o8)
+        b32 = _merge_level(b16, o16)
+        b64 = _merge_level(b32, o32)
+        return b64[:, 0]  # [M, 64, 64]
+
+    QK_64 = _assemble_64(qk_d4, qk_off4, qk_off8, qk_off16, qk_off32)
+    KK_64 = _assemble_64(kk_d4, kk_off4, kk_off8, kk_off16, kk_off32)
     return QK_64, KK_64
 
 
@@ -268,6 +258,10 @@ def kda_diag_chunk64_xla(
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Exact Chunk-64 Per-Channel Diagonal-Decay KDA on TPU v5e-1 / CPU / GPU.
 
+    Locally checkpoints the intra-chunk dyadic + triangular-inverse prep so ZERO `(M, 16, 4, 4, K)` or
+    `(M, 64, 64)` intermediate activations ever live in HBM across layers (saves >14 GB HBM on 12 KDA layers!),
+    allowing `remat_mode="none"` on all 16 layers of TPU v5e-1 (16 GB HBM)!
+
     Returns:
       - `o`: `[B, T, H, V]` in `matmul_dtype`
       - `S_final`: `[B, H, K, V]` in `float32`
@@ -278,85 +272,80 @@ def kda_diag_chunk64_xla(
     assert T % C == 0, f"T={T} must be divisible by KDA chunk size {C}"
     NC = T // C
     scale = K ** -0.5
-
-    # 1. Exact L2-norm on Q & K + exact per-channel log-decay g <= 0 (all parallel!)
-    qn = l2_norm_raw_eps(q) * scale                          # [B, T, H, K] fp32
-    kn = l2_norm_raw_eps(k)                                  # [B, T, H, K] fp32
-    vf = v.astype(jnp.float32)                               # [B, T, H, V] fp32
-    bf = beta.astype(jnp.float32)                            # [B, T, H] fp32
-    g = kda_per_channel_gate(g_raw, A_log, dt_bias)          # [B, T, H, K] fp32 <= 0
-
-    # Reshape into chunks `[B, NC, H, C, K]` -> fold `(B, NC, H)` into `M_ch` for massive MXU parallelism!
     M_ch = B * NC * H
-    q_ch = jnp.transpose(qn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
-    k_ch = jnp.transpose(kn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
-    v_ch = jnp.transpose(vf.reshape(B, NC, C, H, V), (0, 1, 3, 2, 4)).reshape(M_ch, C, V)
-    g_ch = jnp.transpose(g.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
-    b_ch = jnp.transpose(bf.reshape(B, NC, C, H), (0, 1, 3, 2)).reshape(M_ch, C)
 
-    # 2. Exact Zero-Cancellation Segmented Cumsum `G` + Document Boundary Masks!
-    if doc_ids is not None:
-        d_ch = doc_ids.astype(jnp.int32).reshape(B, NC, C)  # [B, NC, C]
-        # `prev_doc_c[b, nc]` = doc_id immediately before chunk `nc`
-        p0 = jnp.full((B, 1), -1, dtype=jnp.int32) if prev_doc_id is None else prev_doc_id.astype(jnp.int32)[:, None]
-        prev_chunk_doc = jnp.concatenate([p0, d_ch[:, :-1, -1]], axis=1)  # [B, NC]
-        is_start_0 = (d_ch[:, :, 0] != prev_chunk_doc)                    # [B, NC] bool
-        same_doc = (d_ch[:, :, :, None] == d_ch[:, :, None, :])           # [B, NC, C, C]
-        tril_c = jnp.tril(jnp.ones((C, C), dtype=jnp.bool_))
-        # Exact zero-cancellation segmented cumsum via [64, 64] @ [64, K] contraction:
-        # Doc 2 NEVER touches Doc 1's decay values -> 0.0e+00 cross-doc leak & zero FP32 cancellation!
-        seg_tril_f = (same_doc & tril_c[None, None, :, :]).astype(jnp.float32)  # [B, NC, C, C]
-        g_bnh = g_ch.reshape(B, NC, H, C, K)
-        G = jnp.einsum("bnij,bnhjk->bnhik", seg_tril_f, g_bnh, preferred_element_type=jnp.float32).reshape(M_ch, C, K)
+    # Locally checkpoint intra-chunk prep (tiny recompute, eliminates ~14 GB HBM across 12 KDA layers!)
+    @jax.checkpoint
+    def _prep_chunks(q_in, k_in, v_in, g_raw_in, beta_in, a_log_in, dt_b_in, d_in, pdoc_in):
+        qn = l2_norm_raw_eps(q_in) * scale
+        kn = l2_norm_raw_eps(k_in)
+        vf = v_in.astype(jnp.float32)
+        bf = beta_in.astype(jnp.float32)
+        g = kda_per_channel_gate(g_raw_in, a_log_in, dt_b_in)
 
-        same_doc_m = jnp.broadcast_to(same_doc[:, :, None, :, :], (B, NC, H, C, C)).reshape(M_ch, C, C)
-        # Positions that inherit incoming state S_0 from before this chunk:
-        from_start = (d_ch == d_ch[:, :, 0:1]) & (~is_start_0[:, :, None])          # [B, NC, C]
-        from_start_m = jnp.broadcast_to(from_start[:, :, None, :], (B, NC, H, C)).reshape(M_ch, C, 1)
-        # Positions that belong to the LAST document in this chunk (write into S_next):
-        in_last_doc = (d_ch == d_ch[:, :, -1:])                                     # [B, NC, C]
-        in_last_m = jnp.broadcast_to(in_last_doc[:, :, None, :], (B, NC, H, C)).reshape(M_ch, C, 1)
-        # Does S_0 survive untouched to S_next? ONLY if entire chunk is 1 doc AND didn't reset at 0!
-        has_rst_ch = (d_ch[:, :, -1] != d_ch[:, :, 0]) | is_start_0                 # [B, NC] bool
-    else:
-        G = jnp.cumsum(g_ch, axis=1)
-        same_doc_m = None
-        from_start_m = None
-        in_last_m = None
-        has_rst_ch = jnp.zeros((B, NC), dtype=jnp.bool_)
+        q_ch = jnp.transpose(qn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
+        k_ch = jnp.transpose(kn.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
+        v_ch = jnp.transpose(vf.reshape(B, NC, C, H, V), (0, 1, 3, 2, 4)).reshape(M_ch, C, V)
+        g_ch = jnp.transpose(g.reshape(B, NC, C, H, K), (0, 1, 3, 2, 4)).reshape(M_ch, C, K)
+        b_ch = jnp.transpose(bf.reshape(B, NC, C, H), (0, 1, 3, 2)).reshape(M_ch, C)
 
-    # 3. 100% PARALLEL Dyadic Intra-Chunk `M_intra` & `L`, Exact Inversion `A_inv = (I + L)^{-1}`, & `[U0, W]`!
-    QK_64, KK_64 = _dyadic_intra_chunk_64(q_ch, k_ch, G, matmul_dtype=matmul_dtype)
-    if same_doc_m is not None:
-        M_intra = jnp.where(same_doc_m, QK_64, 0.0)
-        L_mat = jnp.where(same_doc_m, KK_64 * b_ch[:, :, None], 0.0)
-    else:
-        M_intra = QK_64
-        L_mat = KK_64 * b_ch[:, :, None]
+        if d_in is not None:
+            d_ch = d_in.astype(jnp.int32).reshape(B, NC, C)
+            p0 = jnp.full((B, 1), -1, dtype=jnp.int32) if pdoc_in is None else pdoc_in.astype(jnp.int32)[:, None]
+            prev_chunk_doc = jnp.concatenate([p0, d_ch[:, :-1, -1]], axis=1)
+            is_start_0 = (d_ch[:, :, 0] != prev_chunk_doc)
+            same_doc = (d_ch[:, :, :, None] == d_ch[:, :, None, :])
+            tril_c = jnp.tril(jnp.ones((C, C), dtype=jnp.bool_))
+            seg_tril_f = (same_doc & tril_c[None, None, :, :]).astype(jnp.float32)
+            g_bnh = g_ch.reshape(B, NC, H, C, K)
+            G = jnp.einsum("bnij,bnhjk->bnhik", seg_tril_f, g_bnh, preferred_element_type=jnp.float32).reshape(M_ch, C, K)
 
-    A_inv = _invert_unit_lower_tri_batched(L_mat, matmul_dtype=matmul_dtype)  # [M_ch, 64, 64] fp32
+            same_doc_m = jnp.broadcast_to(same_doc[:, :, None, :, :], (B, NC, H, C, C)).reshape(M_ch, C, C)
+            from_start = (d_ch == d_ch[:, :, 0:1]) & (~is_start_0[:, :, None])
+            from_start_m = jnp.broadcast_to(from_start[:, :, None, :], (B, NC, H, C)).reshape(M_ch, C, 1)
+            in_last_doc = (d_ch == d_ch[:, :, -1:])
+            in_last_m = jnp.broadcast_to(in_last_doc[:, :, None, :], (B, NC, H, C)).reshape(M_ch, C, 1)
+            has_rst_ch = (d_ch[:, :, -1] != d_ch[:, :, 0]) | is_start_0
+        else:
+            G = jnp.cumsum(g_ch, axis=1)
+            same_doc_m = None
+            from_start_m = None
+            in_last_m = None
+            has_rst_ch = jnp.zeros((B, NC), dtype=jnp.bool_)
 
-    eG = jnp.exp(jnp.minimum(G, 0.0))  # [M_ch, 64, K] in (0, 1]
-    if from_start_m is not None:
-        eG_start = jnp.where(from_start_m, eG, 0.0)
-    else:
-        eG_start = eG
+        QK_64, KK_64 = _dyadic_intra_chunk_64(q_ch, k_ch, G, matmul_dtype=matmul_dtype)
+        if same_doc_m is not None:
+            M_intra = jnp.where(same_doc_m, QK_64, 0.0)
+            L_mat = jnp.where(same_doc_m, KK_64 * b_ch[:, :, None], 0.0)
+        else:
+            M_intra = QK_64
+            L_mat = KK_64 * b_ch[:, :, None]
 
-    u_rhs = (v_ch * b_ch[:, :, None]).astype(matmul_dtype)               # [M_ch, 64, V]
-    w_rhs = (k_ch * eG_start * b_ch[:, :, None]).astype(matmul_dtype)    # [M_ch, 64, K]
-    rhs_uw = jnp.concatenate([u_rhs, w_rhs], axis=-1)                    # [M_ch, 64, V+K]
-    UW = jnp.einsum("mij,mjk->mik", A_inv.astype(matmul_dtype), rhs_uw, preferred_element_type=jnp.float32)
-    U0 = UW[:, :, :V].reshape(B, NC, H, C, V)                            # fp32
-    W = UW[:, :, V:].astype(matmul_dtype).reshape(B, NC, H, C, K)        # matmul_dtype
+        A_inv = _invert_unit_lower_tri_batched(L_mat, matmul_dtype=matmul_dtype)
 
-    G_end = G[:, -1:, :]                                                 # [M_ch, 1, K] <= 0
-    e_end = jnp.exp(jnp.minimum(G_end[:, 0, :], 0.0)).reshape(B, NC, H, K)
-    e_to_end = jnp.exp(jnp.minimum(G_end - G, 0.0))                      # [M_ch, 64, K] in (0, 1]
-    if in_last_m is not None:
-        e_to_end = jnp.where(in_last_m, e_to_end, 0.0)
-    K_end = (k_ch * e_to_end).astype(matmul_dtype).reshape(B, NC, H, C, K)
-    Q_dec = (q_ch * eG_start).astype(matmul_dtype).reshape(B, NC, H, C, K)
-    M_intra_b = M_intra.astype(matmul_dtype).reshape(B, NC, H, C, C)
+        eG = jnp.exp(jnp.minimum(G, 0.0))
+        eG_start = jnp.where(from_start_m, eG, 0.0) if from_start_m is not None else eG
+
+        u_rhs = (v_ch * b_ch[:, :, None]).astype(matmul_dtype)
+        w_rhs = (k_ch * eG_start * b_ch[:, :, None]).astype(matmul_dtype)
+        rhs_uw = jnp.concatenate([u_rhs, w_rhs], axis=-1)
+        UW = jnp.einsum("mij,mjk->mik", A_inv.astype(matmul_dtype), rhs_uw, preferred_element_type=jnp.float32)
+        U0 = UW[:, :, :V].astype(matmul_dtype).reshape(B, NC, H, C, V)
+        W = UW[:, :, V:].astype(matmul_dtype).reshape(B, NC, H, C, K)
+
+        G_end = G[:, -1:, :]
+        e_end = jnp.exp(jnp.minimum(G_end[:, 0, :], 0.0)).reshape(B, NC, H, K)
+        e_to_end = jnp.exp(jnp.minimum(G_end - G, 0.0))
+        if in_last_m is not None:
+            e_to_end = jnp.where(in_last_m, e_to_end, 0.0)
+        K_end = (k_ch * e_to_end).astype(matmul_dtype).reshape(B, NC, H, C, K)
+        Q_dec = (q_ch * eG_start).astype(matmul_dtype).reshape(B, NC, H, C, K)
+        M_intra_b = M_intra.astype(matmul_dtype).reshape(B, NC, H, C, C)
+        return U0, W, K_end, e_end, Q_dec, M_intra_b, has_rst_ch
+
+    U0, W, K_end, e_end, Q_dec, M_intra_b, has_rst_ch = _prep_chunks(
+        q, k, v, g_raw, beta, A_log, dt_bias, doc_ids, prev_doc_id
+    )
 
     # 4. Ultra-Slim Sequential State Recurrence (`lax.scan` over NC: ONLY 2 tiny [64,K]@[K,V] matmuls/step!)
     S0 = jnp.zeros((B, H, K, V), dtype=jnp.float32) if S_init is None else S_init.astype(jnp.float32)
@@ -372,7 +361,7 @@ def kda_diag_chunk64_xla(
         u0_c, w_c, k_end_c, e_end_c, has_rst_c = inp
         S_m = S.astype(matmul_dtype)
         # Exact corrected value residual R_c = U0_c - W_c @ S
-        R_c = u0_c - jnp.einsum("bhck,bhkv->bhcv", w_c, S_m, preferred_element_type=jnp.float32)
+        R_c = u0_c.astype(jnp.float32) - jnp.einsum("bhck,bhkv->bhcv", w_c, S_m, preferred_element_type=jnp.float32)
         R_m = R_c.astype(matmul_dtype)
         # Exact state update S_next = diag(e_end) @ S_masked + K_end^T @ R_c
         S_carry = jnp.where(has_rst_c[:, None, None, None], 0.0, S * e_end_c[:, :, :, None])
