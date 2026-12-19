@@ -37,7 +37,33 @@ for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
 
 import jax
 import jax.numpy as jnp
-import optax
+import subprocess
+
+# Ensure Flax matches JAX 0.11.2 (fixes jax.core.get_opaque_trace_state removal in older Colab Flax!)
+try:
+    import flax.linen as _flax_chk
+    import optax
+    _flax_chk.Dense(2).init(jax.random.PRNGKey(0), jnp.ones((1, 2)))
+except Exception:
+    import importlib.metadata as _md
+    _pin_names = {"jax", "jaxlib", "libtpu", "libtpu-nightly", "jax-tpu", "jax-cuda12-plugin", "jax-cuda12-pjrt"}
+    _inst = {d.metadata["Name"].lower(): d.version for d in _md.distributions() if d.metadata.get("Name")}
+    _pins = [f"{k}=={_inst[k]}" for k in sorted(_pin_names) if k in _inst]
+    _pf = Path("/tmp/colab_jax_pins.txt")
+    _pf.write_text("\n".join(_pins) + "\n")
+    print(f"[setup] Upgrading Flax & Optax while pinning {_pins}...", flush=True)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "-U", "-c", str(_pf), "--upgrade-strategy", "only-if-needed", "flax", "optax"],
+        check=False,
+    )
+    # Also hot-patch jax.core.get_opaque_trace_state in current process in case old flax was already cached in sys.modules
+    if not hasattr(jax.core, "get_opaque_trace_state") and hasattr(jax, "extend") and hasattr(jax.extend.core, "get_opaque_trace_state"):
+        jax.core.get_opaque_trace_state = jax.extend.core.get_opaque_trace_state
+    import optax
+
+# Belt-and-suspenders: if an older flax is still loaded in-process, alias the moved helper.
+if not hasattr(jax.core, "get_opaque_trace_state") and hasattr(jax, "extend") and hasattr(jax.extend.core, "get_opaque_trace_state"):
+    jax.core.get_opaque_trace_state = jax.extend.core.get_opaque_trace_state
 
 from kda_diag_tpu_v10 import (
     _dyadic_intra_chunk_64,
@@ -143,9 +169,49 @@ def main():
             return jnp.mean(h.astype(jnp.float32))
         return jax.value_and_grad(_loss, argnums=(1, 2))(x_in, wu, wd)
 
+    @jax.jit
+    def sec_a_mlp_attnres_batched(x_in, wu, wd, war):
+        """Batched AttnRes: keeps stacked normalized keys `K_blk`? No, raw `V_blk [k, BT, D]` and cached `R_blk [k, BT]`
+        updated once per 2-layer block -> single matrix-vector product per read (ZERO Python source loop)!"""
+        def _loss(xx, u, d, q):
+            BT = B * T
+            xv = xx.reshape(BT, D)
+            # Store completed blocks stacked at block boundaries (only 8 appends total!)
+            V_done = xv[None, :, :]          # [1, BT, D]
+            R_done = jax.lax.rsqrt(jnp.mean(xv.astype(jnp.float32) ** 2, axis=-1) + 1e-6)[None, :]  # [1, BT]
+            part = None
+            def _read(V_b, R_b, p_cur, q_vec):
+                qb = q_vec.astype(dt)
+                lb = jnp.einsum("kbd,d->kb", V_b, qb, preferred_element_type=jnp.float32) * R_b  # [k, BT]
+                if p_cur is not None:
+                    rp = jax.lax.rsqrt(jnp.mean(p_cur.astype(jnp.float32) ** 2, axis=-1) + 1e-6)
+                    lp = (jnp.matmul(p_cur, qb, preferred_element_type=jnp.float32) * rp)[None, :]
+                    pr = jax.nn.softmax(jnp.concatenate([lb, lp], axis=0), axis=0).astype(dt)
+                    o = jnp.einsum("kb,kbd->bd", pr[:-1], V_b, preferred_element_type=jnp.float32)
+                    return (o + pr[-1, :, None].astype(jnp.float32) * p_cur.astype(jnp.float32)).astype(dt)
+                pr = jax.nn.softmax(lb, axis=0).astype(dt)
+                return jnp.einsum("kb,kbd->bd", pr, V_b, preferred_element_type=jnp.float32).astype(dt)
+
+            for i in range(NL):
+                if i > 0 and i % 2 == 0 and part is not None:
+                    V_done = jnp.concatenate([V_done, part[None, :, :]], axis=0)
+                    rp = jax.lax.rsqrt(jnp.mean(part.astype(jnp.float32) ** 2, axis=-1) + 1e-6)[None, :]
+                    R_done = jnp.concatenate([R_done, rp], axis=0)
+                    part = None
+                h1 = unit_rms_norm(_read(V_done, R_done, part, q[2 * i]))
+                part = h1 if part is None else (part + h1)
+                h2 = unit_rms_norm(_read(V_done, R_done, part, q[2 * i + 1]))
+                mh = jnp.square(jax.nn.relu(jnp.matmul(h2, u[i], preferred_element_type=jnp.float32).astype(dt)))
+                mo = jnp.matmul(mh, d[i], preferred_element_type=jnp.float32).astype(dt)
+                part = part + mo
+            hf = unit_rms_norm(_read(V_done, R_done, part, q[-1]))
+            return jnp.mean(hf.astype(jnp.float32))
+        return jax.value_and_grad(_loss, argnums=(1, 2, 3))(x_in, wu, wd, war)
+
     print("\n--- SECTION A: PURE 16L MLP & ATTNRES (FWD+BWD) ---", flush=True)
     _bench("A1_16L_MLP_only_no_AttnRes", sec_a_mlp_only, (x0, w_up, w_dn), n_rep, toks)
-    _bench("A2_16L_MLP_plus_33read_AttnRes", sec_a_mlp_attnres, (x0, w_up, w_dn, w_ar), n_rep, toks)
+    _bench("A2_16L_MLP_plus_33read_AttnRes_list", sec_a_mlp_attnres, (x0, w_up, w_dn, w_ar), n_rep, toks)
+    _bench("A3_16L_MLP_plus_33read_AttnRes_batched", sec_a_mlp_attnres_batched, (x0, w_up, w_dn, w_ar), n_rep, toks)
 
     # 2. Section B: 4L SWA SplashAttention
     print("\n--- SECTION B: 4L SWA SPLASH MQA (FWD+BWD) ---", flush=True)
