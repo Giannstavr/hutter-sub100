@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import flax.linen as nn
+from flax.core import lift as _flax_lift
+from flax.linen import transforms as _flax_transforms
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -61,12 +63,36 @@ _POLY_A_F32 = float(-11.0 * 0.65 / (15.0 * 15.0))
 _POLY_B_F32 = float(-11.0 * 0.35 / 15.0)
 
 
-def compat_nn_remat(module_cls: Any) -> Any:
-    """JAX 0.11/0.12 + Flax 0.12 safe gradient checkpointing (prevents `TracerBoolConversionError`)."""
-    try:
-        return nn.remat(module_cls, prevent_cse=False, static_argnums=())
-    except TypeError:
-        return nn.remat(module_cls)
+def compat_nn_remat(target_cls: Any) -> Any:
+    """JAX 0.11.2 / 0.12.1 + Flax 0.12.x compatible module remat (NEVER forwards deprecated `concrete=`)!"""
+    def _lift_ckpt(fn, variables=True, rngs=True, prevent_cse=False, static_argnums=(), policy=None):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups, *args, **kwargs):
+            static_argnums_ = tuple(i + 2 for i in static_argnums) if isinstance(static_argnums, tuple) else (static_argnums + 2,)
+
+            @functools.partial(
+                jax.checkpoint,
+                static_argnums=static_argnums_,
+                prevent_cse=prevent_cse,
+                policy=policy,
+            )
+            @functools.wraps(fn)
+            def rematted(vg, rg, *a, **kw):
+                scope = scope_fn(vg, rg)
+                y = fn(scope, *a, **kw)
+                return y, repack_fn(scope)
+
+            return rematted(variable_groups, rng_groups, *args, **kwargs)
+
+        return _flax_lift.pack(
+            inner,
+            (variables,),
+            (variables,),
+            (rngs,),
+            name="remat",
+            enable_kwargs=True,
+        )
+
+    return _flax_transforms.lift_transform(_lift_ckpt, target_cls)
 
 
 def unpack_ppmd_u4_to_probs_and_clp(
@@ -511,18 +537,30 @@ def _get_splash_mqa_v10(
     bq = min(block_size, q_len)
     bkv = min(block_size, kv_len)
     bkvc = min(bkv_compute, bkv)
-    bs = sa.BlockSizes(
-        block_q=bq,
-        block_kv=bkv,
-        block_kv_compute=bkvc,
-        block_q_dkv=bq,
-        block_kv_dkv=bkv,
-        block_kv_dkv_compute=bkvc,
-        block_q_dq=bq,
-        block_kv_dq=bkv,
-        use_fused_bwd_kernel=fused_bwd,
-    )
-    kern = sa.make_splash_mqa_single_device(mask, block_sizes=bs, interpret=interpret)
+    if fused_bwd:
+        bs = sa.BlockSizes(
+            block_q=bq,
+            block_kv=bkv,
+            block_kv_compute=bkvc,
+            block_q_dkv=bq,
+            block_kv_dkv=bkv,
+            block_kv_dkv_compute=bkvc,
+            use_fused_bwd_kernel=True,
+        )
+    else:
+        bs = sa.BlockSizes(
+            block_q=bq,
+            block_kv=bkv,
+            block_kv_compute=bkvc,
+            block_q_dkv=bq,
+            block_kv_dkv=bkv,
+            block_kv_dkv_compute=bkvc,
+            block_q_dq=bq,
+            block_kv_dq=bkv,
+            use_fused_bwd_kernel=False,
+        )
+    with jax.ensure_compile_time_eval():
+        kern = sa.make_splash_mqa_single_device(mask, block_sizes=bs, interpret=interpret)
     _SPLASH_MQA_V10_CACHE[key] = kern
     return kern
 
