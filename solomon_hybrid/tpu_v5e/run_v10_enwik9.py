@@ -375,17 +375,16 @@ def run_v10_tpu_roofline_sweep(real_bytes_ref: int = 397_864_579, row_mult: floa
     total_rows_1gb = int(real_bytes_ref * row_mult)
     candidates = [
         # (name, preset, remat_mode, B, T, ga, kv_c, pad128, bs_sz, p_bm, kda_impl)
-        ("D192_PALLAS_bm2_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  256, 2, "pallas"),
-        ("D192_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  256, 4, "pallas"),
-        ("D192_PALLAS_bm4_B32_T1K_bs128",  "v10_16L_D192", "none",      32, 1024, 16, 1024, True,  128, 4, "pallas"),
-        ("D192_PALLAS_bm4_B32_T1K_noPad",  "v10_16L_D192", "none",      32, 1024, 16, 1024, False, 128, 4, "pallas"),
-        ("D192_PALLAS_bm4_B64_T1K_ga8",    "v10_16L_D192", "none",      64, 1024,  8, 1024, False, 128, 4, "pallas"),
-        ("D192_PALLAS_bm4_B64_T1K_rem",    "v10_16L_D192", "attn_only", 64, 1024,  8, 1024, True,  256, 4, "pallas"),
-        ("D192_PALLAS_bm4_B32_T2K_ga8",    "v10_16L_D192", "none",      32, 2048,  8, 1024, True,  256, 4, "pallas"),
-        ("D192_PALLAS_bm4_B32_T2K_noPad",  "v10_16L_D192", "none",      32, 2048,  8, 1024, False, 128, 4, "pallas"),
-        ("D192_PALLAS_bm4_B64_T2K_rem",    "v10_16L_D192", "attn_only", 64, 2048,  4, 1024, False, 128, 4, "pallas"),
-        ("D256_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D256", "none",      32, 1024, 16, 1024, False, 128, 4, "pallas"),
-        ("D256_PALLAS_bm4_B32_T2K_rem",    "v10_16L_D256", "attn_only", 32, 2048,  8, 1024, False, 128, 4, "pallas"),
+        ("D192_PALLAS_bm2_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True, 256, 2, "pallas"),
+        ("D192_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True, 256, 4, "pallas"),
+        ("D192_PALLAS_bm8_B32_T1K_ga16",   "v10_16L_D192", "none",      32, 1024, 16, 1024, True, 256, 8, "pallas"),
+        ("D192_PALLAS_bm4_B64_T1K_ga8",    "v10_16L_D192", "none",      64, 1024,  8, 1024, True, 256, 4, "pallas"),
+        ("D192_PALLAS_bm2_B64_T1K_ga8",    "v10_16L_D192", "none",      64, 1024,  8, 1024, True, 256, 2, "pallas"),
+        ("D192_PALLAS_bm4_B32_T2K_ga8",    "v10_16L_D192", "none",      32, 2048,  8, 1024, True, 256, 4, "pallas"),
+        ("D192_PALLAS_bm2_B32_T2K_ga8",    "v10_16L_D192", "none",      32, 2048,  8, 1024, True, 256, 2, "pallas"),
+        ("D192_PALLAS_bm4_B64_T2K_rem",    "v10_16L_D192", "attn_only", 64, 2048,  4, 1024, True, 256, 4, "pallas"),
+        ("D256_PALLAS_bm4_B32_T1K_ga16",   "v10_16L_D256", "none",      32, 1024, 16, 1024, True, 256, 4, "pallas"),
+        ("D256_PALLAS_bm4_B32_T2K_rem",    "v10_16L_D256", "attn_only", 32, 2048,  8, 1024, True, 256, 4, "pallas"),
     ]
     old_bm_env = os.environ.get("V10_PALLAS_KDA_BM")
     for name, preset, remat, B, T, ga, kv_c, pad128, bs_sz, p_bm, k_impl in candidates:
