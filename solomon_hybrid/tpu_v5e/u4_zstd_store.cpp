@@ -1069,4 +1069,77 @@ int u4_zstd_read_runs(
   return err.load() == 0 ? 0 : -err.load();
 }
 
+// OpenMP-parallel v10 indexed reader for shuffled-article + prompt-masked (`src_pos == -1`) batches!
+// Coalesces contiguous `src_pos` runs inside each `[n_st, B, t_seq]` lane so every 4096-row Zstd block
+// is decompressed at most once per run, and fills `src_pos < 0` prompt rows with `0x00` (exact uniform
+// prior `p = 1/256`, `centered_lp = 0.0` under GRID16)!
+int u4_zstd_read_src_pos(
+    void* handle,
+    const int32_t* src_pos,
+    int32_t n_st,
+    int32_t B,
+    int32_t t_seq,
+    uint8_t* out_pu4,
+    int32_t n_threads) {
+  if (!handle || !src_pos || !out_pu4 || n_st <= 0 || B <= 0 || t_seq <= 0) return -1;
+  const auto* store = static_cast<const U4ZstdStore*>(handle);
+  const ZstdAPI& api = zstd_api();
+  const int nt = std::max(1, std::min(n_threads > 0 ? n_threads : 4, B));
+  const size_t step_stride_pos = static_cast<size_t>(B) * static_cast<size_t>(t_seq);
+
+  std::atomic<int> err{0};
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+  {
+    void* dctx = api.createDCtx();
+    std::vector<uint8_t> dec_buf(static_cast<size_t>(store->block_rows) * 129ULL);
+    std::vector<uint8_t> disk_tmp;
+    uint32_t cached_bi = kDiskSentinel;
+
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+    for (int32_t b = 0; b < B; ++b) {
+      if (err.load(std::memory_order_relaxed)) continue;
+      for (int32_t si = 0; si < n_st; ++si) {
+        const size_t base_pos = static_cast<size_t>(si) * step_stride_pos + static_cast<size_t>(b) * static_cast<size_t>(t_seq);
+        const int32_t* sp = src_pos + base_pos;
+        uint8_t* dst_base = out_pu4 + base_pos * 128ULL;
+
+        int32_t t = 0;
+        while (t < t_seq) {
+          int32_t p0 = sp[t];
+          if (p0 < 0) {
+            int32_t t1 = t + 1;
+            while (t1 < t_seq && sp[t1] < 0) ++t1;
+            std::memset(dst_base + static_cast<size_t>(t) * 128ULL, 0, static_cast<size_t>(t1 - t) * 128ULL);
+            t = t1;
+          } else {
+            int32_t t1 = t + 1;
+            while (t1 < t_seq && sp[t1] == p0 + (t1 - t)) ++t1;
+            const uint64_t run_len = static_cast<uint64_t>(t1 - t);
+            if (static_cast<uint64_t>(p0) + run_len > store->n_rows) {
+              err.store(1, std::memory_order_relaxed);
+              break;
+            }
+            if (!store->read_contiguous_rows(
+                    static_cast<uint64_t>(p0), run_len,
+                    dst_base + static_cast<size_t>(t) * 128ULL,
+                    dctx, dec_buf, disk_tmp, cached_bi)) {
+              err.store(2, std::memory_order_relaxed);
+              break;
+            }
+            t = t1;
+          }
+        }
+        if (err.load(std::memory_order_relaxed)) break;
+      }
+    }
+    if (dctx) api.freeDCtx(dctx);
+  }
+  return err.load() == 0 ? 0 : -err.load();
+}
+
 }  // extern "C"
+
