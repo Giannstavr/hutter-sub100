@@ -50,6 +50,7 @@ from kda_diag_tpu_v10 import (
     kda_diag_chunk64_xla,
 )
 from pallas_kda_diag_v10 import (
+    build_v10_doc_meta,
     can_use_pallas_diag_kda,
     kda_diag_pallas_v10,
 )
@@ -439,6 +440,7 @@ class TrueKDALayerV10(nn.Module):
         doc_ids: Optional[jnp.ndarray] = None,   # [B, T] int32
         kda_state: Optional[Tuple[Any, Any, Any]] = None,  # (S [B,H,K,K], conv_state, prev_doc [B])
         qmax_map: Optional[Mapping[str, Any]] = None,
+        doc_meta: Optional[jnp.ndarray] = None,
     ):
         B, T, D = x_norm.shape
         H = self.cfg.n_heads
@@ -509,7 +511,7 @@ class TrueKDALayerV10(nn.Module):
         if use_pallas:
             o_h, S_out = kda_diag_pallas_v10(
                 q=q, k=k, v=v, g_raw=g_raw, beta=beta, A_log=A_log, dt_bias=dt_bias,
-                doc_ids=doc_ids, S_init=S_in, prev_doc_id=prev_doc,
+                doc_ids=doc_ids, S_init=S_in, prev_doc_id=prev_doc, doc_meta=doc_meta,
                 force_interpret=(jax.default_backend() != "tpu"),
             )
         else:
@@ -886,6 +888,23 @@ class SolomonV10Model(nn.Module):
         SWACls = compat_nn_remat(CausalSWAMQAV10) if remat_attn else CausalSWAMQAV10
         MLPCls = compat_nn_remat(ReluSquaredMLPV10) if remat_full else ReluSquaredMLPV10
 
+        use_pallas_shared = (
+            self.cfg.kda_impl in ("auto", "pallas")
+            and self.cfg.dtype_str == "bfloat16"
+            and os.environ.get("V10_DISABLE_PALLAS_KDA", "0") != "1"
+            and can_use_pallas_diag_kda(tok_in.shape[1], self.cfg.d_head, self.cfg.d_head)
+            and (jax.default_backend() == "tpu" or self.cfg.kda_impl == "pallas")
+        )
+        shared_dmeta = None
+        if use_pallas_shared:
+            prev_d0 = None
+            if stream_state is not None:
+                for _i in range(n_layers):
+                    if not self.cfg.is_swa_layer(_i):
+                        prev_d0 = stream_state[_i][2]
+                        break
+            shared_dmeta = build_v10_doc_meta(doc_ids, prev_d0, tok_in.shape[0], self.cfg.n_heads, tok_in.shape[1])
+
         for idx in range(n_layers):
             if blk_sz > 0 and (idx % blk_sz == 0) and (partial is not None):
                 done_blocks.append(partial)
@@ -910,7 +929,7 @@ class SolomonV10Model(nn.Module):
                     out_m = swa_out
             else:
                 kda_out = KDACls(self.cfg, layer_idx=idx, return_state=return_state, name=f"layer_{idx}_kda")(
-                    h_mix_norm, doc_ids=doc_ids, kda_state=l_st, qmax_map=qmax_map,
+                    h_mix_norm, doc_ids=doc_ids, kda_state=l_st, qmax_map=qmax_map, doc_meta=shared_dmeta,
                 )
                 if return_state:
                     out_m, n_st = kda_out
